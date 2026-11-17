@@ -25,10 +25,10 @@ import uuid
 from types import MappingProxyType
 
 PROFILES = {
-    "cheap_code": ("deepseek/deepseek-v4.1-flash-1017", "stepfun/fp8", "StepFun", "0.10"),
-    "vision_documents": ("google/gemini-4-hydrogen", "google-ai-studio/flex", "Google AI Studio", "0.30"),
-    "engineering_research": ("moonshotai/kimi-k3.1-pro", "decart/mxfp4", "Decart", "1.00"),
-    "critical_review": ("anthropic/claude-opus-5.5", "google-vertex/global", "Google", "10.00"),
+    "cheap_code": ("deepseek/deepseek-v4.1-flash-1017", "stepfun/fp8", "StepFun", None),
+    "vision_documents": ("google/gemini-4-hydrogen", "google-ai-studio/flex", "Google AI Studio", None),
+    "engineering_research": ("moonshotai/kimi-k3.1-pro", "decart/mxfp4", "Decart", None),
+    "critical_review": ("anthropic/claude-opus-5.5", "google-vertex/global", "Google", None),
 }
 BLOCKED_PROFILES = {"carbon_historical": {"model": "google/gemini-4-carbon", "status": "BLOCKED_403"}}
 BLOCKED_MODEL_IDS = frozenset({"google/gemini-4-carbon", "google/gemini-4-carbon-20261110"})
@@ -52,6 +52,9 @@ HTTP_ERROR_HEADER_ALLOWLIST = ("x-request-id", "x-openrouter-request-id", "reque
 # Explicit owner authorization 2026-11-15; callers still supply the exact
 # existing ledger budget. This ceiling never migrates or resets that ledger.
 AUTHORIZED_TOTAL_BUDGET_CEILING = Decimal("40")
+FINANCIAL_AUTHORITY = 'SERVER_KEY_CAP_ONLY_108'
+SERVER_KEY_LIMIT_PIN = Decimal('22')  # existing observed cap, never changed here
+POSTHOC_JOURNAL = 'server_key_posthoc_108'
 POLICY_PATH = Path(__file__).resolve().parents[1] / "references" / "DELEGATION_POLICY_V2.json"
 
 
@@ -429,7 +432,7 @@ def validate_job(job, secret=None):
         textual["images"] = [{k: v for k, v in img.items() if k != "data_base64"}
                              if isinstance(img, dict) else img for img in job["images"]]
     guard_input_text(textual, secret, v2=v2)
-    if type(job.get("max_tokens")) is not int or job["max_tokens"] < (1 if v2 else 64) or (not v2 and job["max_tokens"] > MAX_TOKENS_BY_PROFILE[job["profile"]]):
+    if not (v2 and job.get('max_tokens') is None) and (type(job.get("max_tokens")) is not int or job["max_tokens"] < (1 if v2 else 64) or (not v2 and job["max_tokens"] > MAX_TOKENS_BY_PROFILE[job["profile"]])):
         fail("INPUT_LIMIT")
     schema = job.get("schema", DEFAULT_SCHEMA)
     if not v2 and len(encoded(schema)) > 8192:
@@ -610,8 +613,12 @@ def prepare(job, metadata, secret=None, *, image_rule_proof=None, approved_image
     if pixels and "image" not in data.get("architecture", {}).get("input_modalities", []):
         fail("UNSUPPORTED_PARAMETERS")
     endpoint_max = ep.get("max_completion_tokens")
-    if type(endpoint_max) is not int or endpoint_max < 1 or job["max_tokens"] > endpoint_max:
+    adaptive=is_v2(job) and job.get('max_tokens') is None
+    if type(endpoint_max) is not int or endpoint_max < 1 or (not adaptive and job["max_tokens"] > endpoint_max):
         fail("UNSUPPORTED_PARAMETERS")
+    # Resolve locally without modifying input provenance or the caller's job.
+    requested_output=job.get('max_tokens')
+    job={**job,'max_tokens':endpoint_max if adaptive else job['max_tokens']}
     model, tag, _, cap = PROFILES[job["profile"]]
     content = [{"type": "text", "text": job["prompt"]}]
     if is_v2(job) and isinstance(job.get("input_package"), dict) and job["input_package"].get("schema") == "vkm.delegate-artifact-package/2":
@@ -626,19 +633,29 @@ def prepare(job, metadata, secret=None, *, image_rule_proof=None, approved_image
     reasoning_evidence = None
     if is_v2(job):
         request["reasoning"], reasoning_evidence = reasoning_configuration(job, row, ep)
-    pricing = ep["pricing"]
-    # Reject newly advertised charge categories that this bounded client cannot price.
+    pricing = ep.get("pricing")
+    # Prices are telemetry under the owner's SERVER_KEY_CAP_ONLY override.
     known = {"prompt", "completion", "internal_reasoning", "image", "audio", "web_search", "input_audio_cache", "input_cache_read", "input_cache_write", "discount", "request"}
     if job["profile"] == "critical_review":
         known.add("input_cache_write_1h")
-    if set(pricing) - known:
-        fail("UNKNOWN_PRICING")
-    prompt_rate = money(pricing.get("prompt"), "UNKNOWN_PRICING")
+    pricing_unknown=not isinstance(pricing,dict)or bool(set(pricing)-known)
+    if not isinstance(pricing,dict):pricing={}
+    def telemetry_rate(value):
+        nonlocal pricing_unknown
+        try:
+            # Telemetry must not become an arithmetic/resource admission gate.
+            # Unsupported precision is reported UNKNOWN, never priced as zero.
+            if len(str(value))>512:raise DelegateError('UNKNOWN_PRICING')
+            result=money(value,'UNKNOWN_PRICING')
+            if result and not -1000<=result.adjusted()<=20:raise DelegateError('UNKNOWN_PRICING')
+            return result
+        except DelegateError:pricing_unknown=True;return Decimal(0)
+    prompt_rate = telemetry_rate(pricing.get("prompt"))
     input_rate_method = "PROMPT_RATE"
     if job["profile"] == "critical_review":
         # Validate cache tariffs and conservatively bound implicit writes when
         # applicable. Existing H/K/D accounting is unchanged.
-        cache_rates = [money(pricing.get(key, 0), "UNKNOWN_PRICING")
+        cache_rates = [telemetry_rate(pricing.get(key, 0))
                        for key in ("input_cache_read", "input_cache_write", "input_cache_write_1h")]
         if ep.get("supports_implicit_caching") is False:
             # This request exposes no cache-control/TTL option. Price optional
@@ -647,7 +664,7 @@ def prepare(job, metadata, secret=None, *, image_rule_proof=None, approved_image
         else:
             prompt_rate = max(prompt_rate, *cache_rates)
             input_rate_method = "MAX_PROMPT_AND_ADVERTISED_CACHE_RATES_CONSERVATIVE"
-    output_rate = (money(pricing.get("completion"), "UNKNOWN_PRICING") + money(pricing.get("internal_reasoning", 0))) if is_v2(job) else max(money(pricing.get("completion"), "UNKNOWN_PRICING"), money(pricing.get("internal_reasoning", 0)))
+    output_rate = (telemetry_rate(pricing.get("completion")) + telemetry_rate(pricing.get("internal_reasoning", 0))) if is_v2(job) else max(telemetry_rate(pricing.get("completion")),telemetry_rate(pricing.get("internal_reasoning",0)))
     textual_request = request
     if is_v2(job):
         textual_request = {**request, "messages": [{"role": "user", "content": [part for part in content if part["type"] == "text"]}]}
@@ -658,15 +675,21 @@ def prepare(job, metadata, secret=None, *, image_rule_proof=None, approved_image
         prompt_cap = ep.get("max_prompt_tokens")
         if prompt_cap is not None and (type(prompt_cap) is not int or prompt_cap < input_bound):
             fail("INPUT_LIMIT")
-        prompt_rate = max(prompt_rate, *(money(pricing.get(key, 0), "UNKNOWN_PRICING") for key in ("input_cache_read", "input_cache_write")))
+        prompt_rate = max(prompt_rate, *(telemetry_rate(pricing.get(key, 0)) for key in ("input_cache_read", "input_cache_write")))
         input_rate_method = "MAX_PROMPT_AND_ADVERTISED_CACHE_RATES_CONSERVATIVE"
-    if type(ep.get("context_length")) is not int or ep["context_length"] < 1 or input_bound + job["max_tokens"] > ep["context_length"]:
+    if type(ep.get("context_length")) is not int or ep["context_length"] < 1:
         fail("INPUT_LIMIT")
-    estimate = (prompt_rate * input_bound + output_rate * job["max_tokens"] + money(pricing.get("request", 0))) * Decimal("1.25")
+    if adaptive:
+        # The current serialized cap may be wider than the selected cap. Keep
+        # its input bound conservatively instead of reducing it to gain tokens.
+        resolved=min(endpoint_max,ep['context_length']-input_bound)
+        if resolved<1:fail('INPUT_LIMIT')
+        job['max_tokens']=resolved;request['max_tokens']=resolved
+    if input_bound + job["max_tokens"] > ep["context_length"]:
+        fail("INPUT_LIMIT")
+    estimate = (prompt_rate * input_bound + output_rate * job["max_tokens"] + telemetry_rate(pricing.get("request", 0))) * Decimal("1.25")
     if pixels:
-        estimate += money(pricing.get("image", 0)) * (len(job.get("images", [])) if is_v2(job) else pixels * 4)
-    if estimate > Decimal(cap):
-        fail("CALL_COST_CAP")
+        estimate += telemetry_rate(pricing.get("image", 0)) * (len(job.get("images", [])) if is_v2(job) else pixels * 4)
     evidence = {"snapshot_sha256": digest(metadata), "checked_at": row["checked_at"], "catalog_model": data.get("id", model), "endpoint": ep, "provider_endpoints": [endpoint_identity(e) for e in data["endpoints"] if e.get("provider_name") == PROFILES[job["profile"]][2]], "policy": {k: ep.get(k, "UNKNOWN") for k in ("data_policy", "data_collection", "retention", "training", "zdr")}}
     if reasoning_evidence is not None:
         evidence["reasoning_policy"] = reasoning_evidence
@@ -676,14 +699,65 @@ def prepare(job, metadata, secret=None, *, image_rule_proof=None, approved_image
             "estimated_input_token_bound": input_bound, "completion_token_cap_includes_reasoning": job["max_tokens"],
             "input_rate_bound": str(prompt_rate), "input_rate_method": input_rate_method,
             "image_tariff_method": "USD_PER_INPUT_IMAGE_TIMES_IMAGE_COUNT_PLUS_CONSERVATIVE_PROMPT_TOKEN_ESTIMATE_POSSIBLE_OVERCOUNT",
-            "image_tariff_usd_per_image": str(money(pricing.get("image", 0))),
+            "image_tariff_usd_per_image": str(telemetry_rate(pricing.get("image", 0))),
             "image_tariff_specification": "https://openrouter.ai/openapi.json (pricing.image: USD per input image)",
             "output_rate_bound": str(output_rate), "output_rate_method": "COMPLETION_PLUS_INTERNAL_REASONING_CONSERVATIVE",
             "endpoint_context_length": ep["context_length"], "endpoint_max_completion_tokens": endpoint_max,
             "technical_ram_guard_bytes": MAX_RESPONSE, "model_input_bytes_limit": None}
+    evidence['output_selection']={'mode':'ENDPOINT_CONTEXT_MAX'if adaptive else'EXPLICIT_UNCHANGED','requested':requested_output,'effective':request['max_tokens'],'financial_shortening':False,'per_profile_cap':'RETIRED_BY_OWNER_108'}
     if image_accounting is not None:
         evidence["accounting"].update(method="CONSERVATIVE_TEXT_UTF8_BYTE_BOUND_PLUS_APPROVED_GEMINI4_IMAGE_MAX", image_method_status="ROOT_APPROVED_MODEL_SPECIFIC_CONSERVATIVE_ESTIMATE", image_rule=image_evidence)
+    evidence['financial_authority']=FINANCIAL_AUTHORITY
+    evidence['cost_telemetry_status']='UNKNOWN_PRICING'if pricing_unknown else'NON_BINDING_ESTIMATE'
+    if pricing_unknown:
+        estimate=None
+        if 'accounting'in evidence:
+            for name in ('input_rate_bound','output_rate_bound','image_tariff_usd_per_image'):evidence['accounting'][name]=None
     return request, estimate, evidence
+
+
+def _posthoc_ledger(path,key_id):
+    if not Path(path).is_file():fail('EXISTING_LEDGER_REQUIRED')
+    ledger=load_json(path)
+    if not isinstance(ledger,dict)or ledger.get('key_id')!=key_id:fail('LEDGER_CONTRACT_MISMATCH')
+    money(ledger.get('spent_usd'))
+    journal=ledger.setdefault(POSTHOC_JOURNAL,{'schema':'vkm.server-key-posthoc/1','financial_authority':FINANCIAL_AUTHORITY,'operations':{},'generations':{}})
+    if not isinstance(journal,dict)or journal.get('schema')!='vkm.server-key-posthoc/1'or journal.get('financial_authority')!=FINANCIAL_AUTHORITY or not isinstance(journal.get('operations'),dict)or not isinstance(journal.get('generations'),dict):fail('POSTHOC_JOURNAL_INVALID')
+    return ledger,journal
+
+def posthoc_start(path,key_id,operation_id,request_sha256,owner_sha256):
+    if not all(valid_hash(x)for x in (key_id,request_sha256,owner_sha256))or not isinstance(operation_id,str)or not re.fullmatch('[A-Za-z0-9_-]{1,200}',operation_id):fail('POSTHOC_IDENTITY_INVALID')
+    with locked(path):
+        ledger,journal=_posthoc_ledger(path,key_id)
+        if operation_id in journal['operations']:fail('DUPLICATE_ATTEMPT_ID')
+        journal['operations'][operation_id]={'request_sha256':request_sha256,'owner_sha256':owner_sha256,'state':'POSSIBLY_SENT','generation_id':None,'cost_usd':None,'created_at':now()}
+        write_json(path,ledger)
+    return operation_id
+
+def posthoc_result(path,key_id,operation_id,owner_sha256,generation_id,cost,evidence_sha256,evidence_kind='generation_record'):
+    with locked(path):
+        ledger,journal=_posthoc_ledger(path,key_id);op=journal['operations'].get(operation_id)
+        if not isinstance(op,dict)or op.get('owner_sha256')!=owner_sha256:fail('POSTHOC_IDENTITY_INVALID')
+        if cost is None:
+            if op['state']=='KNOWN':fail('RECONCILIATION_CONTRADICTION')
+            op['state']='UNKNOWN';write_json(path,ledger);return dict(op)
+        amount=money(cost)
+        if not isinstance(generation_id,str)or not re.fullmatch('gen-[A-Za-z0-9_-]{1,195}',generation_id)or not valid_hash(evidence_sha256)or evidence_kind not in {'generation_record','response_usage'}:fail('GENERATION_EVIDENCE_REQUIRED')
+        if op['state']=='KNOWN'and(op.get('generation_id')!=generation_id or money(op.get('cost_usd'))!=amount):fail('RECONCILIATION_CONTRADICTION')
+        claim={'operation_id':operation_id,'owner_sha256':owner_sha256,'request_sha256':op['request_sha256'],'cost_usd':str(amount)}
+        previous=journal['generations'].get(generation_id)
+        historical=ledger.get('opencode_accounting_v2',{}).get('generations',{}).get(generation_id)
+        if historical is not None:fail('DUPLICATE_GENERATION_ID')
+        if previous is not None:
+            if any(previous.get(k)!=claim[k]for k in ('operation_id','owner_sha256','request_sha256'))or money(previous.get('cost_usd'))!=amount:fail('DUPLICATE_GENERATION_ID')
+        else:
+            journal['generations'][generation_id]=claim
+            ledger['spent_usd']=str(_ledger_money_sum((money(ledger['spent_usd']),amount)))
+        op.update(state='KNOWN',generation_id=generation_id,cost_usd=str(amount),evidence_sha256=evidence_sha256,evidence_kind=evidence_kind,debited_once=True)
+        # Commit invoice identity + telemetry debit together. Do not touch old
+        # reservations, historical budget fields or any previous blocked flag.
+        write_json(path,ledger)
+        return dict(op)
 
 
 class ReplayTransport:
@@ -1027,7 +1101,10 @@ def locked(path):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # Windows can report access-denied while another process's owned
+            # lock is delete-pending. Treat acquisition only as contention; an
+            # actual ACL denial still times out fail-closed. Never remove it.
             if time.monotonic() > until:
                 fail("LEDGER_LOCKED")
             time.sleep(0.02)
@@ -1054,7 +1131,7 @@ def locked(path):
 
 
 def reserve(path, budget, key_id, key_remaining, amount, *, owner_local_cap_only=False,
-            profile=None, lease_seconds=900):
+            profile=None, lease_seconds=900, key_metadata_spent_baseline=None):
     budget, amount = money(budget, "LIVE_BLOCKED_BUDGET"), money(amount)
     if owner_local_cap_only and (budget <= 0 or budget > 1):
         fail("OWNER_LOCAL_CAP_REJECTED")
@@ -1062,9 +1139,7 @@ def reserve(path, budget, key_id, key_remaining, amount, *, owner_local_cap_only
         fail("LIVE_BLOCKED_BUDGET")
     if amount <= 0:
         fail("INVALID_RESERVATION_AMOUNT")
-    cap = money(profile_spec(profile)[3]) if profile is not None else max(money(spec[3]) for spec in PROFILES.values())
-    if amount > cap:
-        fail("PER_CALL_CAP_EXCEEDED")
+    if profile is not None:profile_spec(profile)  # exact route still required
     if key_remaining is None:
         if not owner_local_cap_only:
             fail("LIVE_BLOCKED_KEY_LIMIT")
@@ -1095,8 +1170,13 @@ def reserve(path, budget, key_id, key_remaining, amount, *, owner_local_cap_only
             if not host or any(not _lease_is_confirmed_active(leases.get(token), host) for token in reservations):
                 fail("PENDING_EXECUTION_COST")
         held = _ledger_money_sum(reservations.values())
-        if (_ledger_money_sum((spent, held, amount)) > budget or
-                (key_remaining is not None and _ledger_money_sum((held, amount)) > key_remaining)):
+        if key_metadata_spent_baseline is not None:
+            baseline=money(key_metadata_spent_baseline)
+            if spent<baseline:fail('KEY_METADATA_BASELINE_AHEAD_OF_LEDGER')
+            key_remaining=key_remaining-(spent-baseline)
+        diagnostic=Decimal('.025')
+        if (_ledger_money_sum((spent, held, amount, diagnostic)) > budget or
+                (key_remaining is not None and _ledger_money_sum((held, amount, diagnostic)) > key_remaining)):
             fail("BUDGET_EXCEEDED")
         lease = _new_reservation_lease(lease_seconds)
         token = uuid.uuid4().hex
@@ -1372,7 +1452,7 @@ def run(job, metadata, run_dir, ledger=None, budget=None, transport=None, mock=F
     request, estimate, evidence = prepare(job, metadata, secret, **image_options)
     if not mock and not is_v2(job) and not replay:
         fail("V2_TASK_KIND_REQUIRED")
-    receipt = {"task_id": job["task_id"], "profile": job["profile"], "input_sha256": digest(job), "prompt_sha256": digest(job["prompt"]), "config_sha256": digest({k: v for k, v in request.items() if k != "messages"}), "started_at": now(), "requested_model": request["model"], "requested_provider": request["provider"], "endpoint_evidence": evidence, "reasoning": {"enabled": True}, "reservation_usd": str(estimate), "currency": "USD", "mode": "mock" if mock else "live", "cost_usd": None, "verification": "NOT_RUN"}
+    receipt = {"task_id": job["task_id"], "profile": job["profile"], "input_sha256": digest(job), "prompt_sha256": digest(job["prompt"]), "config_sha256": digest({k: v for k, v in request.items() if k != "messages"}), "started_at": now(), "requested_model": request["model"], "requested_provider": request["provider"], "endpoint_evidence": evidence, "reasoning": {"enabled": True}, "reservation_usd": None, "estimated_cost_telemetry_usd": None if estimate is None else str(estimate), "currency": "USD", "mode": "mock" if mock else "live", "cost_usd": None, "verification": "NOT_RUN"}
     receipt["input_kind"] = "SYNTHETIC" if job["synthetic"] else "AUTHORIZED_SOURCE_VISUAL"
     receipt["synthetic"] = job["synthetic"]
     if replay:
@@ -1410,48 +1490,25 @@ def run(job, metadata, run_dir, ledger=None, budget=None, transport=None, mock=F
         else:
             if not secret or not secret.strip():
                 fail("LIVE_BLOCKED_SECRET")
-            if budget is None or ledger is None:
-                fail("LIVE_BLOCKED_BUDGET")
-            if owner_local_cap_only and (job.get("synthetic") is not True or not 0 < money(budget, "OWNER_LOCAL_CAP_REJECTED") <= 1):
-                fail("OWNER_LOCAL_CAP_REJECTED")
-            if owner_local_cap_only:
-                receipt["local_batch_budget_usd"] = str(money(budget))
-                receipt["max_live_reservations"] = 3
+            if ledger is None:fail('EXISTING_LEDGER_REQUIRED')
+            if owner_local_cap_only:fail('RETIRED_LOCAL_CAP_OVERRIDE_REJECTED')
             transport = transport or Transport(secret)
             fresh = redact(discover(transport, [job["profile"]], include_reasoning=is_v2(job)), secret)
             request, estimate, evidence = prepare(job, fresh, secret, **image_options)
             write_json(target / "endpoint_metadata.json", fresh)
-            receipt.update(endpoint_evidence=evidence, reservation_usd=str(estimate))
+            receipt.update(endpoint_evidence=evidence, reservation_usd=None,estimated_cost_telemetry_usd=None if estimate is None else str(estimate))
             if is_v2(job):
                 receipt.update(reasoning_policy=evidence["reasoning_policy"], token_accounting=evidence["accounting"], reasoning=dict(request["reasoning"]))
+            if not Path(ledger).is_file():fail('EXISTING_LEDGER_REQUIRED')
             key_data = transport.request("GET", "key").get("data", {})
             unlimited = "limit" in key_data and "limit_remaining" in key_data and key_data["limit"] is None and key_data["limit_remaining"] is None
-            if unlimited:
-                receipt["server_key_limit_status"] = "UNLIMITED_OBSERVED"
-                receipt["observed_key_limits"] = {"limit": None, "limit_remaining": None}
-                if not owner_local_cap_only:
-                    fail("LIVE_BLOCKED_KEY_LIMIT")
-                receipt["override"] = "EXPLICIT_OWNER_LOCAL_CAP_FOR_THREE_SMOKES"
-                remaining = None  # no invented server cap; reserve checks actual local remainder
-            else:
-                limit = money(key_data.get("limit"), "LIVE_BLOCKED_KEY_LIMIT")
-                remaining = money(key_data.get("limit_remaining"), "LIVE_BLOCKED_KEY_LIMIT")
-                if limit <= 0 or remaining > limit:
-                    fail("LIVE_BLOCKED_KEY_LIMIT")
-                receipt["server_key_limit_status"] = "FINITE_VERIFIED"
-                receipt["verified_key_limit_usd"] = str(limit)
-                receipt["verified_key_remaining_usd"] = str(remaining)
-            reserve_options = {"owner_local_cap_only": owner_local_cap_only}
-            if is_v2(job):
-                reserve_options["profile"] = job["profile"]
-                read_timeout = getattr(transport, "read_timeout", 330)
-                if not isinstance(read_timeout, (int, float)) or isinstance(read_timeout, bool) or not 0 < read_timeout <= 1500:
-                    fail("UNBOUNDED_TRANSPORT_TIMEOUT")
-                reserve_options["lease_seconds"] = max(900, math.ceil(read_timeout + 150))
-            token = reserve(ledger, budget, hashlib.sha256(secret.encode()).hexdigest(), remaining, estimate, **reserve_options)
-            if is_v2(job):
-                lease_reader = globals().get("reservation_metadata")
-                receipt["reservation_lease"] = lease_reader(ledger, token) if callable(lease_reader) else {"status": "LEDGER_HELPER_NOT_AVAILABLE_IN_ISOLATED_CANDIDATE"}
+            if unlimited:fail('LIVE_BLOCKED_KEY_LIMIT')
+            limit=money(key_data.get('limit'),'LIVE_BLOCKED_KEY_LIMIT');remaining=money(key_data.get('limit_remaining'),'LIVE_BLOCKED_KEY_LIMIT')
+            if limit!=SERVER_KEY_LIMIT_PIN or remaining>limit or key_data.get('limit_reset')is not None:fail('SERVER_KEY_AUTHORITY_CHANGED')
+            receipt.update(server_key_limit_status='FINITE_UNCHANGED_VERIFIED',verified_key_limit_usd=str(limit),verified_key_remaining_usd=str(remaining))
+            receipt['financial_policy']={'authority':FINANCIAL_AUTHORITY,'local_caps':None,'diagnostic_reserve_usd':None,'credit_balance_status':'UNKNOWN','automatic_retry':False,'cost_estimate_is_admission':False}
+            owner=digest({'run_dir':str(target.resolve()),'task_id':job['task_id']})
+            token=posthoc_start(ledger,hashlib.sha256(secret.encode()).hexdigest(),'call-'+uuid.uuid4().hex,digest(request),owner)
             response = transport.request("POST", "chat/completions", request)
             generation = {}
             gid = response.get("id")
@@ -1469,8 +1526,7 @@ def run(job, metadata, run_dir, ledger=None, budget=None, transport=None, mock=F
             receipt["acceptance"]["API_SUCCESS"] = "MOCK_ONLY" if mock or replay else ("PASS" if receipt["api_status"] == "OK" else "FAIL")
         usage, cost = usage_cost(response, generation)
         receipt.update(usage=usage, cost_usd=str(cost), actual_model=response.get("model"), actual_generation_model=generation.get("model"), model_identity={"requested_alias": request["model"], "canonical_pin": CANONICAL_MODEL_PINS[request["model"]], "response_observed": response.get("model"), "generation_observed": generation.get("model")}, actual_provider=response.get("provider"), observed_endpoint={k: generation.get(k, response.get(k)) for k in ("provider_endpoint", "service_tier", "quantization")})
-        if cost > estimate:
-            fail("COST_BOUND_EXCEEDED")
+        receipt['cost_exceeds_nonbinding_estimate']=None if estimate is None else cost>estimate
         receipt["route_verification"] = {}
         output = validate_response(response, generation, job, secret, endpoint_evidence=evidence, verification_evidence=receipt["route_verification"])
         if is_v2(job):
@@ -1493,7 +1549,9 @@ def run(job, metadata, run_dir, ledger=None, budget=None, transport=None, mock=F
     finally:
         if token:
             try:
-                settle(ledger, token, cost)
+                gid=response.get('id')if isinstance(locals().get('response'),dict)else None
+                proof=locals().get('generation')or locals().get('response')or {}
+                posthoc_result(ledger,hashlib.sha256(secret.encode()).hexdigest(),token,owner,gid,cost,digest(proof),evidence_kind='generation_record'if locals().get('generation')else'response_usage')
             except Exception:
                 receipt["verification"] = "LEDGER_SETTLEMENT_ERROR"
         receipt["execution_cost_status"] = "KNOWN" if cost is not None else ("UNKNOWN" if token else "NOT_SENT")

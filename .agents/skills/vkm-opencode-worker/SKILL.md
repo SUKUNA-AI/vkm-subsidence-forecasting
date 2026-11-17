@@ -11,7 +11,7 @@ description: "Запускать из Codex ограниченные инстр�
 
 Прочитай `references/OPERATIONS.md`; при незавершённой установке выполни полный `CODEX_TASK_RU.md` из корня интегрированного runtime. Обнаружь его фактическое расположение через проектный `VKM_OPENCODE_BUNDLE_ROOT`/документированную конфигурацию; не предполагай sibling-layout. Установку, host manifest и MCP выполняешь ты. Пользователю передаётся только окно авторизации.
 
-Не запускать Ori/Hermes/DeepSeek Harness/Claude Code, не переносить OpenCode в WSL и не трогать подписку основного Codex. Не обходить native qualification, budget guard или pending state.
+Не запускать Ori/Hermes/DeepSeek Harness/Claude Code, не переносить OpenCode в WSL и не трогать подписку основного Codex. Не обходить native qualification, HTTP/tool guards или ownership locks.
 
 ## Выбрать задачу и контекст
 
@@ -19,16 +19,27 @@ description: "Запускать из Codex ограниченные инстр�
 
 Сценарии: `code_investigation`, `structural_change`, `source_research`, `independent_review`. Активные API-профили: DeepSeek для кода/тестов, Hydrogen для адресного визуального анализа, Opus для независимого ревью. Kimi через API запрещён текущим решением владельца; его подписочный маршрут проверяется отдельно. Выбор API-профиля определяется проверенными capabilities и задачей; профиль не считается доказательством качества. Подключай только нужные MCP-tools из сохранённого tools/list. В `required_tools` укажи конкретные действия, без которых задача не считается инструментально выполненной.
 
+## Новый управляемый Harness
+
+Если в `$CODEX_HOME/harness-tools.json` (либо `~/.codex/harness-tools.json`)
+есть проверенная конфигурация VKM Harness, используй её постоянный controller
+и выбранный Tool Profile: [HARNESS17.md](references/HARNESS17.md).
+Перед вызовом проверь реальный package/source hash и текущий контракт запуска.
+Это интеграция с тем же OpenRouter accounting, а не отдельный бюджет.
+Один model run должен реально вызвать нужные tools и пройти независимые проверки.
+Исторический standalone launcher ниже сохранён для явного совместимого режима;
+не переключайся на него автоматически при отказе новой квалификации.
+
 ## Запуск
 
 Runtime — `tools/vkm_opencode_worker/` от корня PUBLIC. Собери `vkm.opencode.job/2` с точными `read_paths` и `edit_paths`. Сам выполни `plan`, проверь config/model/provider/permissions/skill/base SHA; затем `run` через `tools/vkm_opencode_worker/tools/Invoke-VkmWorker.ps1`. Нет готового valid host — сначала наладь установку, не проси пользователя заполнить template. Secret только через существующий разрешённый env/credential store.
 
-Один worker использует один отдельно закреплённый worktree. Wrapper ограничивает steps/time/output, применяет общий существующий ledger с явно подтверждённым total (текущий TOTAL40, исторический TOTAL20 сохраняется) и сохраняет patch/new files/report. Нужны current native и accounting qualification с hash именно текущего кода. Серверный hard cap не заменяется estimate. Не запускай несколько владельцев записи одних объектов. Конфликт существующего runtime config устрани отдельной проверяемой интеграцией, не удалением исходного файла. Автоматических повторов/merge/production activation нет.
+Один worker использует один отдельно закреплённый worktree; один writer на checkout сохраняется. Технические steps/time/context/output bounds, native/accounting qualification и model/provider/HIGH/tool/secret guards действуют. Финансовая власть SERVER_KEY_CAP_ONLY_108 — серверный cap существующего ключа; local TOTAL40/per-profile/per-session/reserves отменены. Actual bills учитываются posthoc атомарно/однократно. Независимые задачи параллельны; неизвестная операция не повторяется автоматически.
 
 ## Завершение
 
 Прочитай receipt/handoff/events metadata и фактические файлы, самостоятельно запусти адресные тесты. Required tools должны быть реально вызваны; заявленный тест модели без независимого исполнения — не PASS. Любое scope violation требует расследования, не переносить весь diff автоматически.
 
-Сверь provider accounting и незавершённые запросы, создай `vkm.opencode.settlement/2` с реальными evidence, выполни reconcile. Это работа Codex, не ручная обязанность пользователя. Неизвестная стоимость не ноль. Не повышай/сбрасывай общий расходный бюджет без нового явного разрешения владельца; новая авторизация сохраняет прежние расходы и holds.
+Сверь actualusage/официальный generationGET. UNKNOWN не ноль; PosthocSession.reconcile_pending применяет подтверждённые счета однократно, затем закрывай pending конкретной задачи. Старые global pending/financial holds не блокируют независимые новые задачи; ownership locks/запрет retry той же неизвестной операции остаются. Текущий override: [SERVER_KEY_POLICY108.md](references/SERVER_KEY_POLICY108.md).
 
 В существующее хранилище перенеси только принятый краткий handoff со ссылками, версиями и статусом. Научные FACT/DERIVATION/INTERPOLATION/UNKNOWN не повышаются из ответа модели. Память агента не заменяет corpus/evidence. Отчёт должен разделять requested/observed, API/schema/tests/review/scientific acceptance.
