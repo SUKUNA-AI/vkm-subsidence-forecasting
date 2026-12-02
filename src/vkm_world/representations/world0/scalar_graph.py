@@ -261,6 +261,36 @@ class ScalarGraph:
         if state.q.shape!=(self._K0.shape[0],) or state.memory.shape!=self.km.shape:
             raise ValueError('state dimension mismatch')
 
+    def memory_on_linear_ramp(self, old, corrected_endpoint, dt_s):
+        """Return phase memory for a prescribed linear ramp of physical motion.
+
+        The caller supplies the corrected endpoint in this representation.
+        Mechanical qualification and the existing backward-Euler advance
+        retain their respective contracts.
+        """
+        from .maxwell_coefficients import _finite_scalar, linear_ramp_weights
+
+        self.validate_state(old)
+        endpoint = np.asarray(corrected_endpoint, dtype=float)
+        if endpoint.shape != old.q.shape or not np.isfinite(endpoint).all():
+            raise ValueError("A finite corrected endpoint in the graph basis is required")
+        message = "Finite nonnegative ramp time is required"
+        dt_s = _finite_scalar(dt_s, message)
+        if dt_s < 0:
+            raise ValueError(message)
+        if dt_s == 0 or len(self.km) == 0:
+            return old.memory.copy()
+        with np.errstate(over="ignore"):
+            ratios = self.inverse_tau * dt_s
+        unique, indices = np.unique(ratios, return_inverse=True)
+        weights = np.asarray([linear_ramp_weights(ratio) for ratio in unique])[indices]
+        branches = self._B.array()
+        memory = (weights[:, 0] * old.memory + weights[:, 1] * (branches @ old.q)
+                  + weights[:, 2] * (branches @ endpoint))
+        if not np.isfinite(memory).all():
+            raise ValueError("Ramp memory must be finite")
+        return memory
+
     def energy(self,state):
         self.validate_state(state);m=self.operators();e=m['B']@state.q-state.memory
         with np.errstate(over='ignore',invalid='ignore'):
