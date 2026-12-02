@@ -54,6 +54,22 @@ def test_analytic_parallel_phase_step_with_nonzero_memory():
     assert m['K0'][0,0]>0 # elastic UNKNOWN remainder survives at long time
 
 
+def test_warm_start_corrects_displacement_and_replays_memory_from_old_state():
+    g = graph()
+    old = g.state(np.linspace(0, .2, 6), np.linspace(-.03, .1, len(g.km)))
+    force = np.array([1., 0., 2., 0., 1., 0.])
+    baseline = g.advance(old, force, .25)
+    prediction = np.linspace(-2., 1., 6)
+    corrected = g.advance(old, force, .25, warm_start=prediction)
+    assert_allclose(corrected.state.q, baseline.state.q, atol=1e-13, rtol=0.)
+    assert_allclose(corrected.state.memory, baseline.state.memory, atol=1e-13, rtol=0.)
+    assert corrected.relative_force_residual < 1e-12
+    assert corrected.relative_energy_residual < 1e-12
+    assert_array_equal(old.q, np.linspace(0, .2, 6))
+    with pytest.raises(ValueError, match='finite warm start'):
+        g.advance(old, force, .25, warm_start=[np.inf] * 6)
+
+
 def test_prescribed_ramp_keeps_physical_phase_memory_under_coarsening():
     from scipy.linalg import expm
 

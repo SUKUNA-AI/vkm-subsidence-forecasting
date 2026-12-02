@@ -56,17 +56,22 @@ def block_preconditioner(A,nlayers):
         return b.ravel()
     return LinearOperator(A.shape,matvec=apply,dtype=float)
 
-def integrate(model,forces,dt,initial=None,rtol=1e-12):
+def integrate(model,forces,dt,initial=None,rtol=1e-12,*,warm_start=None):
     K0,B,km,rate=[model[k] for k in ('K0','B','km','inv_tau')];forces=np.asarray(forces,float);n=K0.shape[0];nb=len(km)
     if not np.isfinite(dt) or dt<=0 or forces.ndim!=2 or forces.shape[1]!=n or not np.isfinite(forces).all():raise ValueError('invalid path')
     q,z=(np.zeros(n),np.zeros(nb)) if initial is None else tuple(np.array(v,float,copy=True) for v in initial)
     if q.shape!=(n,) or z.shape!=(nb,) or not np.isfinite(q).all() or not np.isfinite(z).all():raise ValueError('invalid initial')
+    if warm_start is not None:
+        warm_start = np.array(warm_start, dtype=float, copy=True)
+        if warm_start.shape != q.shape or not np.isfinite(warm_start).all():
+            raise ValueError('finite warm start in the graph basis required')
     rr=dt*rate;ke=km/(1+rr);A=(K0+B.T@diags(ke)@B).tocsr();M=block_preconditioner(A,model['nlayers'])
     force_scale=max(1,np.linalg.norm(forces,axis=1).max());qs=[];zs=[];energy=[];residual=[];iterations=[]
-    for f in forces:
+    for step, f in enumerate(forces):
         rhs=f+B.T@(ke*z);counter=[0]
         def tick(_):counter[0]+=1
-        qn,info=cg(A,rhs,x0=q,M=M,rtol=rtol,atol=0,maxiter=4000,callback=tick)
+        guess = warm_start if step == 0 and warm_start is not None else q
+        qn,info=cg(A,rhs,x0=guess,M=M,rtol=rtol,atol=0,maxiter=4000,callback=tick)
         if info:raise RuntimeError(f'CG did not converge: {info}')
         new_d=B@qn;zn=(z+rr*new_d)/(1+rr);old=B@q-z;new=new_d-zn;dq=qn-q
         de=.5*(qn@(K0@qn)-q@(K0@q))+.5*np.dot(km,new**2-old**2);dis=np.dot(km*rr,new**2);num=.5*dq@(K0@dq)+.5*np.dot(km,(new-old)**2);work=f@dq
@@ -74,9 +79,8 @@ def integrate(model,forces,dt,initial=None,rtol=1e-12):
     return dict(q=np.array(qs),z=np.array(zs),energy_error=max(energy),force_residual=max(residual),iterations=iterations,A=A)
 
 
-# The assembly/restriction/integration functions above are retained verbatim from
-# the executed, validation-repaired scalar core. The transactional API below adds
-# immutable state and explicit physical-model versus representation bindings.
+# The transactional API below adds immutable state and separate bindings for the
+# physical model and its numerical representation.
 from dataclasses import dataclass
 import hashlib
 
@@ -315,8 +319,8 @@ class ScalarGraph:
             raise ValueError('nonfinite audit metric; accepted state unchanged')
         return GraphStep(state,de,dis,numerical,work,residual,balance,memory_residual)
 
-    def advance(self,old,force,dt,*,rtol=1e-12,acceptance_tolerance=1e-8):
-        """Pure transactional step; exceptions leave the immutable old state intact."""
+    def advance(self,old,force,dt,*,rtol=1e-12,acceptance_tolerance=1e-8,warm_start=None):
+        """Advance and audit a trial. A warm start initializes CG for positive dt."""
         from scipy.sparse.linalg import spsolve
         self.validate_state(old);self.energy(old);f=np.asarray(force,float)
         if f.shape!=old.q.shape or not np.isfinite(f).all():raise ValueError('finite nodal force vector required')
@@ -324,10 +328,12 @@ class ScalarGraph:
             raise ValueError('invalid time/tolerance')
         m=self.operators()
         if dt==0:
+            if warm_start is not None:
+                raise ValueError('warm start requires a positive time step')
             A=m['K0']+m['B'].T@diags(self.km)@m['B']
             q=spsolve(A.tocsc(),f+m['B'].T@(self.km*old.memory));z=old.memory
         else:
-            result=integrate(m,f[None,:],dt,(old.q,old.memory),rtol=rtol)
+            result=integrate(m,f[None,:],dt,(old.q,old.memory),rtol=rtol,warm_start=warm_start)
             q,z=result['q'][0],result['z'][0]
         step=self.audit(old,q,z,f,dt)
         if max(step.relative_force_residual,step.relative_energy_residual,step.relative_memory_residual)>acceptance_tolerance:
