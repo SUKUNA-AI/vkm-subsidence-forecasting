@@ -1,6 +1,8 @@
 """Exact restart identity and integrity for the finite-event mechanical state."""
 import hashlib,json
 import os
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import numpy as np
@@ -30,6 +32,52 @@ def array_digest(value):
 def sparse_digest(a):
     a=a.tocsr();return dict(shape=a.shape,data=array_digest(a.data),indices=array_digest(a.indices),indptr=array_digest(a.indptr))
 def signature(payload):return hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+
+
+def _native_payload(fields, layout):
+    if not isinstance(fields, Mapping) or not layout or set(fields) != set(layout):
+        raise ValueError('native fields differ from the declared layout')
+    result = {}
+    for name, shape in layout.items():
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', name):
+            raise ValueError('invalid native field name')
+        value = np.asarray(fields[name])
+        if value.dtype != np.float64 or value.shape != tuple(shape) or not np.isfinite(value).all():
+            raise ValueError(f'invalid native field: {name}')
+        result[name] = value
+    return result
+
+
+def _native_metadata(fields, clock_s, identity, scope):
+    if type(clock_s) is not int or clock_s < 0 or clock_s > np.iinfo(np.int64).max:
+        raise ValueError('native calendar clock must be an exact nonnegative int64 second')
+    if not all(isinstance(value, str) and value for value in (identity, scope)):
+        raise ValueError('native state requires a dependency identity and scope')
+    return {'schema': 'vkm.native-physical-state/1', 'clock_s': clock_s, 'identity': identity,
+            'scope': scope, 'field_sha256': {name: array_digest(value) for name, value in fields.items()}}
+
+
+def save_native_fields(path, fields, *, layout, clock_s, identity, scope):
+    """Durably write all declared native FP64 fields as one checkpoint payload."""
+    payload = {name: value.copy() for name, value in _native_payload(fields, layout).items()}
+    metadata = _native_metadata(payload, clock_s, identity, scope)
+    _atomic_save(path, metadata_json=json.dumps(metadata, sort_keys=True),
+                 **{f'field_{name}': value for name, value in payload.items()})
+
+
+def load_native_fields(path, *, layout, clock_s, identity, scope):
+    """Verify exact fields, dependency identity, phase and physical clock before reopening."""
+    with np.load(path, allow_pickle=False) as data:
+        names = {'metadata_json', *(f'field_{name}' for name in layout)}
+        if len(data.files) != len(names) or set(data.files) != names:
+            raise ValueError('native checkpoint schema mismatch')
+        payload = _native_payload({name: data[f'field_{name}'] for name in layout}, layout)
+        expected = _native_metadata(payload, clock_s, identity, scope)
+        if data['metadata_json'].item() != json.dumps(expected, sort_keys=True):
+            raise ValueError('native state clock, scope, dependencies or field hashes changed')
+    return payload
+
+
 def state_digest(x,v,flux,step,identity):
     return signature(dict(x=array_digest(x),v=array_digest(v),flux=array_digest(flux),step=int(step),identity=identity))
 def save(path,x,v,flux,step,identity):

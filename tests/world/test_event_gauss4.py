@@ -64,3 +64,27 @@ def test_interrupted_event_checkpoint_preserves_previous_state(tmp_path, monkeyp
         save(path, x + 1, v, flux, 3, "event-identity", *extra)
     assert target.read_bytes() == before
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_full_native_checkpoint_retains_plastic_and_hereditary_state(tmp_path):
+    fields = {'U': np.array([-0.0, 0.25]), 'Q': np.array([0.1, -0.25]),
+              'ep': np.array([[0.03, 0.04]]), 'chi': np.array([[0.2, -0.1]])}
+    options = dict(layout={name: value.shape for name, value in fields.items()},
+                   clock_s=205124400, identity='checked dependencies', scope='diagnostic POST')
+    path = tmp_path / 'state.npz'
+    state_io.save_native_fields(path, fields, **options)
+    restored = state_io.load_native_fields(path, **options)
+    assert all(v.tobytes() == restored[name].tobytes() for name, v in fields.items())
+    for key, value in [('clock_s', 205124401), ('identity', 'other basis'), ('scope', 'PRE')]:
+        with pytest.raises(ValueError, match='clock, scope, dependencies'):
+            state_io.load_native_fields(path, **{**options, key: value})
+    saved = path.read_bytes()
+    with pytest.raises(ValueError, match='declared layout'):
+        state_io.save_native_fields(path, {k: v for k, v in fields.items() if k != 'chi'}, **options)
+    assert path.read_bytes() == saved
+    with np.load(path, allow_pickle=False) as data:
+        payload = {name: data[name] for name in data.files}
+    payload['field_chi'][0, 0] += 1.
+    np.savez(path, **payload)
+    with pytest.raises(ValueError, match='field hashes changed'):
+        state_io.load_native_fields(path, **options)
