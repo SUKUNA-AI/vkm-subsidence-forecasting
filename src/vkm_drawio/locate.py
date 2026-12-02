@@ -1,6 +1,6 @@
 """Find the draw.io Desktop executable (never cached across processes: the Store install path is versioned).
 
-Order: ``VKM_DRAWIO_EXE`` (ignored when empty or an unexpanded ``${…}`` literal, as Claude Code leaves unset variables)
+Order: ``VKM_DRAWIO_EXE`` (ignored when empty or an unexpanded ``${…}`` literal)
 → Microsoft Store package ``draw.io.draw.ioDiagrams`` via ``Get-AppxPackage`` (``<InstallLocation>\\app\\draw.io.exe``)
 → ``%ProgramFiles%\\draw.io`` → ``%LOCALAPPDATA%\\Programs\\draw.io`` → ``PATH`` (``draw.io``, ``drawio``).
 

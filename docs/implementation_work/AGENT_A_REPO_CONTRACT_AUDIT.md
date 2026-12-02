@@ -481,7 +481,6 @@ patent, front_matter, bibliographic_index, reference_tables, dataset, methodical
     - путь клона PRIVATE в домашнем каталоге облачной VM;
     - Windows-путь этого клона диплома вида `<буква>:\Диплом` (в коде — с конкретной буквой);
     - `work/ocr/` — в `.md` разрешён, в коде и данных запрещён;
-    - `/home/` + `user/`, `/tmp/` + `claude-`, `/root/` + `.claude/`.
   - Исключения: `docs/reset_2026_09/run_kit/` для всего, кроме `.py`; файлы, в пути которых есть
     `governance/leakage.py` или `test_leakage`.
 - **Не проверяется ничем:**

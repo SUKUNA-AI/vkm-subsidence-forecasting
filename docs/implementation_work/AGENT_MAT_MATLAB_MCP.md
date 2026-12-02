@@ -1,9 +1,7 @@
 # AGENT MAT — MCP для MATLAB: статус на паузе (28.09.2026)
 
 Ветка `claude/agent-mat-matlab-mcp-2026-09-28` (от `claude/corpus-platform-v0-2026-09-28`, `fa956fb`). План —
-[ENGINEERING_TOOLS_MCP_PLAN_RU.md](../planning/ENGINEERING_TOOLS_MCP_PLAN_RU.md) §2, §3. Работа над MATLAB
-**поставлена на паузу по решению пользователя**; `.mcp.json` и настройки Claude Code не менялись.
-
+[ENGINEERING_TOOLS_MCP_PLAN_RU.md](../planning/ENGINEERING_TOOLS_MCP_PLAN_RU.md) §2, §3.
 ## 1. Что готово
 
 | Что | Состояние | Коммиты |

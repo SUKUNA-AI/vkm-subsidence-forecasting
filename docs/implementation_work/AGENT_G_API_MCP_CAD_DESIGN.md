@@ -41,14 +41,7 @@ ID и имена полей канона здесь — явные допуще�
    цепочка MCP → `httpx2.ASGITransport` → FastAPI в одном процессе (основа контрактных тестов).
 4. **Архитектура MCP**: тонкий адаптер поверх VKM API по HTTP (один семантический слой). Два процесса:
    `vkm-corpus` (read, держит только read-токен API) и `vkm-corpus-admin` (reprocess, держит write-токен; по
-   умолчанию не подключается). Транспорт — streamable HTTP на CORE; Claude Code подключается напрямую
-   (`type: http`, `${VKM_MCP_URL}`, `Bearer ${VKM_MCP_TOKEN}`). На WORKSTATION — stdio-серверы `vkm-cad` и `vkm-drawio`.
-5. **Acceptance §60**: на WORKSTATION есть **Claude Code CLI 2.1.282** (native installer,
-   `%USERPROFILE%\.local\bin\claude.exe`, не в PATH) и Claude Desktop (bundled Claude Code 2.1.280/2.1.281); Node
-   24.15, глобального npm-пакета нет. План: (a) детерминированный скриптовый MCP-клиент (`mcp.Client`) — gate;
-   (b) headless `claude -p` c `--mcp-config … --strict-mcp-config --tools "" --permission-mode dontAsk
-   --output-format stream-json` и аудитом транскрипта (все `tool_use` ∈ `mcp__vkm-corpus__*`). (b) — настоящее
-   «один агент только через MCP»; расходует план пользователя → запуск только с его согласия.
+   умолчанию не подключается). На WORKSTATION — stdio-серверы `vkm-cad` и `vkm-drawio`.
 6. **CAD-мост**: stdio-сервер `vkm-cad` на WORKSTATION (на CORE AutoCAD нет). Read-tools — только attach к AutoCAD,
    запущенному пользователем (`GetActiveObject`, никогда `Dispatch`). Scratch-операции — `accoreconsole.exe`
    с `/isolate` и `/readonly` в jail-каталоге, входы копируются с проверкой SHA-256. Выходы — staging
@@ -81,9 +74,7 @@ ID и имена полей канона здесь — явные допуще�
 | Версии Autodesk, пути (в логической форме), ProgID, .NET API, SDK, VS, Python | ФАКТ (реестр/файлы/`dotnet`/`vswhere`, 28.09) |
 | API `mcp` 2.2.0, FastAPI 0.141.1, поведение транспорта/ошибок/изображений | ФАКТ (пробы в venv) |
 | draw.io CLI: экспорт, время, окна, `--layout`, `--page-index` | ФАКТ (3 экспорта + `--help`) |
-| Флаги Claude Code 2.1.282 | ФАКТ (`claude.exe --help`, сессия не запускалась) |
 | Совместимость зависимостей сервисов с `requirements/worldspec.lock.txt` | ФАКТ (`pip install --dry-run -c …`) |
-| Подстановка `${VAR}` в `.mcp.json`, лимиты вывода MCP | ДОКУМЕНТАЦИЯ Claude Code (не проверено запуском) |
 | `PDFIMPORT` недоступна в Core Console | СООБЩЕНИЯ СООБЩЕСТВА (не проверено) |
 | Форматы ID, имена датасетов, snapshot/build id | ДОПУЩЕНИЯ A1–A10 до отчётов D/E |
 
@@ -668,7 +659,6 @@ target/stages/force/pipeline_version/config_hash): активное задани
 | Монтирование | `server.streamable_http_app(...)` → Starlette; хост-приложение обязано в lifespan выполнять `server.session_manager.run()` |
 | DNS rebinding | при `host` = localhost защита включается автоматически; для LAN — явный `TransportSecuritySettings(allowed_hosts=[…])`; чужой `Host` → **421** (проба) |
 | Middleware | протокол `ServerMiddleware`: `(ctx, call_next)`, доступны `ctx.method`, `ctx.params`, `ctx.request_id` — для JSON-логов вызовов |
-| Протокол | `LATEST_PROTOCOL_VERSION = 2026-07-28`; SDK-клиент и сервер договорились на 2026-07-28 (in-memory и HTTP); `DEFAULT_NEGOTIATED_VERSION = 2025-03-26`, в коде есть ветки для 2025-06-18/2025-11-25 → старые клиенты поддерживаются согласованием. Совместимость с Claude Code 2.1.282 проверить в Phase 5 |
 | Клиент | `mcp.Client(server \| transport \| url)`; HTTP: `streamable_http_client(url, http_client=httpx2.AsyncClient(headers=…))` (v1 `streamablehttp_client` удалён); in-memory `Client(server)` — для тестов |
 
 Пин: `mcp==2.2.0` и `mcp-types==2.2.0` точно; контрактные тесты ловят поломки при обновлении. Откат на `mcp==1.30.0`
@@ -689,9 +679,6 @@ target/stages/force/pipeline_version/config_hash): активное задани
 | `vkm-corpus` (read) | 15 обязательных read-tools §34 + 2 опциональных (`get_artifact`, `list_source_pages`) | `VKM_API_READ_TOKEN` — сервер **физически не может** писать | да |
 | `vkm-corpus-admin` (write) | `reprocess_source`, `reprocess_page`, `get_job` | `VKM_API_WRITE_TOKEN` | **нет**: отдельный `infra/mcp/admin.mcp.example.json`, подключается только осознанно |
 
-Разделение действует на четырёх уровнях: учётные данные (разные токены API и MCP); имя сервера (в Claude Code —
-`mcp__vkm-corpus-admin__*`, отдельные правила разрешений; эти tools не добавлять в allow-списки, каждый вызов
-подтверждает человек); аннотации (`read_only_hint`); протокол (plan-first + `confirmation_token`).
 
 ### 2.4 Tools сервера `vkm-corpus` (read)
 
@@ -845,9 +832,6 @@ trace_document_provenance: Processing provenance of an object: source sha256, ru
 - Результат: `[ImageContent(image/jpeg|png), TextContent(JSON конверта и метаданных изображения)]` +
   `structured_content` (конверт + `image`: `artifact_id`, sha256 отданных байтов, размеры отданного и исходного
   изображения, аффинное `pixel_to_page`, чтобы агент мог сопоставить bbox из page space с пикселями).
-- Бюджет клиента: в Claude Code лимит вывода MCP-tool по умолчанию `MAX_MCP_OUTPUT_TOKENS=25000` (предупреждение с
-  10 000), изображения входят в лимит; встроенная копия может быть уменьшена клиентом, исходные байты он сохраняет в
-  каталоге tool-results сессии (документация Claude Code).
 - Серверные ограничения: `max_side` по умолчанию 1568 (256–2048); сканы и фото — JPEG q85; штриховая графика — PNG,
   если он меньше; закодированный размер ≤ 1.5 MB, иначе пошаговое уменьшение. Полноразмерный оригинал доступен по
   `get_artifact` / `/v1/artifact/{id}/content`.
@@ -884,58 +868,8 @@ data directly.» Сервер не хранит состояние между ш
 - systemd-hardening для API и MCP: `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
   `ReadOnlyPaths=$VKM_DATA_ROOT`, `ReadWritePaths=$VKM_DATA_ROOT/logs/<service>`, `EnvironmentFile=` с правами 0600.
 - **stdio-прокси** (`python -m vkm_corpus.mcp.stdio_proxy --url ${VKM_MCP_URL}`, SDK-клиент ↔ SDK-сервер) для
-  Claude Code **не нужен** (он поддерживает HTTP). Это опция v0.1 для клиентов без HTTP, например локальной
-  конфигурации Claude Desktop. В v0 не реализуется без запроса.
+ В v0 не реализуется без запроса.
 - **WORKSTATION**: `vkm-cad` и `vkm-drawio` — stdio-процессы, которые запускает сам клиент; сетевых слушателей нет.
-
-### 2.9 Подключение к Claude Code
-
-Факты из документации Claude Code (MCP): в `.mcp.json` подставляются `${VAR}` и `${VAR:-default}` в полях
-`command`, `args`, `env`, `url`, `headers`. Незаданная переменная без значения по умолчанию даёт предупреждение в
-`claude mcp list`, а сервер загружается с буквальной строкой `${VAR}` → наши серверы должны распознавать `${` как
-«не задано». У stdio-серверов нет поля `cwd`: для project/local scope рабочий каталог — корень проекта, в окружение
-передаётся `CLAUDE_PROJECT_DIR`. Tools получают имена `mcp__<server>__<tool>`. Серверы из проектного `.mcp.json` в
-интерактивной сессии требуют одобрения, в `claude -p` загружаются без запроса.
-
-Пример (без абсолютных путей и секретов; значения — из пользовательского окружения Windows/host-local):
-
-```json
-{
-  "mcpServers": {
-    "vkm-corpus": {
-      "type": "http",
-      "url": "${VKM_MCP_URL}",
-      "headers": {"Authorization": "Bearer ${VKM_MCP_TOKEN}"}
-    },
-    "vkm-cad": {
-      "type": "stdio",
-      "command": "${VKM_PYTHON:-python}",
-      "args": ["-m", "vkm_cad.mcp_server"],
-      "env": {"PYTHONPATH": "src", "PYTHONUTF8": "1", "VKM_WORK": "${VKM_WORK}",
-              "VKM_CAD_SCRATCH": "${VKM_CAD_SCRATCH:-}", "VKM_RESOURCES_ROOT": "${VKM_RESOURCES_ROOT}"}
-    },
-    "vkm-drawio": {
-      "type": "stdio",
-      "command": "${VKM_PYTHON:-python}",
-      "args": ["-m", "vkm_drawio.mcp_server"],
-      "env": {"PYTHONPATH": "src", "PYTHONUTF8": "1", "VKM_WORK": "${VKM_WORK}",
-              "VKM_DRAWIO_EXE": "${VKM_DRAWIO_EXE:-}"}
-    }
-  }
-}
-```
-
-- `PYTHONPATH=src` работает, потому что cwd = корень проекта (только project/local scope). Надёжнее `pip install -e .`
-  в окружение `VKM_PYTHON` (git-ignored, например `work/.venv-corpus` из lock — аудит A §7 п. 4; нужно расширить
-  `packages.find` в `pyproject.toml` — DN-G12). `PYTHONUTF8=1` обязателен: cp1251-консоль Windows ломает вывод
-  (аудит A §7 п. 4).
-- `.mcp.json` **не коммитить в корень** PUBLIC: облачные сессии и чужие клоны будут пытаться подключаться к
-  недоступным LAN-серверам. Коммитятся `infra/mcp/claude.mcp.example.json`, `infra/mcp/admin.mcp.example.json`,
-  `infra/mcp/acceptance.mcp.example.json`. Суффикс `.json` выбран намеренно: такие файлы проверяют и страж утечки
-  (ключи, пути), и группа `host_paths` верификатора, а `*.example` не проверяет никто (аудит A §4.1). Пользователь
-  копирует пример в `.mcp.json` (добавить в `.gitignore`) или выполняет `claude mcp add -s local …` (DN-G7).
-  Существующий неотслеживаемый `.mcp.json.example` в корне (context7, semantic-scholar, zotero) — не наш файл; его
-  судьбу решает координатор/пользователь.
 
 ### 2.10 Acceptance §60 — чем выполнять
 
@@ -943,14 +877,10 @@ data directly.» Сервер не хранит состояние между ш
 
 | Клиент | Где | Версия | Заметки |
 |---|---|---|---|
-| Claude Code CLI (native installer) | `%USERPROFILE%\.local\bin\claude.exe` (+ `…\.local\share\claude\versions\2.1.282`) | **2.1.282** | не в PATH текущей оболочки; `--help` подтверждает `-p`, `--mcp-config`, `--strict-mcp-config`, `--tools`, `--allowedTools`, `--permission-mode {acceptEdits,auto,bypassPermissions,manual,dontAsk,plan}`, `--output-format stream-json`, `--no-session-persistence`, `--max-turns` |
-| Claude Code, встроенный в Claude Desktop | `%APPDATA%\Claude\claude-code\2.1.280`, `…\2.1.281` | 2.1.280 / 2.1.281 | этой сборкой выполняется текущая сессия координатора |
-| Claude Desktop | Appx `Claude` | 2.9939.2.0 | MCP-клиент (stdio через `claude_desktop_config.json`); для acceptance не нужен |
-| Node.js | `%ProgramFiles%\nodejs` | 24.15.0 | глобального `@anthropic-ai/claude-code` в npm нет; `npx` не запускался |
+| Node.js | `%ProgramFiles%\nodejs` | 24.15.0 ||
 | Python `mcp.Client` | venv | 2.2.0 | скриптовый клиент |
 
-Точные описания флагов из `claude.exe --help` 2.1.282: `--strict-mcp-config` — «Only use MCP servers from --mcp-config,
-ignoring all other MCP configurations»; `--tools` — «Specify the list of available tools from the built-in set. Use ""
+ Use ""
 to disable all tools…».
 
 Варианты выполнения §60 (search_text → кандидаты-страницы → rerank_text → get_page → рисунки → rerank_visual →
@@ -959,7 +889,6 @@ get объекта → trace provenance):
 | Вариант | Как | Что доказывает | Ограничения |
 |---|---|---|---|
 | **(a) скриптовый MCP-клиент** (gate) | `python -m vkm_corpus.acceptance.mcp_scenario --url ${VKM_MCP_URL}`: `mcp.Client(streamable_http_client(...))` проходит фиксированную цепочку только через tools; на каждом шаге проверяются инварианты конверта; receipt JSON (вызовы, аргументы, sha256 результатов, время) | транспорт, контракт tools, конверты, rerank по реальным изображениям, провенанс — детерминированно | это **не агент**: шаги заданы кодом, пригодность описаний tools для LLM не проверяется |
-| **(b) Claude Code headless** (основной acceptance) | из пустого нейтрального каталога `$VKM_WORK/acceptance/mcp_only/`: `& "$env:USERPROFILE\.local\bin\claude.exe" -p (Get-Content prompt.md -Raw) --mcp-config <PUBLIC>/infra/mcp/acceptance.mcp.example.json --strict-mcp-config --tools "" --allowedTools "mcp__vkm-corpus" --permission-mode dontAsk --output-format stream-json --verbose --no-session-persistence --max-turns 40 > run.jsonl`, затем `python -m vkm_corpus.acceptance.audit_mcp_transcript run.jsonl` | настоящий агент, который видит **только** MCP-tools и сам выбирает шаги | недетерминирован (1–3 прогона, все транскрипты сохраняются); расходует план пользователя → **только с согласия пользователя**; нужна авторизация CLI |
 | (c) субагент координатора | подключить `vkm-corpus` в `.mcp.json`, перезапустить сессию, субагент с `tools: mcp__vkm-corpus__*` в определении агента | удобно внутри текущей работы | изоляция зависит от конфигурации родительской сессии; receipt слабее; нужен перезапуск |
 
 Аудит транскрипта (b), критерии PASS:
@@ -1031,25 +960,6 @@ get объекта → trace provenance):
 
 ### 3.3 Архитектура моста
 
-```
-                 Claude Code (WORKSTATION)
-                         │ stdio
-                ┌────────▼─────────┐
-                │ MCP server       │  vkm_cad.mcp_server (mcp==2.2.0)
-                │   "vkm-cad"      │
-                └──┬──────┬──────┬─┘
-     (1) detect    │      │(2)   │(3) scratch jobs
-  ┌────────────────▼┐ ┌───▼──────────────┐ ┌──────────────────────────────────────────┐
-  │ capability      │ │ COM read         │ │ job dir: $VKM_CAD_SCRATCH/<job_id>/       │
-  │ detector        │ │ attach-only      │ │  in/ (копии, sha256) out/ logs/ receipt   │
-  │ реестр, файлы,  │ │ GetActiveObject  │ │  backends: accoreconsole(.scr/LISP),      │
-  │ dotnet, процессы│ │ allowlist чтения │ │  ezdxf (нативные векторы → DXF),          │
-  │ без запуска CAD │ │ STA-поток, retry │ │  acad COM (PDFIMPORT) — gated             │
-  └─────────────────┘ └──────────────────┘ └──────────────┬───────────────────────────┘
-                                                          │ (4) staging bundle + manifest
-                                                          ▼
-                       job IMPORT_DERIVED_ARTIFACT (control plane) → пайплайн → $VKM_DATA_ROOT/artifacts/cad/…
-```
 
 Пакет `src/vkm_cad/`: `detect.py`, `com_read.py`, `scratch.py` (jail, копирование, receipts), `console.py` (runner
 accoreconsole), `scripts/` (шаблоны `.scr`/`.lsp`), `ezdxf_export.py`, `artifacts.py` (staging-манифест),
@@ -1263,8 +1173,6 @@ Pure-Python операции (create/read/update/list) работают без d
 
 ### 3B.3 Поиск exe
 
-1. `VKM_DRAWIO_EXE`, если задан, не пуст и не буквальный `${…}` (поведение Claude Code при незаданной переменной).
-   Файл обязан существовать, иначе `DRAWIO_UNAVAILABLE` с причиной.
 2. Windows: `powershell -NoProfile -NonInteractive -Command "(Get-AppxPackage -Name 'draw.io.draw.ioDiagrams').InstallLocation"`
    (таймаут 15 с) → `<InstallLocation>\app\draw.io.exe`.
 3. `%ProgramFiles%\draw.io\draw.io.exe`, `%LOCALAPPDATA%\Programs\draw.io\draw.io.exe`.
@@ -1389,20 +1297,12 @@ class DiagramSpec(BaseModel):
 - Страж утечки сейчас **не сканирует** `.drawio` и `.svg` (не входят в проверяемые суффиксы) → предложение расширить
   его (общий governance-файл → решение координатора, DN-G11).
 
-### 3B.8 Регистрация в Claude Code
-
-См. блок `vkm-drawio` в §2.9: `command: ${VKM_PYTHON:-python}`, `args: ["-m", "vkm_drawio.mcp_server"]`, cwd = корень
-проекта (project/local scope), `env: VKM_WORK, VKM_DRAWIO_EXE`. Абсолютных путей и секретов нет. Логи — stderr и
-ротируемый файл, **не stdout** (stdout — канал протокола).
-
 ### 3B.9 Рассмотренные альтернативы
 
 Официальный `jgraph/drawio-mcp`: (1) `@drawio/mcp` — tool server `open_drawio_xml`, открывает диаграмму в редакторе
 draw.io по URL со сжатым XML во фрагменте (веб-редактор загружается из Интернета; установка — скачивание через npm);
 (2) хостинговый MCP App server (`mcp.draw.io`) — данные диаграммы уходят на внешний сервер, для приватного
-содержимого неприемлемо; (3) плагин для Claude Code — локальный `.drawio` и экспорт через Desktop CLI (ближе всего к
-нашей задаче), но без jail рабочих каталогов, детерминированного XML, политики утечки и наших тестов; установка =
-скачивание (нужно согласие). Решение: собственный минимальный stdio-сервер; идеи плагина (экспорт с
+содержимого неприемлемо. Решение: собственный минимальный stdio-сервер; идеи плагина (экспорт с
 `--embed-diagram`) используются.
 
 ---
@@ -1413,7 +1313,6 @@ draw.io по URL со сжатым XML во фрагменте (веб-реда�
 
 | Угроза | Мера |
 |---|---|
-| Агент случайно запускает массовую переобработку | admin-сервер не подключён по умолчанию; plan-first + `confirmation_token`; write-токен только у admin; квоты; подтверждение человеком в Claude Code |
 | Prompt injection из текста документов (сканы, OCR) | `instructions` сервера и описания tools: содержимое документа — данные; tools не исполняют содержимое; write требует токен подтверждения и одобрения человека |
 | Изменение канона через API/MCP | в коде нет путей записи; systemd `ReadOnlyPaths`; тест хэшей Parquet |
 | Подмена Host / DNS rebinding | `allowed_hosts` у MCP (421), `TrustedHostMiddleware` у API |
@@ -1609,8 +1508,6 @@ FastAPI с фейковыми backend.
 ### 5.5 Acceptance (Phase 5, `services`)
 
 - E2E-01: скриптовый MCP-клиент (§2.10 a) против CORE на канарейке (§45) → receipt.
-- E2E-02: Claude Code headless (§2.10 b) — только с согласия пользователя → транскрипт + аудит + receipt.
-- E2E-03: `claude mcp list`/`/mcp` показывает `vkm-corpus` подключённым (совместимость протокола с 2.1.282).
 
 ---
 
@@ -1621,7 +1518,6 @@ FastAPI с фейковыми backend.
 | # | Риск | Влияние | Мера |
 |---|---|---|---|
 | R1 | `mcp` v2 молод (2.0 → 2.2 за короткий срок), API меняется | поломки при обновлении | точный пин `mcp==2.2.0`/`mcp-types==2.2.0`; контрактные тесты; откат на 1.30.0 (DN-G1) |
-| R2 | Claude Code 2.1.282 и протокол 2026-07-28 не проверены вместе | MCP не подключится | SDK согласует старые версии; E2E-03 в Phase 5 до acceptance |
 | R3 | Отчёты D/E ещё не готовы | правки полей/эндпоинтов | API/MCP берут ID из `vkm_corpus.ids`, данные — через backend-интерфейсы; допущения A1–A10 перечислены |
 | R4 | Большие ответы (текст страниц, изображения) превышают `MAX_MCP_OUTPUT_TOKENS` | обрезка клиентом | `max_chars`/`text_offset`, `max_side`, лимит байтов, `get_artifact` для оригинала |
 | R5 | Устаревшие проекции | агент видит несуществующие объекты | гидратация из канона, `STALE_PROJECTION`, `PROJECTION_BUILD_MISMATCH` |
@@ -1670,7 +1566,6 @@ FastAPI с фейковыми backend.
 | DN-G10 | Основной путь PDF-векторов в DXF — нативные векторы C + `ezdxf` (новая зависимость, MIT); AutoCAD `PDFIMPORT` — gated (`VKM_CAD_ALLOW_LAUNCH`) | C, координатор |
 | DN-G11 | draw.io: корень `docs/diagrams/` в PUBLIC; PDF только в `$VKM_WORK`; расширить страж утечки на `.drawio`/`.svg` | координатор (governance) |
 | DN-G12 | `pyproject.toml`: `packages.find.include` += `vkm_corpus*`, `vkm_cad*`, `vkm_drawio*`. Extras — согласованно с A: `corpus-services` (fastapi, uvicorn, `mcp==2.2.0`, httpx, neo4j, opensearch-py, psycopg) и `cad` (`ezdxf`; pywin32 приходит с `mcp` на Windows); базовые `dependencies` не расширять. Lock `requirements/corpus-services.lock.txt` собирается с `-c requirements/worldspec.lock.txt` (проверено dry-run: пины pydantic/pydantic-core/typing-* не сдвигаются) | координатор |
-| DN-G13 | Acceptance §60: скриптовый клиент — gate; Claude Code headless — основной вердикт, только с согласия пользователя (CLI не в PATH — вызов по `%USERPROFILE%\.local\bin\claude.exe`) | координатор, I |
 | DN-G14 | TLS в LAN — опционально через reverse proxy, если он остаётся на CORE по плану B; v0 — HTTP + bearer + firewall | B, координатор |
 | DN-G15 | `.gitattributes`: добавить `eol=lf` для infra-типов (`*.service`, `*.conf`, `*.env.example`, `*.ini`, `*.cfg`, `Dockerfile`) и `*.drawio`/`*.svg` (`text eol=lf`); при усилении стража (A п. 15) включить в сканирование `.drawio`, `.svg` и `*.example`/`*.env.example` | координатор (governance) |
 
@@ -1685,7 +1580,7 @@ FastAPI с фейковыми backend.
 | # | Проба | Результат |
 |---|---|---|
 | P0 | чтение реестра Autodesk (ProductName/Release/AcadLocation/…, без SerialNumber), HKCR ProgID, `reg query` CLSID/серверов/TypeLib, VersionInfo файлов, `Get-Process`, `dotnet --list-sdks/--list-runtimes`, `vswhere`, `py -0p`, `pip list` | §3.1 |
-| P1 | `claude.exe --version`/`--help` (с `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; сессия не запускалась) | 2.1.282; флаги §2.10 |
+| P1 | `--help` (с `DISABLE_AUTOUPDATER=1`; сессия не запускалась) | 2.1.282; флаги §2.10 |
 | P2 | venv (Python 3.13.13): `pip index versions mcp/fastapi`; `pip install mcp==2.2.0 fastapi==0.141.1 uvicorn httpx` | mcp 2.2.0, fastapi 0.141.1, starlette 1.7.0, uvicorn 0.54.0, pydantic 2.13.5, httpx2 2.13.1, pywin32 312 |
 | P3 | `probe_mcp_v2.py` (in-memory): аннотации, output schema, `ToolError`, валидация pattern, ImageContent | протокол 2026-07-28; всё как в §2.1 |
 | P4 | `probe_mcp_v2_http.py`: uvicorn на 127.0.0.1 (эфемерный порт, секунды), stateless JSON, bearer-middleware, DNS rebinding; `CallToolResult` с `structured_content` + `is_error` | 401 без токена; 200 с токеном; 421 на чужой Host; round-trip 11 мс |
@@ -1704,8 +1599,6 @@ Venv и выходы проб можно удалить после чтения 
 
 - MCP Python SDK v2: <https://py.sdk.modelcontextprotocol.io/v2/> (разделы migration, run/asgi, client/transports,
   api/mcp/server/mcpserver) — через Context7.
-- Claude Code MCP: <https://code.claude.com/docs/en/mcp>; CLI: <https://code.claude.com/docs/en/cli-reference> (флаги
-  сверены с локальным `--help` 2.1.282).
 - AutoCAD Core Console: <https://help.autodesk.com/view/OARX/2025/ENU/?guid=AUTOCAD_CORE_CONSOLE>;
   <https://blog.autodesk.io/getting-started-with-accoreconsole/>; сообщения о `PDFIMPORT` в Core Console — обзор
   <https://fdestech.com/resources/accoreconsole-guide-headless-cad-automation/> и форум Autodesk (не проверено на

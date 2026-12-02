@@ -59,7 +59,7 @@ NameList = Annotated[list[Annotated[str, Field(min_length=1, max_length=255)]] |
 JobId = Annotated[str, Field(pattern=r"^CADJ-\d{8}T\d{6}Z-[0-9a-f]{8}$", description="job_id from cad_job_create")]
 OptJobId = Annotated[str | None, Field(pattern=r"^CADJ-\d{8}T\d{6}Z-[0-9a-f]{8}$",
                                        description="existing job; omitted → a new job is created")]
-ObjName = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[^<>/\\\":;?*|=`]+$")]
+ObjName = Annotated[str, Field(min_length=1, max_length=100, pattern=r'^[^<>/\\":;?*|=`]+$')]
 LocalPath = Annotated[str, Field(min_length=3, max_length=1000,
                                  description="absolute path of a local file; it is only read and copied into the job")]
 Point2 = Annotated[list[float], Field(min_length=2, max_length=3)]

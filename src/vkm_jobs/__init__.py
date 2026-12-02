@@ -23,8 +23,7 @@ Stable API (engineering-tools plan §2; keep backwards compatible — other serv
   (sets ``LOST`` when the runner vanished), ``list``, ``wait``, ``read``, ``receipt``, ``cancel``,
   ``publish_receipt`` (→ ``docs/engineering_tools/receipts/<name>.json`` after :func:`vkm_jobs.redact.
   public_text_problems` and the leakage scan), ``pools``; :func:`vkm_jobs.service.git_info`.
-* Runner — ``python -m vkm_jobs.runner <job_dir>`` (:mod:`vkm_jobs.runner`), detached from the MCP server (survives a
-  Claude Code restart), Windows Job Object ``KILL_ON_JOB_CLOSE`` over the application tree (:mod:`vkm_jobs.procs`),
+* Runner — ``python -m vkm_jobs.runner <job_dir>`` (:mod:`vkm_jobs.runner`), detached from the MCP server, Windows Job Object ``KILL_ON_JOB_CLOSE`` over the application tree (:mod:`vkm_jobs.procs`),
   statuses ``QUEUED → RUNNING → SUCCEEDED | FAILED | CHECK_FAILED | TIMED_OUT | CANCELLED | LICENSE_UNAVAILABLE |
   LOST``.
 * Pools — :mod:`vkm_jobs.pools`: OS file locks per slot (``ansys`` 1, ``matlab`` 1, ``dpf`` 2, ``py`` 2;

@@ -208,6 +208,21 @@ def test_exact_non_ascii_git_root_keeps_its_inventory_and_commit_identity(tmp_pa
     assert _git(root, "rev-parse", "HEAD") == head
 
 
+@pytest.mark.parametrize("use_git", [False, True])
+def test_local_tool_environment_is_outside_verifier_inventory(tmp_path, use_git):
+    root = _tree(tmp_path / "repository", {
+        "README.md": "[real broken link](missing.md)\n",
+        "tools/agent-harness-venv/package/NOTICE.md": "[third-party broken link](absent.md)\n",
+    })
+    if use_git:
+        _git(root, "init", "-q")
+        _git(root, "add", "README.md")
+        _git(root, "commit", "-q", "-m", "synthetic inventory")
+    report = V.verify(root, groups=["markdown_links"], use_env=False)
+    broken = _checks(report)["markdown:links"]["details"]["broken"]["items"]
+    assert [item["target"] for item in broken] == ["missing.md"]
+
+
 def test_links_into_externalized_trees_are_nonblocking(tmp_path):
     root = _tree(tmp_path, {"docs/r.md": "[pdf](../inputs/sources/primary/x.pdf)\n"})
     report = V.verify(root, registry_path=REGISTRY, groups=["markdown_links"], use_env=False)

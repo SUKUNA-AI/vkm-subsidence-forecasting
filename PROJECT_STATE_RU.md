@@ -240,7 +240,7 @@ TOPIC_BENCHMARK_V1: дозаразметка T3 (1 141 единица) — пе�
 `deploy_20261007_readd_053_230.json`, `evidence_rebase_20261007.json`. Всё извлечённое — `AUTO_EXTRACTED_UNREVIEWED`;
 научные статусы не менялись.
 
-05.10.2026 — [передача Claude](docs/reviews/CLAUDE_HANDOFF_2026-10-05_RU.md): ограниченная
+05.10.2026 — [передача Claude](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/blob/164900d5c10ea79e64770a321008df547fe31105/docs/reviews/CLAUDE_HANDOFF_2026-10-05_RU.md): ограниченная
 диагностика EDGE visual owner (отказ старта — нативный witness getter не принимал mmap
 CPU-веса без device; повторная recovery — порядок Docker Mounts), нативное исправление и
 **bounded SHADOW квалификация visual owner пройдена** (E1; LIVE/switch не выполнялись);

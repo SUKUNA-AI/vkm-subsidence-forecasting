@@ -1,541 +1,540 @@
 {
- "pages": [
-  {
-   "id": "mcp",
-   "name": "MCP-серверы",
-   "layout": "none",
-   "page_width": 1780,
-   "page_height": 1170,
-   "background": "#ffffff",
-   "grid": false,
-   "nodes": [
+  "pages": [
     {
-     "id": "title",
-     "label": "MCP-серверы проекта (13.10.2026)",
-     "x": 20,
-     "y": 12,
-     "w": 1740,
-     "h": 30,
-     "preset": "text",
-     "style": "fontSize=20;align=left;fontStyle=1;"
-    },
-    {
-     "id": "subtitle",
-     "label": "Подключение — локальный неотслеживаемый .mcp.json; адреса и токены — только переменные окружения. Ответы корпуса — ApiResponse в конверте vkm.envelope/1 (ID, источник и страница, review_status, origin, провенанс); поиск в MCP по умолчанию — краткий вид vkm.brief/1.",
-     "x": 20,
-     "y": 44,
-     "w": 1740,
-     "h": 25,
-     "preset": "text",
-     "style": "fontSize=12;align=left;fontColor=#444444;"
-    },
-    {
-     "id": "claude",
-     "label": "Codex / Claude Code\nWORKSTATION",
-     "x": 20,
-     "y": 470,
-     "w": 200,
-     "h": 90,
-     "style": "fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;"
-    },
-    {
-     "id": "corpus",
-     "label": "vkm-corpus — CORE: 51 read-only инструмент (smoke-8 51/51)",
-     "x": 270,
-     "y": 90,
-     "w": 1000,
-     "h": 560,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
-    },
-    {
-     "id": "g_search",
-     "label": "Поиск (6)\nsearch_text, search_hybrid, search_objects, retrieval_trace, rerank_text, rerank_visual\nкраткий ответ по умолчанию: view = brief (vkm.brief/1; 20 хитов ≈ 7 тыс. знаков вместо 75 тыс.), view = full — ApiResponse; курсор проверяется",
-     "x": 15,
-     "y": 35,
-     "w": 480,
-     "h": 110,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_obj",
-     "label": "Объекты и провенанс (15): get_source, get_work, get_page, get_page_image, get_figure, get_table, get_formula, get_object, get_artifact, list_source_pages, get_document_neighbors, get_citations, get_processing_status, get_corpus_status, trace_document_provenance",
-     "x": 15,
-     "y": 155,
-     "w": 480,
-     "h": 95,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_nav",
-     "label": "NAV (19): get_outline, get_section, search_sections, get_formula_context (registry_models — модели реестра формул), find_formulas, explore_concept, find_topics, get_topic, similar_sections, section_topics, copies_of, source_overlap, find_parameters, parameter_summary (по работам), translate_term, get_table_structured, find_tables, copies_of_object, shared_formulas",
-     "x": 505,
-     "y": 35,
-     "w": 480,
-     "h": 110,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_graph",
-     "label": "Граф NAV (2): concept_paths, graph_neighbourhood",
-     "x": 505,
-     "y": 155,
-     "w": 235,
-     "h": 95,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_dossier",
-     "label": "Досье и ряды (3): reconstruct_topic (markdown + короткая сводка; include_json), find_figure_series, get_figure_series — DERIVATION",
-     "x": 750,
-     "y": 155,
-     "w": 235,
-     "h": 95,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_reg",
-     "label": "Реестр и указатель (2): find_works — работы автора по ключу имени (однофамильцы — все); find_entities — указатель объектов мира (entity_index); навигация, не evidence",
-     "x": 15,
-     "y": 260,
-     "w": 480,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "g_evidence",
-     "x": 505,
-     "y": 260,
-     "w": 480,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus",
-     "label": "Журнал evidence (4): list_evidence, get_evidence_record, get_evidence_dependencies, get_evidence_review_packet — чтение; пакет проверки ≠ review и допуск"
-    },
-    {
-     "id": "api",
-     "label": "VKM API: канон + NAV + OpenSearch/Neo4j; text rerank → CORE mLateOn; visual rerank → EDGE m0",
-     "x": 15,
-     "y": 335,
-     "w": 970,
-     "h": 50,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
-     "parent": "corpus"
-    },
-    {
-     "id": "rule_c",
-     "label": "Правила: канон API и MCP не пишут никогда; результаты поиска — кандидаты из проекций (сниппет индекса — не текст объекта); автоматическое содержимое — AUTO_EXTRACTED_UNREVIEWED, не факт; область источника наследуется объектами, но не устанавливается для них.",
-     "x": 15,
-     "y": 400,
-     "w": 970,
-     "h": 70,
-     "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "limits",
-     "label": "Лимиты: rerank_text ≤ 24 кандидата, rerank_visual ≤ 8 изображений; изображения — длинная сторона 1024 px по умолчанию; досье — budget_chars ≤ 60 000; find_works ≤ 200, find_entities ≤ 500; окно поиска offset + limit ≤ 1000.",
-     "x": 15,
-     "y": 485,
-     "w": 970,
-     "h": 55,
-     "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "corpus"
-    },
-    {
-     "id": "admin",
-     "label": "vkm-corpus-admin — CORE, HTTP + отдельный токен",
-     "x": 1310,
-     "y": 90,
-     "w": 450,
-     "h": 300,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
-    },
-    {
-     "id": "adm_tools",
-     "label": "reprocess_source, reprocess_page (write, идемпотентные); get_job (read); cancel_job (destructive, только до запуска)",
-     "x": 15,
-     "y": 35,
-     "w": 420,
-     "h": 80,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;",
-     "parent": "admin"
-    },
-    {
-     "id": "adm_flow",
-     "label": "plan-first: PLAN_REQUESTED → PLANNED (воркер публикует план и plan_sha256) → CONFIRMED (человек подтверждает этот хеш) → RUNNING → PUBLISHED → ADMITTED | REJECTED",
-     "x": 15,
-     "y": 130,
-     "w": 420,
-     "h": 100,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;",
-     "parent": "admin"
-    },
-    {
-     "id": "adm_rule",
-     "label": "подключается только осознанно; ≤ 20 заданий на страницы и ≤ 3 на источники",
-     "x": 15,
-     "y": 245,
-     "w": 420,
-     "h": 45,
-     "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;",
-     "parent": "admin"
-    },
-    {
-     "id": "cad",
-     "label": "vkm-cad 1.0 — WORKSTATION, stdio; 27 инструментов",
-     "x": 270,
-     "y": 690,
-     "w": 1000,
-     "h": 290,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
-    },
-    {
-     "id": "c_read",
-     "label": "v0 чтение (6)\ncad_status, cad_list_open_documents, cad_get_layers, cad_get_extents, cad_list_entities, cad_get_coordinate_system — только attach к AutoCAD пользователя",
-     "x": 15,
-     "y": 35,
-     "w": 320,
-     "h": 125,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "cad"
-    },
-    {
-     "id": "c_scr",
-     "label": "v0 scratch (5)\ncad_create_scratch_document, cad_import_pdf_vector, cad_extract_geometry, cad_export_dxf, cad_save_copy",
-     "x": 345,
-     "y": 35,
-     "w": 310,
-     "h": 125,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "cad"
-    },
-    {
-     "id": "c_jobs",
-     "label": "v1 задания и код (6)\ncad_capabilities, cad_job_create, cad_job_status, cad_job_list, cad_exec (scr, lisp, csharp), cad_query",
-     "x": 665,
-     "y": 35,
-     "w": 320,
-     "h": 125,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "cad"
-    },
-    {
-     "id": "c_draw",
-     "label": "v1 чертёж и листы (5)\ncad_draw, cad_convert, cad_layout_sheet, cad_plot_pdf, cad_pdf_import",
-     "x": 15,
-     "y": 175,
-     "w": 470,
-     "h": 70,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "cad"
-    },
-    {
-     "id": "c_c3d",
-     "label": "Civil 3D (5)\nc3d_points_from_table, c3d_tin_surface, c3d_contours, c3d_difference_surface, c3d_alignment_profile",
-     "x": 500,
-     "y": 175,
-     "w": 485,
-     "h": 70,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "cad"
-    },
-    {
-     "id": "cad_rule",
-     "label": "только консоль accoreconsole в новых документах заданий (CP-43); выходы — DERIVED, UNKNOWN_CRS, никогда не наблюдения",
-     "x": 15,
-     "y": 255,
-     "w": 970,
-     "h": 25,
-     "preset": "text",
-     "style": "fontSize=11;align=left;fontColor=#444444;",
-     "parent": "cad"
-    },
-    {
-     "id": "drawio",
-     "label": "vkm-drawio — WORKSTATION, stdio; 8 инструментов",
-     "x": 1310,
-     "y": 420,
-     "w": 450,
-     "h": 230,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
-    },
-    {
-     "id": "d_tools",
-     "label": "drawio_status, drawio_create_diagram, drawio_read_diagram, drawio_update_diagram, drawio_export, drawio_render_preview, drawio_open, drawio_list_diagrams",
-     "x": 15,
-     "y": 35,
-     "w": 420,
-     "h": 95,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "drawio"
-    },
-    {
-     "id": "d_roots",
-     "label": "корни: public = docs/diagrams (коммитится; без машинных путей, адресов, секретов и растров), work = $VKM_WORK/diagrams (черновики, PDF)",
-     "x": 15,
-     "y": 140,
-     "w": 420,
-     "h": 75,
-     "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;",
-     "parent": "drawio"
-    },
-    {
-     "id": "paused",
-     "label": "Приостановлено: MATLAB jobs / vkm-ansys.\nPhysicalWorld, Ansys, OGS + MFront и ML требуют отдельной задачи.",
-     "x": 1310,
-     "y": 880.0,
-     "w": 450,
-     "h": 100.0,
-     "style": "fillColor=#f5f5f5;strokeColor=#666666;dashed=1;fontColor=#333333;fontSize=12;align=left;spacingLeft=6;spacingRight=4;"
-    },
-    {
-     "id": "backends",
-     "label": "за мостами: AutoCAD 2026 + Civil 3D 2026 (консоль); draw.io Desktop (CLI)",
-     "x": 1310,
-     "y": 690,
-     "w": 450,
-     "h": 60,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;"
-    },
-    {
-     "id": "legend",
-     "label": "Легенда",
-     "x": 20,
-     "y": 1000,
-     "w": 700,
-     "h": 152,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=#ffffff;strokeColor=#666666;dashed=0;rounded=0;"
-    },
-    {
-     "id": "lg_sw_service",
-     "label": "",
-     "x": 10,
-     "y": 30,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;"
-    },
-    {
-     "id": "lg_tx_service",
-     "label": "инструменты MCP",
-     "x": 52,
-     "y": 28,
-     "w": 640,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_derived",
-     "label": "",
-     "x": 10,
-     "y": 59,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;"
-    },
-    {
-     "id": "lg_tx_derived",
-     "label": "сервисы и программы за серверами",
-     "x": 52,
-     "y": 57,
-     "w": 640,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_agent",
-     "label": "",
-     "x": 10,
-     "y": 88,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#e1d5e7;strokeColor=#9673a6;"
-    },
-    {
-     "id": "lg_tx_agent",
-     "label": "агент Claude",
-     "x": 52,
-     "y": 86,
-     "w": 640,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_paused",
-     "label": "",
-     "x": 10,
-     "y": 117,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#f5f5f5;strokeColor=#666666;dashed=1;fontColor=#333333;"
-    },
-    {
-     "id": "lg_tx_paused",
-     "label": "приостановлено, в работе или будущее (пунктир)",
-     "x": 52,
-     "y": 115,
-     "w": 640,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "sources",
-     "label": "Источники: PROJECT_STATE_RU.md; MCP_TOOLS.md §1.1–1.5, §2; src/vkm_corpus/mcp/servers.py; receipts/deploy_20261013_search_next.json (smoke-8: 51 инструмент), evidence_journal_20261005.json; docs/qgis/ (локальный адаптер).",
-     "x": 740,
-     "y": 1010,
-     "w": 1020,
-     "h": 40,
-     "preset": "text",
-     "style": "fontSize=11;align=left;fontColor=#555555;"
-    },
-    {
-     "id": "qgis",
-     "label": "vkm-qgis — WORKSTATION, stdio; 15 tools\nHost Python → отдельный PyQGIS/GDAL worker\nGeoPackage, features, GCP fit + LOO, overlay, render/export\nSynthetic acceptance + stdio PASS; source scope проверяется отдельно.",
-     "preset": "box",
-     "style": "align=left;fillColor=#fff2cc;fontSize=12;html=1;rounded=1;spacingLeft=6;strokeColor=#d6b656;whiteSpace=wrap;",
-     "x": 1310.0,
-     "y": 760.0,
-     "w": 450.0,
-     "h": 105.0
+      "id": "mcp",
+      "name": "MCP-серверы",
+      "layout": "none",
+      "page_width": 1780,
+      "page_height": 1170,
+      "background": "#ffffff",
+      "grid": false,
+      "nodes": [
+        {
+          "id": "title",
+          "label": "MCP-серверы проекта (13.10.2026)",
+          "x": 20,
+          "y": 12,
+          "w": 1740,
+          "h": 30,
+          "preset": "text",
+          "style": "fontSize=20;align=left;fontStyle=1;"
+        },
+        {
+          "id": "subtitle",
+          "label": "Подключение — локальный неотслеживаемый .mcp.json; адреса и токены — только переменные окружения. Ответы корпуса — ApiResponse в конверте vkm.envelope/1 (ID, источник и страница, review_status, origin, провенанс); поиск в MCP по умолчанию — краткий вид vkm.brief/1.",
+          "x": 20,
+          "y": 44,
+          "w": 1740,
+          "h": 25,
+          "preset": "text",
+          "style": "fontSize=12;align=left;fontColor=#444444;"
+        },
+        {
+          "id": "claude",
+          "x": 20,
+          "y": 470,
+          "w": 200,
+          "h": 90,
+          "style": "fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;"
+        },
+        {
+          "id": "corpus",
+          "label": "vkm-corpus — CORE: 51 read-only инструмент (smoke-8 51/51)",
+          "x": 270,
+          "y": 90,
+          "w": 1000,
+          "h": 560,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
+        },
+        {
+          "id": "g_search",
+          "label": "Поиск (6)\nsearch_text, search_hybrid, search_objects, retrieval_trace, rerank_text, rerank_visual\nкраткий ответ по умолчанию: view = brief (vkm.brief/1; 20 хитов ≈ 7 тыс. знаков вместо 75 тыс.), view = full — ApiResponse; курсор проверяется",
+          "x": 15,
+          "y": 35,
+          "w": 480,
+          "h": 110,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_obj",
+          "label": "Объекты и провенанс (15): get_source, get_work, get_page, get_page_image, get_figure, get_table, get_formula, get_object, get_artifact, list_source_pages, get_document_neighbors, get_citations, get_processing_status, get_corpus_status, trace_document_provenance",
+          "x": 15,
+          "y": 155,
+          "w": 480,
+          "h": 95,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_nav",
+          "label": "NAV (19): get_outline, get_section, search_sections, get_formula_context (registry_models — модели реестра формул), find_formulas, explore_concept, find_topics, get_topic, similar_sections, section_topics, copies_of, source_overlap, find_parameters, parameter_summary (по работам), translate_term, get_table_structured, find_tables, copies_of_object, shared_formulas",
+          "x": 505,
+          "y": 35,
+          "w": 480,
+          "h": 110,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_graph",
+          "label": "Граф NAV (2): concept_paths, graph_neighbourhood",
+          "x": 505,
+          "y": 155,
+          "w": 235,
+          "h": 95,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_dossier",
+          "label": "Досье и ряды (3): reconstruct_topic (markdown + короткая сводка; include_json), find_figure_series, get_figure_series — DERIVATION",
+          "x": 750,
+          "y": 155,
+          "w": 235,
+          "h": 95,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_reg",
+          "label": "Реестр и указатель (2): find_works — работы автора по ключу имени (однофамильцы — все); find_entities — указатель объектов мира (entity_index); навигация, не evidence",
+          "x": 15,
+          "y": 260,
+          "w": 480,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "g_evidence",
+          "x": 505,
+          "y": 260,
+          "w": 480,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus",
+          "label": "Журнал evidence (4): list_evidence, get_evidence_record, get_evidence_dependencies, get_evidence_review_packet — чтение; пакет проверки ≠ review и допуск"
+        },
+        {
+          "id": "api",
+          "label": "VKM API: канон + NAV + OpenSearch/Neo4j; text rerank → CORE mLateOn; visual rerank → EDGE m0",
+          "x": 15,
+          "y": 335,
+          "w": 970,
+          "h": 50,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
+          "parent": "corpus"
+        },
+        {
+          "id": "rule_c",
+          "label": "Правила: канон API и MCP не пишут никогда; результаты поиска — кандидаты из проекций (сниппет индекса — не текст объекта); автоматическое содержимое — AUTO_EXTRACTED_UNREVIEWED, не факт; область источника наследуется объектами, но не устанавливается для них.",
+          "x": 15,
+          "y": 400,
+          "w": 970,
+          "h": 70,
+          "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "limits",
+          "label": "Лимиты: rerank_text ≤ 24 кандидата, rerank_visual ≤ 8 изображений; изображения — длинная сторона 1024 px по умолчанию; досье — budget_chars ≤ 60 000; find_works ≤ 200, find_entities ≤ 500; окно поиска offset + limit ≤ 1000.",
+          "x": 15,
+          "y": 485,
+          "w": 970,
+          "h": 55,
+          "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "corpus"
+        },
+        {
+          "id": "admin",
+          "label": "vkm-corpus-admin — CORE, HTTP + отдельный токен",
+          "x": 1310,
+          "y": 90,
+          "w": 450,
+          "h": 300,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
+        },
+        {
+          "id": "adm_tools",
+          "label": "reprocess_source, reprocess_page (write, идемпотентные); get_job (read); cancel_job (destructive, только до запуска)",
+          "x": 15,
+          "y": 35,
+          "w": 420,
+          "h": 80,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;",
+          "parent": "admin"
+        },
+        {
+          "id": "adm_flow",
+          "label": "plan-first: PLAN_REQUESTED → PLANNED (воркер публикует план и plan_sha256) → CONFIRMED (человек подтверждает этот хеш) → RUNNING → PUBLISHED → ADMITTED | REJECTED",
+          "x": 15,
+          "y": 130,
+          "w": 420,
+          "h": 100,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;",
+          "parent": "admin"
+        },
+        {
+          "id": "adm_rule",
+          "label": "подключается только осознанно; ≤ 20 заданий на страницы и ≤ 3 на источники",
+          "x": 15,
+          "y": 245,
+          "w": 420,
+          "h": 45,
+          "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;",
+          "parent": "admin"
+        },
+        {
+          "id": "cad",
+          "label": "vkm-cad 1.0 — WORKSTATION, stdio; 27 инструментов",
+          "x": 270,
+          "y": 690,
+          "w": 1000,
+          "h": 290,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
+        },
+        {
+          "id": "c_read",
+          "label": "v0 чтение (6)\ncad_status, cad_list_open_documents, cad_get_layers, cad_get_extents, cad_list_entities, cad_get_coordinate_system — только attach к AutoCAD пользователя",
+          "x": 15,
+          "y": 35,
+          "w": 320,
+          "h": 125,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "cad"
+        },
+        {
+          "id": "c_scr",
+          "label": "v0 scratch (5)\ncad_create_scratch_document, cad_import_pdf_vector, cad_extract_geometry, cad_export_dxf, cad_save_copy",
+          "x": 345,
+          "y": 35,
+          "w": 310,
+          "h": 125,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "cad"
+        },
+        {
+          "id": "c_jobs",
+          "label": "v1 задания и код (6)\ncad_capabilities, cad_job_create, cad_job_status, cad_job_list, cad_exec (scr, lisp, csharp), cad_query",
+          "x": 665,
+          "y": 35,
+          "w": 320,
+          "h": 125,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "cad"
+        },
+        {
+          "id": "c_draw",
+          "label": "v1 чертёж и листы (5)\ncad_draw, cad_convert, cad_layout_sheet, cad_plot_pdf, cad_pdf_import",
+          "x": 15,
+          "y": 175,
+          "w": 470,
+          "h": 70,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "cad"
+        },
+        {
+          "id": "c_c3d",
+          "label": "Civil 3D (5)\nc3d_points_from_table, c3d_tin_surface, c3d_contours, c3d_difference_surface, c3d_alignment_profile",
+          "x": 500,
+          "y": 175,
+          "w": 485,
+          "h": 70,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "cad"
+        },
+        {
+          "id": "cad_rule",
+          "label": "только консоль accoreconsole в новых документах заданий (CP-43); выходы — DERIVED, UNKNOWN_CRS, никогда не наблюдения",
+          "x": 15,
+          "y": 255,
+          "w": 970,
+          "h": 25,
+          "preset": "text",
+          "style": "fontSize=11;align=left;fontColor=#444444;",
+          "parent": "cad"
+        },
+        {
+          "id": "drawio",
+          "label": "vkm-drawio — WORKSTATION, stdio; 8 инструментов",
+          "x": 1310,
+          "y": 420,
+          "w": 450,
+          "h": 230,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=0;rounded=0;"
+        },
+        {
+          "id": "d_tools",
+          "label": "drawio_status, drawio_create_diagram, drawio_read_diagram, drawio_update_diagram, drawio_export, drawio_render_preview, drawio_open, drawio_list_diagrams",
+          "x": 15,
+          "y": 35,
+          "w": 420,
+          "h": 95,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "drawio"
+        },
+        {
+          "id": "d_roots",
+          "label": "корни: public = docs/diagrams (коммитится; без машинных путей, адресов, секретов и растров), work = $VKM_WORK/diagrams (черновики, PDF)",
+          "x": 15,
+          "y": 140,
+          "w": 420,
+          "h": 75,
+          "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=12;",
+          "parent": "drawio"
+        },
+        {
+          "id": "paused",
+          "label": "Приостановлено: MATLAB jobs / vkm-ansys.\nPhysicalWorld, Ansys, OGS + MFront и ML требуют отдельной задачи.",
+          "x": 1310,
+          "y": 880.0,
+          "w": 450,
+          "h": 100.0,
+          "style": "fillColor=#f5f5f5;strokeColor=#666666;dashed=1;fontColor=#333333;fontSize=12;align=left;spacingLeft=6;spacingRight=4;"
+        },
+        {
+          "id": "backends",
+          "label": "за мостами: AutoCAD 2026 + Civil 3D 2026 (консоль); draw.io Desktop (CLI)",
+          "x": 1310,
+          "y": 690,
+          "w": 450,
+          "h": 60,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;"
+        },
+        {
+          "id": "legend",
+          "label": "Легенда",
+          "x": 20,
+          "y": 1000,
+          "w": 700,
+          "h": 152,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=#ffffff;strokeColor=#666666;dashed=0;rounded=0;"
+        },
+        {
+          "id": "lg_sw_service",
+          "label": "",
+          "x": 10,
+          "y": 30,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;"
+        },
+        {
+          "id": "lg_tx_service",
+          "label": "инструменты MCP",
+          "x": 52,
+          "y": 28,
+          "w": 640,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_derived",
+          "label": "",
+          "x": 10,
+          "y": 59,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;"
+        },
+        {
+          "id": "lg_tx_derived",
+          "label": "сервисы и программы за серверами",
+          "x": 52,
+          "y": 57,
+          "w": 640,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_agent",
+          "label": "",
+          "x": 10,
+          "y": 88,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#e1d5e7;strokeColor=#9673a6;"
+        },
+        {
+          "id": "lg_tx_agent",
+          "label": "агент Claude",
+          "x": 52,
+          "y": 86,
+          "w": 640,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_paused",
+          "label": "",
+          "x": 10,
+          "y": 117,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#f5f5f5;strokeColor=#666666;dashed=1;fontColor=#333333;"
+        },
+        {
+          "id": "lg_tx_paused",
+          "label": "приостановлено, в работе или будущее (пунктир)",
+          "x": 52,
+          "y": 115,
+          "w": 640,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "sources",
+          "label": "Источники: PROJECT_STATE_RU.md; MCP_TOOLS.md §1.1–1.5, §2; src/vkm_corpus/mcp/servers.py; receipts/deploy_20261013_search_next.json (smoke-8: 51 инструмент), evidence_journal_20261005.json; docs/qgis/ (локальный адаптер).",
+          "x": 740,
+          "y": 1010,
+          "w": 1020,
+          "h": 40,
+          "preset": "text",
+          "style": "fontSize=11;align=left;fontColor=#555555;"
+        },
+        {
+          "id": "qgis",
+          "label": "vkm-qgis — WORKSTATION, stdio; 15 tools\nHost Python → отдельный PyQGIS/GDAL worker\nGeoPackage, features, GCP fit + LOO, overlay, render/export\nSynthetic acceptance + stdio PASS; source scope проверяется отдельно.",
+          "preset": "box",
+          "style": "align=left;fillColor=#fff2cc;fontSize=12;html=1;rounded=1;spacingLeft=6;strokeColor=#d6b656;whiteSpace=wrap;",
+          "x": 1310.0,
+          "y": 760.0,
+          "w": 450.0,
+          "h": 105.0
+        }
+      ],
+      "edges": [
+        {
+          "id": "e_corpus",
+          "source": "claude",
+          "target": "corpus",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              120,
+              258
+            ]
+          ]
+        },
+        {
+          "id": "e_admin",
+          "source": "claude",
+          "target": "admin",
+          "label": "только осознанно",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.8;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              180,
+              75
+            ],
+            [
+              1290,
+              75
+            ],
+            [
+              1290,
+              180
+            ]
+          ]
+        },
+        {
+          "id": "e_cad",
+          "source": "claude",
+          "target": "cad",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              120,
+              835
+            ]
+          ]
+        },
+        {
+          "id": "e_draw",
+          "source": "claude",
+          "target": "drawio",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.8;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              180,
+              670
+            ],
+            [
+              1290,
+              670
+            ],
+            [
+              1290,
+              535
+            ]
+          ]
+        },
+        {
+          "id": "e_back1",
+          "source": "cad",
+          "target": "backends",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=1;exitY=0.2;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_back2",
+          "source": "drawio",
+          "target": "backends",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_qgis",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.5;exitX=1;exitY=1;html=1;rounded=0;",
+          "source": "claude",
+          "target": "qgis",
+          "waypoints": [
+            [
+              230.0,
+              600.0
+            ],
+            [
+              230.0,
+              990.0
+            ],
+            [
+              1290.0,
+              990.0
+            ],
+            [
+              1290.0,
+              812.0
+            ]
+          ]
+        }
+      ]
     }
-   ],
-   "edges": [
-    {
-     "id": "e_corpus",
-     "source": "claude",
-     "target": "corpus",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       120,
-       258
-      ]
-     ]
-    },
-    {
-     "id": "e_admin",
-     "source": "claude",
-     "target": "admin",
-     "label": "только осознанно",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.8;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       180,
-       75
-      ],
-      [
-       1290,
-       75
-      ],
-      [
-       1290,
-       180
-      ]
-     ]
-    },
-    {
-     "id": "e_cad",
-     "source": "claude",
-     "target": "cad",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       120,
-       835
-      ]
-     ]
-    },
-    {
-     "id": "e_draw",
-     "source": "claude",
-     "target": "drawio",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.8;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       180,
-       670
-      ],
-      [
-       1290,
-       670
-      ],
-      [
-       1290,
-       535
-      ]
-     ]
-    },
-    {
-     "id": "e_back1",
-     "source": "cad",
-     "target": "backends",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=1;exitY=0.2;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_back2",
-     "source": "drawio",
-     "target": "backends",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_qgis",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.5;exitX=1;exitY=1;html=1;rounded=0;",
-     "source": "claude",
-     "target": "qgis",
-     "waypoints": [
-      [
-       230.0,
-       600.0
-      ],
-      [
-       230.0,
-       990.0
-      ],
-      [
-       1290.0,
-       990.0
-      ],
-      [
-       1290.0,
-       812.0
-      ]
-     ]
-    }
-   ]
-  }
- ]
+  ]
 }
