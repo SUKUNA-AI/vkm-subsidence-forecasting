@@ -23,7 +23,8 @@ def test_reference_differencing_covariance_and_full_rank_whitening():
     np.testing.assert_allclose(whitener @ actual @ whitener.T, np.eye(2), rtol=0, atol=2e-15)
     rng = np.random.default_rng(20261202)
     sample = rng.normal(size=2)
-    np.testing.assert_allclose(whitener @ sample, whitener @ sample, rtol=0, atol=0)
+    whitened = whitener @ sample
+    assert whitened @ whitened == pytest.approx(sample @ np.linalg.solve(actual, sample))
 
 
 def test_covariance_rejects_indefinite_asymmetric_and_unresolved_rank():
@@ -35,6 +36,15 @@ def test_covariance_rejects_indefinite_asymmetric_and_unresolved_rank():
         covariance_whitener(np.diag([1., 0.]))
     with pytest.raises(ValueError, match="declared rank"):
         covariance_whitener(np.eye(2), expected_rank=1)
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e-6, 1., 1e6, 1e200])
+def test_covariance_rank_and_whitening_are_invariant_to_units(scale):
+    covariance = scale * np.diag([2., 1e-12])
+    whitener = covariance_whitener(covariance, expected_rank=2)
+    np.testing.assert_allclose(whitener @ covariance @ whitener.T, np.eye(2), atol=2e-15)
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        covariance_whitener(scale * np.diag([2., -1e-12]))
 
 
 def test_linear_observation_adjoint_and_rigid_mode():
@@ -63,17 +73,24 @@ def test_linear_observation_adjoint_and_rigid_mode():
 def test_synthetic_baseline_metrics_and_increment_shape():
     observed = np.array([1., -2., 4.])
     predicted = np.array([1.5, -1., 2.])
-    result = baseline_metrics(predicted, observed, unit="m", increments=np.array([.1, .2, .3]))
+    result = baseline_metrics(predicted, observed, unit="m",
+                              predicted_increments=[.1, .2], observed_increments=[.4, -.2])
     assert result["values"]["residual_convention"] == "predicted_minus_observed"
     assert result["values"]["bias"] == pytest.approx(-1. / 6.)
     assert result["values"]["mae"] == pytest.approx(7. / 6.)
     assert result["values"]["rmse"] == pytest.approx(np.sqrt(7. / 4.))
     assert result["values"]["max_abs"] == pytest.approx(2.)
-    assert result["increments"]["count"] == 3
+    assert result["increments"]["count"] == 2
+    assert result["increments"]["bias"] == pytest.approx(.05)
+    assert result["increments"]["mae"] == pytest.approx(.35)
+    assert result["increments"]["rmse"] == pytest.approx(np.sqrt(.125))
     with pytest.raises(ValueError, match="physical unit"):
         baseline_metrics(predicted, observed, unit="")
     with pytest.raises(ValueError, match="increments"):
-        baseline_metrics(predicted, observed, unit="m", increments=[1.])
+        baseline_metrics(predicted, observed, unit="m", predicted_increments=[1.])
+    with pytest.raises(ValueError, match="matching finite"):
+        baseline_metrics(predicted, observed, unit="m",
+                         predicted_increments=[1.], observed_increments=[1., 2.])
 
 
 def test_exact_epoch_discontinuity_is_not_interpolated():

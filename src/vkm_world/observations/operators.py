@@ -184,24 +184,30 @@ def unique_evidence_groups(records):
     return groups
 
 
-def _covariance_eigenvalues(covariance):
+def _scaled_covariance(covariance):
     values = np.asarray(covariance, dtype=np.float64)
     if (values.ndim != 2 or values.shape[0] != values.shape[1]
             or values.shape[0] == 0 or not np.isfinite(values).all()):
         raise ValueError("Covariance must be a nonempty finite square matrix")
-    scale = max(1.0, float(np.max(np.abs(values))))
-    if not np.allclose(values, values.T, rtol=0, atol=1e-12 * scale):
+    scale = float(np.max(np.abs(values))) or 1.0
+    normalized = values / scale
+    if not np.allclose(normalized, normalized.T, rtol=0, atol=1e-12):
         raise ValueError("Covariance must be explicitly symmetric")
-    eigenvalues = np.linalg.eigvalsh(values)
-    tolerance = len(values) * np.finfo(np.float64).eps * max(1.0, float(eigenvalues[-1]))
+    normalized = 0.5 * (normalized + normalized.T)
+    return values, normalized, scale
+
+
+def _covariance_rank_tolerance(eigenvalues):
+    tolerance = len(eigenvalues) * np.finfo(np.float64).eps * np.max(np.abs(eigenvalues))
     if eigenvalues[0] < -tolerance:
         raise ValueError("Covariance must be positive semidefinite")
-    return values, eigenvalues, tolerance
+    return tolerance
 
 
 def difference_covariance(covariance, design):
     """Return R_delta = D R D^T without inventing missing uncertainty."""
-    values, _, _ = _covariance_eigenvalues(covariance)
+    values, normalized, _ = _scaled_covariance(covariance)
+    _covariance_rank_tolerance(np.linalg.eigvalsh(normalized))
     design = np.asarray(design, dtype=np.float64)
     if (design.ndim != 2 or design.shape[1] != len(values)
             or design.shape[0] == 0 or not np.isfinite(design).all()):
@@ -217,24 +223,26 @@ def covariance_whitener(covariance, *, expected_rank=None):
     Singular observations require an explicit reduced observation model; this
     helper never silently drops directions or substitutes a pseudoinverse.
     """
-    values, eigenvalues, tolerance = _covariance_eigenvalues(covariance)
+    _, normalized, scale = _scaled_covariance(covariance)
+    eigenvalues, eigenvectors = np.linalg.eigh(normalized)
+    tolerance = _covariance_rank_tolerance(eigenvalues)
     rank = int(np.count_nonzero(eigenvalues > tolerance))
     if expected_rank is not None:
         if isinstance(expected_rank, (bool, np.bool_)) or not isinstance(expected_rank, Integral):
             raise ValueError("Expected covariance rank must be an integer")
         if rank != expected_rank:
             raise ValueError("Observed covariance rank differs from the declared rank")
-    if rank != len(values):
+    if rank != len(normalized):
         raise ValueError("Full-rank covariance is required; reduce the observation model explicitly")
-    eigenvalues, eigenvectors = np.linalg.eigh(values)
-    return (eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T
+    return (eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T / np.sqrt(scale)
 
 
-def baseline_metrics(predicted, observed, *, unit, increments=None):
+def baseline_metrics(predicted, observed, *, unit, predicted_increments=None, observed_increments=None):
     """Deterministic synthetic/readback metrics with explicit residual sign.
 
-    residuals are predicted minus observed. These are descriptive errors, not
-    field validation unless the observation role and provenance are established.
+    Pass paired increments in the same unit and order, formed on matched
+    supports and epoch intervals. The number of intervals can differ from the
+    number of observations. Residuals are predicted minus observed.
     """
     if not isinstance(unit, str) or not unit.strip():
         raise ValueError("An explicit physical unit is required")
@@ -256,11 +264,8 @@ def baseline_metrics(predicted, observed, *, unit, increments=None):
         }
 
     result = {"unit": unit, "values": summarize(predicted, observed)}
-    if increments is not None:
-        increments = np.asarray(increments, dtype=np.float64)
-        predicted = np.asarray(predicted, dtype=np.float64)
-        observed = np.asarray(observed, dtype=np.float64)
-        if increments.shape != predicted.shape:
-            raise ValueError("Baseline increments must match the observation vector")
-        result["increments"] = summarize(predicted + increments, observed + increments)
+    if (predicted_increments is None) != (observed_increments is None):
+        raise ValueError("Predicted and observed increments must be supplied together")
+    if predicted_increments is not None:
+        result["increments"] = summarize(predicted_increments, observed_increments)
     return result

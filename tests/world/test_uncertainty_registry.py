@@ -179,6 +179,20 @@ def test_nroy_design_consistent():
     assert nroy.check_design(_design()) == []
 
 
+def test_nroy_with_certified_error_respects_aggregation_and_rule():
+    rule = nroy.Rule(combination="BOUND_SUM", threshold=.625, owner_approved=True,
+                     aggregate_over_metrics="SECOND_MAX")
+    assert nroy.verdict_with_bounds([2., .5, .25], [.125, .125, .0625], rule) == "NOT_RULED_OUT_YET"
+    assert nroy.verdict_with_bounds([2., .625, .25], [.125, .125, .0625], rule) == "UNRESOLVED"
+    assert nroy.verdict_with_bounds([2., .875, .25], [.125, .125, .0625], rule) == "RULED_OUT"
+    with pytest.raises(ValueError, match="approved"):
+        nroy.verdict_with_bounds([.5], [.125], rule.model_copy(update={"owner_approved": False}))
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        nroy.verdict_with_bounds([.5], [float("nan")], rule)
+    with pytest.raises(ValueError, match="one absolute"):
+        nroy.verdict_with_bounds([.5, .625], [.1], rule)
+
+
 def test_nroy_design_catches_traps():
     d = _design(availability_mode="PUBLICATION_DATE")
     assert any("future leakage" in p for p in nroy.check_design(d))

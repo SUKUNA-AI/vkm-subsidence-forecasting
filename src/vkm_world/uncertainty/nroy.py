@@ -255,3 +255,28 @@ def verdict(implausibilities: Sequence[float], rule: Rule) -> Literal["NOT_RULED
     else:
         stat = xs[0]
     return "RULED_OUT" if stat > rule.threshold else "NOT_RULED_OUT_YET"
+
+
+def verdict_with_bounds(implausibilities: Sequence[float], absolute_error_bounds: Sequence[float],
+                        rule: Rule) -> Literal["NOT_RULED_OUT_YET", "RULED_OUT", "UNRESOLVED"]:
+    """Apply an approved threshold to intervals in implausibility units.
+
+    Each supplied bound encloses the error of its corresponding score. The
+    existing aggregation is monotone in each score, so the two endpoint
+    verdicts enclose every admissible score vector.
+    """
+    if not rule.owner_approved:
+        raise ValueError("An approved rule is required")
+    if not len(implausibilities) or len(implausibilities) != len(absolute_error_bounds):
+        raise ValueError("Each implausibility requires one absolute error bound")
+    lower, upper = [], []
+    for score, bound in zip(implausibilities, absolute_error_bounds, strict=True):
+        if not math.isfinite(score) or not math.isfinite(bound) or min(score, bound) < 0:
+            raise ValueError("Implausibilities and error bounds must be finite and nonnegative")
+        lower.append(max(0.0, score - bound))
+        upper.append(score + bound)
+    if verdict(lower, rule) == "RULED_OUT":
+        return "RULED_OUT"
+    if verdict(upper, rule) == "NOT_RULED_OUT_YET":
+        return "NOT_RULED_OUT_YET"
+    return "UNRESOLVED"
