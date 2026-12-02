@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from scipy.sparse import csr_matrix
 from scipy.linalg import expm, solve
 from vkm_world.representations.world0.event_gauss4 import step, A2, C2, ramp
@@ -36,3 +37,30 @@ def test_stage_restart_corruption(tmp_path):
         try:state_io.load_stage(path,identity,(7,),20);checks[key]=False
         except ValueError:checks[key]=True
     assert all(checks.values())
+
+
+@pytest.mark.parametrize("with_warm_start", [False, True])
+def test_interrupted_event_checkpoint_preserves_previous_state(tmp_path, monkeypatch, with_warm_start):
+    path = tmp_path / "event"
+    x = np.arange(3, dtype=float)
+    v = -x
+    flux = np.arange(4, dtype=float)
+    if with_warm_start:
+        save = state_io.save_stage
+        extra = (np.ones(6),)
+    else:
+        save = state_io.save
+        extra = ()
+    save(path, x, v, flux, 2, "event-identity", *extra)
+    target = path.with_suffix(".npz")
+    before = target.read_bytes()
+
+    def interrupted(stream, **payload):
+        stream.write(b"partial checkpoint")
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(state_io.np, "savez_compressed", interrupted)
+    with pytest.raises(OSError, match="interrupted write"):
+        save(path, x + 1, v, flux, 3, "event-identity", *extra)
+    assert target.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [target]

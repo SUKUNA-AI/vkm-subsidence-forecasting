@@ -2,6 +2,7 @@ import json
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
+from vkm_world.observations.operators import leveling
 from vkm_world.representations.world0.multiseam import ElasticMesh
 from vkm_world.representations.world0.constitutive import Nishihara,Lubby2
 from vkm_world.representations.world0.constitutive_history import MaterialGroup,ConstitutiveHistory,StepFailure
@@ -76,6 +77,37 @@ def test_event_keeps_remaining_material_memory_and_birth(tmp_path):
     model.checkpoint(tmp_path/'birth.npz',state)
     restored=model.reopen(tmp_path/'birth.npz')
     np.testing.assert_array_equal(state.cohorts[0].mass_kg,restored.cohorts[0].mass_kg)
+
+
+def test_forward_observation_preserves_event_and_restart_memory(tmp_path):
+    model = make(events=True)
+    initial, _ = model.initial()
+    direct, _ = model.advance(initial, 1.)
+    middle, _ = model.advance(initial, .5)
+    split, _ = model.advance(middle, 1.)
+    assert not np.array_equal(direct.materials[0].memory["kelvin"], split.materials[0].memory["kelvin"])
+    direct_future, _ = model.advance(direct, 1.5)
+    split_future, _ = model.advance(split, 1.5)
+    assert np.max(np.abs(direct_future.displacement_m - split_future.displacement_m)) > 0.
+
+    pre, _ = model.advance(initial, 2.)
+    post, event = model.apply_events(pre)
+    assert event["event_energy_status"] == "OPEN_INSTANTANEOUS_RELEASE_RECIPIENT"
+    path = tmp_path / "post.npz"
+    model.checkpoint(path, post)
+    reopened = model.reopen(path)
+    expected, _ = model.advance(post, 2.5)
+    restored, _ = model.advance(reopened, 2.5)
+    for left, right in zip(expected.materials, restored.materials, strict=True):
+        for key in left.memory:
+            np.testing.assert_array_equal(left.memory[key], right.memory[key])
+
+    series = np.stack([model.fields(s)["displacement_m"] for s in (post, restored)])
+    weights = np.eye(len(model.mesh.xyz))[-1:]
+    readback = leveling(series, weights, 1, 0, positive_down=True, frame_id="synthetic",
+                        observation_frame_id="synthetic", unit="m")
+    expected_increment = post.displacement_m[-1] - expected.displacement_m[-1]
+    np.testing.assert_array_equal(readback, [expected_increment])
 
 
 def test_failed_state_keeps_memory_and_candidate(tmp_path):

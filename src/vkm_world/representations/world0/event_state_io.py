@@ -1,7 +1,29 @@
 """Exact restart identity and integrity for the finite-event mechanical state."""
 import hashlib,json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import numpy as np
+
+
+def _atomic_save(path, **payload):
+    path = Path(path)
+    if not path.name.endswith(".npz"):
+        path = path.with_name(path.name + ".npz")
+    with NamedTemporaryFile(dir=path.parent, prefix="."+path.name+".", suffix=".tmp",
+                            delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            np.savez_compressed(stream, **payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            temporary.replace(path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+
+
 def array_digest(value):
     a=np.ascontiguousarray(value);h=hashlib.sha256()
     h.update(json.dumps([a.dtype.str,a.shape]).encode());h.update(a.tobytes());return h.hexdigest()
@@ -14,7 +36,7 @@ def save(path,x,v,flux,step,identity):
     x=np.asarray(x);v=np.asarray(v);flux=np.asarray(flux)
     if x.ndim!=1 or v.shape!=x.shape or flux.shape!=(4,) or not all(np.isfinite(a).all() for a in (x,v,flux)) or type(step) is not int or step<0:
         raise ValueError('invalid checkpoint state')
-    np.savez_compressed(path,x=x,v=v,flux=flux,step=step,signature=identity,payload_sha256=state_digest(x,v,flux,step,identity))
+    _atomic_save(path,x=x,v=v,flux=flux,step=step,signature=identity,payload_sha256=state_digest(x,v,flux,step,identity))
 def load(path,identity,shape,end_step):
     with np.load(path,allow_pickle=False) as z:
         if set(z.files)!={'x','v','flux','step','signature','payload_sha256'}:raise ValueError('checkpoint schema')
@@ -30,7 +52,7 @@ def load(path,identity,shape,end_step):
 def save_stage(path,x,v,flux,step,identity,warm):
     if x.ndim!=1 or v.shape!=x.shape or flux.shape!=(4,) or warm.shape!=(2*len(x),) or not all(np.isfinite(a).all() for a in (x,v,flux,warm)) or type(step) is not int or step<0:raise ValueError('stage checkpoint state')
     digest=signature(dict(state=state_digest(x,v,flux,step,identity),warm=array_digest(warm)))
-    np.savez_compressed(path,x=x,v=v,flux=flux,step=step,signature=identity,warm=warm,payload_sha256=digest)
+    _atomic_save(path,x=x,v=v,flux=flux,step=step,signature=identity,warm=warm,payload_sha256=digest)
 
 def load_stage(path,identity,shape,end_step):
     with np.load(path,allow_pickle=False) as z:
