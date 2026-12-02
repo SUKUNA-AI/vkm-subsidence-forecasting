@@ -1,6 +1,7 @@
 import json
 import numpy as np
 import pytest
+from scipy.integrate import quad
 from scipy.sparse import csr_matrix
 from vkm_world.observations.operators import leveling
 from vkm_world.representations.world0.multiseam import ElasticMesh
@@ -10,7 +11,8 @@ from vkm_world.representations.world0.hydromechanics import WaterModel
 from vkm_world.representations.world0.checkpoint_storage import write_raw_checkpoint
 
 
-def make(*,water=False,events=False,strain_limit=.05,variant=1.,laws=None,actuator=None):
+def make(*,water=False,events=False,strain_limit=.05,variant=1.,laws=None,actuator=None,
+         contact_cut=False,birth_energy=None):
     xy=np.array([[0,0],[1,0],[1,1],[0,1]])
     xyz=np.vstack([np.column_stack((xy,np.full(4,z))) for z in (0,1,2)])
     cells=np.array([[0,1,2,3,4,5,6,7],[4,5,6,7,8,9,10,11]])
@@ -31,7 +33,13 @@ def make(*,water=False,events=False,strain_limit=.05,variant=1.,laws=None,actuat
               dict(time_s=3.,layer_index=0,patch_index=0,action='backfill',increment_volume_fraction=.1,
                    layer_patch_reference_volume_m3=1.,event_id='fill',body_mass_change_kg=0.)]
         meta={'fill':dict(fill_fraction=.7,fill_density_kg_m3=1800.,fill_young_pa=2.8e7)}
-    return ConstitutiveHistory(mesh,groups,density=[2100,2200],gravity=9.81,support_cells=np.array([0]),
+        if birth_energy is not None:
+            meta['fill']['birth_energy_contract'] = birth_energy
+        if contact_cut:
+            rows.append(dict(time_s=4.,layer_index=1,patch_index=0,action='excavate',increment_volume_fraction=.6,
+                             layer_patch_reference_volume_m3=1.,event_id='upper-cut',body_mass_change_kg=-1320.))
+    carriers = np.array([0,1] if contact_cut else [0])
+    return ConstitutiveHistory(mesh,groups,density=[2100,2200],gravity=9.81,support_cells=carriers,
         layer_id=[0,1],patch_id=[0,0],event_rows=rows,event_metadata=meta,water=hydro,
         world_identity='synthetic-two-layers',strain_limit=strain_limit,force_atol_n=1e-8,
         quasistatic_actuator=actuator)
@@ -73,8 +81,70 @@ def test_dry_excavation_actuator_does_nonzero_work_and_scope_is_explicit():
     assert legacy['event_energy_status'] == 'OPEN_INSTANTANEOUS_RELEASE_RECIPIENT'
     assert legacy_model.identity != model.identity and diagnostic['physical_admission'] is False
     pre_fill, _ = model.advance(post, 3.)
-    with pytest.raises(ValueError, match='without active fill'):
+    with pytest.raises(ValueError, match='explicit birth energy contract'):
         model.apply_events(pre_fill)
+
+
+def test_dry_birth_and_excavation_through_unilateral_contact_switch(tmp_path):
+    laws = [DeviatoricMaxwell(2e7, 1.2e7, 1e8) for _ in range(2)]
+    model = make(events=True, laws=laws, actuator='synthetic dry actuator and placement',
+                 contact_cut=True, birth_energy='STRESS_FREE_PRE_MASS_IMPORT')
+    initial, _ = model.initial()
+    pre_cut, _ = model.advance(initial, 2.)
+    post_cut, _ = model.apply_events(pre_cut)
+    pre_birth, _ = model.advance(post_cut, 3.)
+    post_birth, birth_diag = model.apply_events(pre_birth)
+    cohort, = post_birth.cohorts
+    pre_strain = model.strain(pre_birth.displacement_m)[0,:,2]
+    np.testing.assert_array_equal(cohort.reference_strain[0], pre_strain)
+    mass = 1800.*.07*float(model.weights[0] @ (1.+pre_strain))
+    assert birth_diag['event_added_fill_mass_kg'] == pytest.approx(mass, rel=1e-14)
+    assert birth_diag['event_removed_rock_mass_kg'] == 0.
+    birth_ledger = birth_diag['event_energy_j']
+    assert birth_ledger['added_material_energy_j'] == 0.
+    pre_center_z = .5 + float(pre_birth.displacement_m[:24].reshape(8,3)[:,2].mean())
+    assert birth_ledger['imported_fill_gravitational_potential_j'] == pytest.approx(mass*9.81*pre_center_z, rel=1e-14)
+    assert birth_ledger['relative_residual'] < 1e-10
+
+    pre, _ = model.advance(post_birth, 4.)
+    resumed = tmp_path / 'with-fill.npz'
+    model.checkpoint(resumed, pre)
+    post, diag = model.apply_events(pre)
+    restored, _ = model.apply_events(model.reopen(resumed))
+    assert post.event_cursor == pre.event_cursor+1 and diag['event_added_fill_mass_kg'] == 0.
+    assert diag['event_removed_rock_mass_kg'] == pytest.approx(1320.)
+    assert post.cohorts[0] is pre.cohorts[0]
+    np.testing.assert_array_equal(post.displacement_m, restored.displacement_m)
+    for old, new in zip(pre.materials, post.materials, strict=True):
+        for key in old.memory:
+            np.testing.assert_array_equal(old.memory[key], new.memory[key])
+    for old, new in zip(pre_birth.materials, post_birth.materials, strict=True):
+        for key in old.memory:
+            np.testing.assert_array_equal(old.memory[key], new.memory[key])
+    assert diag['global_reaction_balance_relative'] < 1e-10
+    ledger = diag['event_energy_j']
+    u0 = pre.displacement_m
+    u1 = post.displacement_m
+    motion = u1-u0
+    g0 = model.strain(u0)[cohort.cells,:,2]-cohort.reference_strain
+    g1 = model.strain(u1)[cohort.cells,:,2]-cohort.reference_strain
+    crosses = (g0*g1 < 0.)
+    assert ledger['fill_contact_crossings'] == np.count_nonzero(crosses) > 0
+    cuts = np.unique(-g0[crosses]/(g1[crosses]-g0[crosses]))
+    gravity = model.body_force(post.support, post.cohorts)
+
+    def holding_power(fraction):
+        force = model.response(pre, u0+fraction*motion, 0., post.support, post.cohorts, tangent=False)['force']
+        return float((force-gravity) @ motion)
+
+    exact = quad(holding_power, 0., 1., points=cuts, epsabs=1e-12)[0]
+    chord = .5 * (holding_power(0.) + holding_power(1.))
+    assert abs(exact-chord) > 1e-8
+    assert ledger['holding_work_j'] == pytest.approx(exact, rel=1e-10, abs=1e-12)
+    assert ledger['fill_contact_work_correction_j'] == pytest.approx(exact-chord, rel=1e-10, abs=1e-12)
+    assert ledger['holding_work_j'] < 0. and ledger['relative_residual'] < 1e-10
+    assert ledger['fixed_reaction_work_j'] == 0. and ledger['physical_admission'] is False
+
 
 def test_restart_matches_uninterrupted_joint_fields(tmp_path):
     model=make(water=True)

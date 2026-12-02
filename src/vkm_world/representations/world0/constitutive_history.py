@@ -421,18 +421,18 @@ class ConstitutiveHistory:
             raise ValueError('step must stop at or before next unapplied exact event')
         return self.step(state,target_s)
 
-    def _linear_excavation_ledger(self, previous, updated, actuator):
-        """Work at fixed memory on the retained support under a linear unloading ramp."""
+    def _dry_event_ledger(self, previous, updated, actuator):
+        """Integrate equilibrated holding force on a straight displacement path at fixed memory."""
         u0 = previous.displacement_m
         u1 = updated.displacement_m
         motion = u1 - u0
         if np.any(motion[self.mesh.fixed_dofs] != 0.):
-            raise ValueError('dry excavation actuator requires unchanged fixed coordinates')
+            raise ValueError('dry event actuator requires unchanged fixed coordinates')
         removed = previous.support - updated.support
-        before = self.response(previous, u0, 0., updated.support, (), tangent=False)
-        after = self.response(previous, u1, 0., updated.support, (), tangent=False)
-        gravity_before = self.body_force(previous.support, ())
-        gravity_after = self.body_force(updated.support, ())
+        before = self.response(previous, u0, 0., updated.support, updated.cohorts, tangent=False)
+        after = self.response(previous, u1, 0., updated.support, updated.cohorts, tangent=False)
+        gravity_before = self.body_force(previous.support, previous.cohorts)
+        gravity_after = self.body_force(updated.support, updated.cohorts)
         strain0 = before['strain']
         unweighted_stress = np.einsum('eij,egj->egi', self.mesh.D[self.domain], strain0, optimize=True)
         stored_density = .5 * np.sum(strain0 * unweighted_stress, axis=-1)
@@ -444,25 +444,64 @@ class ConstitutiveHistory:
         removed_force = self.scatter(np.einsum('egvi,egv,eg->ei', self.b, unweighted_stress,
                                                weights_removed, optimize=True))
         holding = gravity_before - gravity_after - removed_force
-        # The applied force decreases from holding to zero along the equilibrium line.
-        # Both the force and displacement vary affinely in the homotopy parameter.
+        # Material memory, post-event support and fill mass stay fixed along the path.
+        # Only contact switching changes the linear interpolation of the holding force.
         holding_work = .5 * float(holding @ motion)
         gravity_work = float(gravity_after @ motion)
         strain_increment = after['strain'] - strain0
         stored_change_retained = .5 * float((self.base_matrix @ (u0 + u1)) @ motion)
         stored_change_retained += .5 * float(np.sum(self.weights[..., None] * strain_increment *
                                                    (before['stress'] + after['stress'])))
+        fill_energy_change = 0.
+        contact_work_correction = 0.
+        contact_switches = 0
+        births = updated.cohorts[len(previous.cohorts):]
+        for cohort in updated.cohorts:
+            gap0 = strain0[cohort.cells, :, 2] - cohort.reference_strain
+            gap1 = after['strain'][cohort.cells, :, 2] - cohort.reference_strain
+            clipped0 = np.minimum(gap0, 0.)
+            clipped1 = np.minimum(gap1, 0.)
+            crossing = ((gap0 < 0.) & (gap1 > 0.)) | ((gap0 > 0.) & (gap1 < 0.))
+            weights = self.weights[cohort.cells] * cohort.stiffness_pa
+            delta = gap1 - gap0
+            contact_switches += int(np.count_nonzero(crossing))
+            # At a strict crossing the negative gap acts on only part of the segment.
+            mean_chord = .5 * (clipped0[crossing] + clipped1[crossing])
+            active_fraction = abs(2. * mean_chord / delta[crossing])
+            contact_work_correction += float(np.sum(weights[crossing] * delta[crossing] *
+                                                    mean_chord * (active_fraction - 1.)))
+            fill_energy_change += .5 * float(np.sum(weights * (clipped1**2 - clipped0**2)))
+        holding_work += contact_work_correction
+        stored_change_retained += fill_energy_change
+        # Gravitational potential is measured in the mesh's elevation datum.
+        # Stress-free inserted material has zero elastic energy at the PRE placement.
+        imported_gravity = 0.
+        for cohort in births:
+            cells = self.domain[cohort.cells]
+            pre_z = self.mesh.xyz[self.mesh.cells[cells], 2] + u0[self.mesh.dofs[cells, 2::3]]
+            center_z = np.sum(pre_z * self.mass_weights[cells], axis=1) / self.volume[cohort.cells]
+            imported_gravity += self.gravity * float(cohort.mass_kg @ center_z)
+        cut = np.flatnonzero(removed)
+        cut_cells = self.domain[cut]
+        cut_z = self.mesh.xyz[self.mesh.cells[cut_cells], 2] + u0[self.mesh.dofs[cut_cells, 2::3]]
+        exported_gravity = self.gravity * float((removed[cut] * self.density[cut_cells]) @
+                                                  np.sum(cut_z * self.mass_weights[cut_cells], axis=1))
         exported = float(np.sum(weights_removed * stored_density))
         imbalance = gravity_work + holding_work - stored_change_retained
         scale = max(1., abs(gravity_work), abs(holding_work), abs(stored_change_retained))
-        if (not np.isfinite([imbalance, scale, exported]).all() or exported < 0. or
+        if (not np.isfinite([imbalance, scale, exported, imported_gravity, exported_gravity]).all() or exported < 0. or
                 holding_work > 1e-7 * scale or abs(imbalance) > 1e-7 * scale):
-            raise ValueError('dry excavation work balance failed')
+            raise ValueError('dry event work balance failed')
         return dict(event_energy_status='CLOSED_PRESCRIBED_ACTUATOR_SCENARIO', actuator=actuator,
                     physical_admission=False,
                     physical_duration_s=0., frozen_memory=True, gravity_work_j=gravity_work,
                     holding_work_j=holding_work, actuator_received_energy_j=-holding_work,
                     fixed_reaction_work_j=0., exported_rock_energy_j=exported, added_material_energy_j=0.,
+                    imported_fill_gravitational_potential_j=imported_gravity,
+                    exported_rock_gravitational_potential_j=exported_gravity,
+                    gravitational_potential_change_j=imported_gravity-exported_gravity-gravity_work,
+                    fill_contact_energy_change_j=fill_energy_change,
+                    fill_contact_work_correction_j=contact_work_correction, fill_contact_crossings=contact_switches,
                     total_stored_energy_change_j=stored_change_retained-exported, viscosity_dissipation_j=0.,
                     plastic_dissipation_j=0., representation_defect_j=0., residual_j=imbalance,
                     relative_residual=abs(imbalance)/scale)
@@ -486,9 +525,18 @@ class ConstitutiveHistory:
                 support[ids] -= fraction
                 removed_mass += fraction*float(self.volume[ids]@self.density[self.domain[ids]])
             else: fill.setdefault(row['event_id'],[]).append((ids,fraction))
-        if self.quasistatic_actuator is not None and (cohorts or fill):
-            raise ValueError('the excavation actuator contract requires a group without active fill')
         if np.any(support<0) or np.any(support>state.support): raise ValueError('invalid cumulative excavation')
+        if self.quasistatic_actuator is not None and fill:
+            birth_cells = set()
+            occupied = {int(cell) for cohort in cohorts for cell in cohort.cells}
+            for identifier, rows in fill.items():
+                if self.event_metadata[identifier].get('birth_energy_contract') != 'STRESS_FREE_PRE_MASS_IMPORT':
+                    raise ValueError('dry fill birth requires an explicit birth energy contract')
+                for ids, _ in rows:
+                    if (occupied.intersection(ids) or birth_cells.intersection(ids) or
+                            np.any(support[ids] != state.support[ids])):
+                        raise ValueError('dry fill birth requires disjoint previously excavated carriers')
+                    birth_cells.update(ids)
         strain = self.strain(state.displacement_m)
         for identifier,rows in fill.items():
             if any(c.identifier==identifier for c in cohorts): raise ValueError('duplicate fill birth')
@@ -521,7 +569,7 @@ class ConstitutiveHistory:
             raise StepFailure('source rock mass and actual carrier disagree',state,updated.displacement_m,diag,candidate_state=updated)
         if self.quasistatic_actuator is not None:
             try:
-                ledger = self._linear_excavation_ledger(state, updated, self.quasistatic_actuator)
+                ledger = self._dry_event_ledger(state, updated, self.quasistatic_actuator)
             except ValueError as exc:
                 self.last_diagnostics, self.last_blocks = previous_debug
                 raise StepFailure(str(exc),state,updated.displacement_m,diag,candidate_state=updated) from exc
