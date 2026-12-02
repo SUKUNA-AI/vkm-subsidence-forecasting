@@ -54,6 +54,47 @@ def test_analytic_parallel_phase_step_with_nonzero_memory():
     assert m['K0'][0,0]>0 # elastic UNKNOWN remainder survives at long time
 
 
+def test_warm_start_corrects_displacement_and_replays_memory_from_old_state():
+    g = graph()
+    old = g.state(np.linspace(0, .2, 6), np.linspace(-.03, .1, len(g.km)))
+    force = np.array([1., 0., 2., 0., 1., 0.])
+    baseline = g.advance(old, force, .25)
+    prediction = np.linspace(-2., 1., 6)
+    corrected = g.advance(old, force, .25, warm_start=prediction)
+    assert_allclose(corrected.state.q, baseline.state.q, atol=1e-13, rtol=0.)
+    assert_allclose(corrected.state.memory, baseline.state.memory, atol=1e-13, rtol=0.)
+    assert corrected.relative_force_residual < 1e-12
+    assert corrected.relative_energy_residual < 1e-12
+    assert_array_equal(old.q, np.linspace(0, .2, 6))
+    with pytest.raises(ValueError, match='finite warm start'):
+        g.advance(old, force, .25, warm_start=[np.inf] * 6)
+
+
+def test_prescribed_ramp_keeps_physical_phase_memory_under_coarsening():
+    from scipy.linalg import expm
+
+    fine = graph()
+    coarse, prolong = fine.coarsen([0, 0, 1])
+    start = np.array([.1, -.2, .07, .3])
+    finish = np.array([.07, .05, -.12, .1])
+    memory = np.linspace(-.1, .2, len(fine.km))
+    before = fine.state(prolong @ start, memory)
+    dt = .25
+    actual = fine.memory_on_linear_ramp(before, prolong @ finish, dt)
+    incidence = fine.operators()["B"]
+    expected = []
+    for ratio, a, b, m0 in zip(fine.inverse_tau * dt, incidence @ before.q,
+                                incidence @ (prolong @ finish), memory, strict=True):
+        generator = [[-ratio, ratio*a, ratio*(b-a)], [0., 0., 0.], [0., 1., 0.]]
+        expected.append((expm(generator) @ [m0, 1., 0.])[0])
+    assert_allclose(actual, expected, rtol=2e-14, atol=1e-16)
+    assert_allclose(coarse.memory_on_linear_ramp(coarse.state(start, memory), finish, dt), actual)
+    assert_array_equal(fine.memory_on_linear_ramp(before, prolong @ finish, 0.), memory)
+    assert_array_equal(before.memory, memory)
+    with pytest.raises(ValueError, match="foreign"):
+        coarse.memory_on_linear_ramp(before, finish, dt)
+
+
 def test_same_surface_different_memory_is_not_same_state():
     g=graph();a=g.state();b=g.state(memory=np.full(len(g.km),.2));f=np.ones(6)
     assert_array_equal(a.q,b.q)

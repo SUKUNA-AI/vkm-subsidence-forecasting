@@ -25,6 +25,32 @@ def _finite_scalar(value, message):
     return value
 
 
+def linear_ramp_weights(ratio):
+    """Return (memory, start strain, end strain) weights for an exact ramp.
+
+    The law is dq/dt = (strain - q) / tau with strain linear over the
+    interval and ratio = dt / tau. The weights do not apply to backward Euler.
+    """
+    message = "finite nonnegative real Maxwell ramp ratio required"
+    ratio = _finite_scalar(ratio, message)
+    if ratio < 0.0:
+        raise ValueError(message)
+    decay = np.exp(-ratio)
+    integrated_decay = -np.expm1(-ratio)
+    if ratio < 0.0625:
+        # Sum r/2! - r²/3! + ... - r⁸/9! without subtracting nearly equal numbers.
+        term = end = 0.5 * ratio
+        for denominator in range(3, 10):
+            term *= -ratio / denominator
+            end += term
+        start = integrated_decay - end
+    else:
+        average_decay = integrated_decay / ratio
+        start = average_decay - decay
+        end = 1.0 - average_decay
+    return decay, start, end
+
+
 def _real_array(values, ndim, message):
     values = np.asarray(values)
     if values.ndim != ndim or values.dtype.kind not in "iuf" or not np.isfinite(values).all():

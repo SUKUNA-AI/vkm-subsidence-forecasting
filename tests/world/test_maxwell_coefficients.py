@@ -195,3 +195,27 @@ def test_large_ratio_retains_finite_old_memory_and_tangent_stiffness():
     np.testing.assert_allclose(update(np.array([[1.e17]]), np.array([1.]), r), expected)
     np.testing.assert_allclose(tangent(group.stiffness, [group], r).data,
                                [3.e-17], rtol=1.e-14, atol=0.)
+def test_linear_ramp_weights_against_integrated_relaxation():
+    from decimal import Decimal, localcontext
+
+    from vkm_world.representations.world0.maxwell_coefficients import linear_ramp_weights
+
+    assert linear_ramp_weights(0.0) == (1.0, 0.0, 0.0)
+    with localcontext() as context:
+        context.prec = 100
+        for ratio in (1e-35, 1e-16, 1e-8, .01, .06249999, .0625, .25, 1., 50., 700., 1e20, 1e300):
+            exact_ratio = Decimal.from_float(ratio)
+            decay = (-exact_ratio).exp()
+            area = (1 - decay) / exact_ratio
+            reference = [float(decay), float(area - decay), float(1 - area)]
+            actual = linear_ramp_weights(ratio)
+            np.testing.assert_allclose(actual, reference, rtol=8e-15, atol=0)
+            assert sum(actual) == pytest.approx(1.0, abs=3e-16)
+
+
+def test_linear_ramp_rejects_invalid_input():
+    from vkm_world.representations.world0.maxwell_coefficients import linear_ramp_weights
+
+    for ratio in (-1., np.inf, np.nan, True, [1.]):
+        with pytest.raises(ValueError, match="Maxwell ramp ratio"):
+            linear_ramp_weights(ratio)

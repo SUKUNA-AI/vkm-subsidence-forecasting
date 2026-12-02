@@ -5,15 +5,16 @@ import pytest
 from numpy.testing import assert_allclose,assert_array_equal
 from scipy.sparse import csr_matrix
 from vkm_world.representations.world0.multiseam import ElasticMesh
-from vkm_world.representations.world0.constitutive import Nishihara
+from vkm_world.representations.world0.constitutive import DeviatoricMaxwell, Nishihara
 from vkm_world.representations.world0.constitutive_history import ConstitutiveHistory,MaterialGroup,StepFailure
 from vkm_world.representations.world0.hydromechanics import WaterModel,WaterState
 
-def specimen(*,water=False,rows=(),meta=None):
+def specimen(*,water=False,rows=(),meta=None,law=None,actuator=None):
     # Rectangular 2x1x1 cell, volume2; bottom fixed, actual engineering shears.
     xyz=np.array([[0,0,0],[2,0,0],[2,1,0],[0,1,0],[0,0,1],[2,0,1],[2,1,1],[0,1,1]],float)
     mesh=ElasticMesh(xyz,np.arange(8)[None],np.array([6e7]),np.array([.25]),np.arange(4))
-    law=Nishihara(4e7,2.4e7,8e7,4.8e7,8e8,4.8e8,1e12,1e9)
+    if law is None:
+        law=Nishihara(4e7,2.4e7,8e7,4.8e7,8e8,4.8e8,1e12,1e9)
     group=MaterialGroup('independent-salt',np.array([0]),law,'SYNTHETIC_MECHANICS_CONTROL')
     w=None
     if water:
@@ -22,7 +23,7 @@ def specimen(*,water=False,rows=(),meta=None):
             np.linspace(-2e-4,1e-4,len(mesh.free_dofs)),[[0,1,1e-7]],0,2e-7,['upper','lower'],'review-two-cell-water')
     return ConstitutiveHistory(mesh,[group],density=[2300.],gravity=9.81,support_cells=np.array([0]),
         layer_id=[7],patch_id=[3],event_rows=rows,event_metadata=meta,water=w,
-        world_identity='independent-rectangle',force_atol_n=1e-7,strain_limit=.1)
+        world_identity='independent-rectangle',force_atol_n=1e-7,strain_limit=.1,quasistatic_actuator=actuator)
 
 def event(action,identifier,fraction,time=1.):
     return dict(time_s=time,layer_index=7,patch_index=3,action=action,increment_volume_fraction=fraction,
@@ -98,6 +99,40 @@ def test_failed_event_retains_previous_and_actual_candidate():
     assert out.value.previous is pre
     assert out.value.candidate_state is not None
     assert_array_equal(pre.support,[1.]);assert pre.event_cursor==0
+
+
+def test_dry_maxwell_actuator_accounts_for_exported_energy_and_restarts(tmp_path):
+    law = DeviatoricMaxwell(4e7, 2.4e7, 4.8e8)
+    m = specimen(rows=[event('excavate', 'cut', .25)], law=law,
+                 actuator='synthetic controlled reversible release')
+    initial, _ = m.initial()
+    pre, _ = m.advance(initial, 1.)
+    assert np.linalg.norm(pre.materials[0].memory['creep']) > 0.
+    post, diag = m.apply_events(pre)
+    ledger = diag['event_energy_j']
+    assert diag['event_energy_status'] == 'CLOSED_PRESCRIBED_ACTUATOR_SCENARIO'
+    assert post.time_s == pre.time_s and ledger['physical_duration_s'] == 0.
+    assert_array_equal(post.materials[0].memory['creep'], pre.materials[0].memory['creep'])
+    assert ledger['fixed_reaction_work_j'] == ledger['viscosity_dissipation_j'] == 0.
+    # With a uniform fraction on one cell, stiffness and body force scale together.
+    assert_allclose(post.displacement_m, pre.displacement_m, atol=1e-14, rtol=0.)
+    stress = pre.materials[0].stress[0]
+    removed_j = .25 * .5 * np.einsum('gi,ij,gj,g->', stress, law.S, stress, m.weights[0])
+    assert removed_j > 0.
+    assert_allclose(ledger['exported_rock_energy_j'], removed_j, rtol=1e-13)
+    assert_allclose(ledger['total_stored_energy_change_j'], -removed_j, rtol=1e-12)
+    assert ledger['relative_residual'] < 1e-12
+    path = tmp_path / 'post.npz'
+    m.checkpoint(path, post)
+    foreign = specimen(rows=[event('excavate', 'cut', .25)], law=law, actuator='other scenario')
+    with pytest.raises(ValueError, match='actuator scope mismatch'):
+        foreign.reopen(path)
+    a, _ = m.advance(post, 2.)
+    b, _ = m.advance(m.reopen(path), 2.)
+    assert_array_equal(a.displacement_m, b.displacement_m)
+    assert_array_equal(a.materials[0].memory['creep'], b.materials[0].memory['creep'])
+    with pytest.raises(ValueError, match='unapplied'):
+        m.apply_events(post)
 
 def test_backfill_without_excavated_capacity_must_be_rejected():
     m=specimen(rows=[event('backfill','impossible-fill',.5)],
