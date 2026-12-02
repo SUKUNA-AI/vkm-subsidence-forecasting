@@ -21,10 +21,10 @@ import sys
 import tempfile
 import tomllib
 
-EXTERNAL_MARKERS = ("services", "gpu", "desktop", "matlab", "ansys", "qgis_runtime", "native_source")
+EXTERNAL_MARKERS = ("services", "gpu", "desktop", "matlab", "ansys", "qgis_runtime", "native_source", "ta1_runtime", "duckdb_spatial")
 MARKER_EXPRESSION = " and ".join(f"not {marker}" for marker in EXTERNAL_MARKERS)
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS_PATHS = ("tests/world", "tests/engineering", "tests/qgis", "tests/evidence", "tests/datasets",
+WINDOWS_PATHS = ("tests/world", "tests/engineering", "tests/qgis", "tests/evidence", "tests/datasets", "tests/opencode_worker",
                  "tests/corpus/test_nightly_summary.py",
                  "tests/corpus/test_nightly_dossiers.py", "tests/corpus/test_backup_manifest.py",
                  "tests/corpus/test_unique_inventory.py", "tests/corpus/test_remote_services.py",
@@ -172,6 +172,9 @@ WINDOWS_NOT_RUN = (
           ("unlock_writer", "unlock_gate", "shared", "closed_fd", "replace_gate", "mutate_restore")))) + tuple(
     ("tests/corpus/test_model_owner.py::" + case,
      "NOT_RUN: actual owned child procfs/inotify qualification requires Linux") for case in (
+        *("test_listener_descriptor_read_errors_fail_closed[" + location + "-" + error + "]"
+          for location in ("fd-open", "fd-next", "fd-readlink")
+          for error in ("PermissionError", "FileNotFoundError")),
         "test_actual_owned_child_socket_maps_and_client_qualify_without_inference",
         "test_mmproj_read_or_digest_without_mapping_is_never_loaded_proof",
         "test_foreign_ready_listener_and_saved_hash_cannot_qualify_child",
@@ -352,8 +355,11 @@ def run_integrity(root: Path, output: Path) -> dict:
     sys.modules[spec.name] = verifier
     spec.loader.exec_module(verifier)
     # These source comparisons require PRIVATE, which this runner never opens.
-    groups = [group for group in verifier.GROUPS if group != "private_sources"]
+    groups = [group for group in verifier.CURRENT_GROUPS if group != "private_sources"]
     report = verifier.verify(root, groups=groups, use_env=False)
+    report["verification_scope"] = "CURRENT"
+    report["historical_reproduction"]["command"] = (
+        "python scripts/verify_canonical_repository.py --include-history")
     (output / "canonical-verification.json").write_text(json.dumps(report, indent=2) + "\n")
     return integrity_status(report)
 

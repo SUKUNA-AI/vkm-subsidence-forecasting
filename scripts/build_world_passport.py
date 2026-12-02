@@ -52,10 +52,11 @@ _spec.loader.exec_module(WP)
 convert, material_class, site_group = WP.convert, WP.material_class, WP.site_group
 sys.path.insert(0, str(ROOT / "src"))
 from vkm_world.extraction import passport_rules as PR  # noqa: E402
+from vkm_world.extraction import curated_records as CR  # noqa: E402
 
 CODE_FILES = ("scripts/build_world_passport.py", "scripts/build_world_parameters.py",
               "src/vkm_world/extraction/passport_rules.py", "src/vkm_world/extraction/compare.py",
-              "src/vkm_world/extraction/objects.py")
+              "src/vkm_world/extraction/objects.py", "src/vkm_world/extraction/curated_records.py")
 LEDGERS = {"WPV": "evidence_id_ledger.csv", "WPP": "passport_id_ledger.csv"}   # WPV: PRIVATE only (size)
 # every input file actually read by this build (path relative to the canonical root → SHA-256 or ABSENT)
 _READ: dict[str, str] = {}
@@ -197,7 +198,9 @@ class Units:
 # ------------------------------------------------------------------------------------------------ evidence
 def phase1_rows(canon: Path) -> list[dict]:
     out = []
-    for r in _rows(canon / "WORLD_PARAMETERS" / "world_parameter_evidence.csv"):
+    wpe = [WP.correct_material_class(r) for r in _rows(canon / "WORLD_PARAMETERS" / "world_parameter_evidence.csv")]
+    duplicates = WP.kaiser_study_duplicate_ids(wpe)
+    for r in wpe:
         scale = SCALE_NORM.get(r["scale"], r["scale"])
         out.append(dict(producer="PHASE1_CATALOGUE", producer_record_id=r["wpe_id"], module=r["module"],
                         parameter=r["parameter"], target=r["material_class"], material_class=r["material_class"],
@@ -209,6 +212,11 @@ def phase1_rows(canon: Path) -> list[dict]:
                         origin=(r["original_or_cited"] or "UNKNOWN").upper(), cited_ref="", source_id=r["source_id"],
                         page_id=_page_id(r["source_id"], r["pdf_page"]), locator=r["locator"], quote="",
                         status=r["status"], verification="PHASE1_REVIEWED", notes=r["phase1_notes"][:300]))
+        if r["material_class"] == "UNCLASSIFIED" and WP.material_correction_basis(r):
+            out[-1]["non_transferable_material_correction"] = True
+        if r["wpe_id"] in duplicates:
+            out[-1]["confirmed_phase1_study_duplicate"] = True
+            out[-1]["notes"] = "LIN-14: повтор того же исследования; численный представитель WPE-00852. " + out[-1]["notes"]
     for r in _rows(canon / "WORLD_PARAMETERS" / "world_c1_thickness_evidence.csv"):
         out.append(dict(producer="PHASE1_CATALOGUE", producer_record_id=r["obs_id"], module="C1",
                         parameter="THICKNESS", target=r["unit_id"] or r["unit"], material_class="",
@@ -635,6 +643,7 @@ def clusters(ev: list[dict], reextracted: dict[str, str] | None = None,
       double record id → producer record id), when the producer row is counted;
     - ``COPY_CITED_CONFIRMED`` — a CITED row whose cited work resolves to the source of the ORIGINAL primary
       (``cited_sources``: ev id → corpus sources of the resolved cited works), same scale, branch and site group.
+      The explicitly reviewed Phase-1 LIN-14 repetitions also use this role when both cited occurrences are present.
 
     Everything else stays counted: ``SAME_PAGE_VALUE_CANDIDATE`` (same page as the primary: possibly another cell),
     ``COPY_CITED_CANDIDATE`` (a retelling without a resolved link to the primary), ``SAME_VALUE_OTHER_SOURCE``."""
@@ -668,12 +677,14 @@ def clusters(ev: list[dict], reextracted: dict[str, str] | None = None,
                 if x["producer"] == "CLAUDE_DOUBLE_ENTRY" else None
             if partner is not None and id(partner) in members and partner["module"] in COUNTED_MODULES:
                 reext.add(id(x))
-        pool = [x for x in xs if id(x) not in reext]
+        pool = [x for x in xs if id(x) not in reext and not x.get("confirmed_phase1_study_duplicate")]
         orig = [x for x in pool if PR.origin_class(x["origin"]) == PR.ORIGINAL]
         prim = min(orig or pool, key=lambda x: (x["source_id"], x["producer"] != "PHASE1_CATALOGUE", x["page_id"]))
         for x in xs:
             if id(x) in reext:
                 x["copy_role"] = "CONFIRMED_REEXTRACTION"
+            elif x.get("confirmed_phase1_study_duplicate"):
+                x["copy_role"] = "COPY_CITED_CONFIRMED"
             elif x is prim:
                 x["copy_role"] = "PRIMARY"
             elif PR.origin_class(x["origin"]) == PR.CITED:
@@ -759,6 +770,8 @@ def world_status(rows: list[dict], branch: str, site: str) -> tuple[str, str]:
     ORIGINAL, the name of the mine or a number alone never gives FACT."""
     if not rows:
         return "UNKNOWN", "нет evidence"
+    if any(x.get("non_transferable_material_correction") for x in rows):
+        return "UNKNOWN", "REQ-038: NON_TRANSFERABLE, класс породы для переноса не установлен"
     if branch == "N":
         return "SCENARIO_RANGE", "норматив / проектное значение: не измерение, отдельная ветка N"
     if branch == "A":
@@ -887,6 +900,7 @@ def conflicts(canon: Path, ev: list[dict]) -> tuple[list[dict], dict]:
                                     ";".join(x for x in (r.get("source_a"), r.get("source_b")) if x) or "")[:400],
                         "resolution_status": r.get("resolution_status") or r.get("resolution") or "OPEN",
                         "evidence_ids": ""})
+    out.extend(CR.conflict_rows(CR.load(canon), CR.load_source_identities(canon)))
     groups = defaultdict(list)                      # computed: originals of one parameter disagree by > ×3
     for x in ev:
         if x["module"] in ("C2", "C3") and x["si_min"] != "" and x["origin"] != "CITED" and x["branch"] in "ABFM":
@@ -1025,6 +1039,10 @@ def objects(canon: Path, runs: list[str], units: "Units | None" = None) -> list[
     for o in out.values():
         for k in ("review_basis", "review_page_id", "merged_ids"):
             o.setdefault(k, "")
+    for row in CR.object_rows(CR.load(canon), CR.load_source_identities(canon)):
+        if row["object_id"] in out:
+            raise ValueError("curated geometry ID collides with an existing object")
+        out[row["object_id"]] = row
     res = sorted(out.values(), key=lambda o: (o["origin"] != "PHASE1_SPATIAL_HIERARCHY", o["object_id"]))
     for i, o in enumerate(res, 1):
         o["wo_id"] = f"WOJ-{i:05d}"
@@ -1185,12 +1203,13 @@ EV_COLS = ["ev_id", "producer", "producer_record_id", "module", "parameter", "ki
            "si_min", "si_max", "si_unit", "conversion", "symbol", "equation_as_printed", "time_as_printed",
            "conditions", "method", "n_samples", "origin", "cited_ref", "source_id", "page_id", "locator", "quote",
            "status", "verification", "copy_cluster", "copy_role", "cluster_sources", "cluster_producers",
-           "double_entry", "conflict_ids", "notes"]
+           "double_entry", "conflict_ids", "notes", "record_type", "source_table", "source_table_sha256", "source_record_json",
+           "source_sha256", "original_source_id", "original_source_namespace", "resolved_source_ref", "source_resolution"]
 
 
 def _csv(rows: list[dict], cols: list[str] | None = None) -> bytes:
     buf = io.StringIO()
-    cols = cols or (list(rows[0]) if rows else ["empty"])
+    cols = cols or CR.csv_columns(rows)
     w = csv.DictWriter(buf, fieldnames=cols, lineterminator="\n", extrasaction="ignore")
     w.writeheader()
     for r in rows:
@@ -1244,7 +1263,9 @@ def build(canon: Path, runs: list[str], nav: Path | None) -> dict[str, bytes]:
     _CANON[:] = [canon]
     units = Units(_rows(canon / "GEOLOGY_COORDS" / "stratigraphic_units.csv"))
     ev = (phase1_rows(canon) + curated_rows(canon) + skru1_rows(canon, units) + calendar_rows(canon)
-          + borehole_rows(canon, units) + extraction_rows(canon, runs, units))
+          + borehole_rows(canon, units) + extraction_rows(canon, runs, units) + CR.passport_rows(CR.load(canon), CR.load_source_identities(canon)))
+    _record(canon / CR.INPUT)
+    _record(canon / CR.IDENTITIES_INPUT)
     prod_order = {"PHASE1_CATALOGUE": 0, "CURATED_SKRU1_20261008": 1, "CURATED_C3_20261009": 2,
                   "CURATED_LAWS_20261009": 3, "CURATED_C4_CALENDAR_20261010": 4, "PHASE1_BOREHOLE_PICKS": 5}
     ev.sort(key=lambda x: (x["module"], x["parameter"], x["target"], prod_order.get(x["producer"], 5), x["producer"],
@@ -1273,8 +1294,9 @@ def build(canon: Path, runs: list[str], nav: Path | None) -> dict[str, bytes]:
     reg, reg_links = registry(ev, by_ev, transfer_links(trans), ledger)
     objs = objects(canon, runs, units)
     files = {"passport_evidence.csv": _csv(ev, EV_COLS)}
-    for mod in ("C1", "C2", "C3", "C4"):    # per-module views; Sol runs apart (PUBLIC text files stay under 5 MB)
-        rows = [x for x in ev if x["module"] == mod]
+    for mod in ("C1", "C2", "C3", "C4", "OBS", "OTHER"):    # per-module views; Sol runs apart (PUBLIC text files stay under 5 MB)
+        rows = [x for x in ev if x["module"] == mod
+                and (mod not in ("OBS", "OTHER") or x["producer"] == CR.PRODUCER)]
         files[f"passport_evidence_{mod.lower()}.csv"] = _csv([x for x in rows if not x["producer"].startswith("SOL_")],
                                                              EV_COLS)
         for run in (r for r in runs if r != "double"):

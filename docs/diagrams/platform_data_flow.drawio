@@ -142,7 +142,7 @@
         <mxCell id="m0" value="jina-reranker-m0: изображения, ≤ 8" style="fillColor=#fff2cc;fontSize=13;html=1;rounded=1;strokeColor=#d6b656;whiteSpace=wrap;" vertex="1" parent="edge">
           <mxGeometry x="15" y="400" width="190" height="70" as="geometry" />
         </mxCell>
-        <mxCell id="claude" value="Codex / Claude Code на WORKSTATION: read-only vkm-corpus; локальная обработка A/B/C" style="fillColor=#e1d5e7;fontSize=13;html=1;rounded=1;strokeColor=#9673a6;whiteSpace=wrap;" vertex="1" parent="1">
+        <mxCell id="claude" value="" style="fillColor=#e1d5e7;fontSize=13;html=1;rounded=1;strokeColor=#9673a6;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="1720" y="700" width="220" height="110" as="geometry" />
         </mxCell>
         <mxCell id="n1" value="Проекции и производные удаляются и собираются заново из снимка: DuckDB — duckdb build; Neo4j — graph ddl + graph rebuild; OpenSearch — search build; векторы — lab_refresh; NAV — nav build + nav graph-load; каталоги — catalogues pack + publish. Опоры журнала evidence переносятся на новый снимок отдельно (evidence rebase-plan / rebase-publish)." style="align=left;backgroundOutline=1;fillColor=#ffffff;fontSize=12;html=1;shape=note;size=14;spacingLeft=6;spacingTop=4;strokeColor=#666666;verticalAlign=top;whiteSpace=wrap;" vertex="1" parent="1">

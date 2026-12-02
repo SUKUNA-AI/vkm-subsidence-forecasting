@@ -59,6 +59,31 @@ def test_external_deselection_is_not_counted_as_pass():
     assert CHECKS.test_status(stats, 0) == "PASS_WITH_NOT_RUN"
 
 
+def test_ta1_native_cases_are_explicit_not_run_without_weakening_pure_checks(tmp_path):
+    import json
+    import subprocess
+
+    (tmp_path / "tests/world").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\nmarkers=["ta1_runtime: native prerequisite"]\n')
+    (tmp_path / "tests/world/test_probe.py").write_text(
+        'import pytest\ndef test_pure(): pass\n'
+        '@pytest.mark.ta1_runtime\n@pytest.mark.parametrize("case", ["read", "repair"])\n'
+        'def test_native(case): raise AssertionError("explicit native selection must execute")\n')
+    output = tmp_path / "output"
+    output.mkdir()
+    script = "import importlib.util,json,pathlib,sys; s=importlib.util.spec_from_file_location('checks',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print('ACCOUNTING='+json.dumps(m.run_tests(pathlib.Path(sys.argv[2]),'world-integrity',pathlib.Path(sys.argv[3]))))"
+    result = subprocess.run([sys.executable, "-c", script, str(ROOT / "scripts/run_offline_checks.py"),
+                             str(tmp_path), str(output)], cwd=tmp_path, text=True, capture_output=True, check=True)
+    report = json.loads(result.stdout.split("ACCOUNTING=", 1)[1])
+    assert report["status"] == "PASS_WITH_NOT_RUN"
+    assert report["passed"] == 1 and report["skipped"] == 0 and report["failed"] == 0
+    assert len(report["deselected"]) == 2
+    assert all(item["status"] == "NOT_RUN" and item["markers"] == ["ta1_runtime"] for item in report["deselected"])
+    explicit = subprocess.run([sys.executable, "-m", "pytest", "-q", "-m", "ta1_runtime", "tests/world/test_probe.py"],
+                              cwd=tmp_path, text=True, capture_output=True)
+    assert explicit.returncode == 1 and "2 failed" in explicit.stdout
+
+
 def test_skip_allowance_is_module_and_reason_specific():
     assert CHECKS.allowed_skip("tests/corpus/test_extract_djvu.py", "DjVuLibre not installed (NOT_RUN)")
     assert not CHECKS.allowed_skip("tests/corpus/test_figures_raster.py", "could not import 'cv2': No module named 'cv2'")
@@ -196,6 +221,87 @@ def test_vendor_gis_rehearsal_has_explicit_external_marker():
     assert "not qgis_runtime" in CHECKS.MARKER_EXPRESSION
 
 
+def _assert_native_spatial_boundary(tree):
+    import ast
+
+    # Independent allowlist: do not derive runtime eligibility from the marker.
+    expected = {
+        "test_duckdb_reference_wkb_idempotence_and_conflict",
+        "test_every_persisted_metadata_field_fails_closed_without_overwrite",
+        "test_missing_duplicate_and_invalid_batch_records_fail_closed",
+        "test_original_repeat_and_reordered_pg_dict_duckdb_text_are_equivalent",
+        "test_nested_json_boolean_true_is_not_integer_one",
+        "test_native_duckdb_missing_invalid_or_schema_protected_record",
+        "test_jsonb_string_containing_plan_json_is_not_a_batch_object",
+    }
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    marked = {name for name, node in functions.items()
+              if any(ast.unparse(d) == "pytest.mark.duckdb_spatial" for d in node.decorator_list)}
+    assert marked == expected, "spatial runtime marker allowlist changed"
+    # The original case loads spatial directly; each metadata family seeds a
+    # real owned DuckDB through _seed_native, which also executes LOAD spatial.
+    assert any(isinstance(node, ast.Constant) and node.value == "LOAD spatial"
+               for node in ast.walk(functions["_seed_native"]))
+    for name in expected:
+        nodes = list(ast.walk(functions[name]))
+        assert any(isinstance(node, ast.Constant) and node.value == "LOAD spatial" for node in nodes) or any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_seed_native"
+            for node in nodes), name
+
+
+def test_only_native_duckdb_spatial_node_declares_the_runtime_boundary():
+    import ast
+
+    tree = ast.parse((ROOT / "tests/geometry/test_db_adapter.py").read_text(encoding="utf-8"))
+    _assert_native_spatial_boundary(tree)
+    assert "not duckdb_spatial" in CHECKS.MARKER_EXPRESSION
+
+
+def test_unrelated_pure_database_node_cannot_claim_spatial_runtime_boundary():
+    import ast
+
+    tree = ast.parse((ROOT / "tests/geometry/test_db_adapter.py").read_text(encoding="utf-8"))
+    pure = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "test_source_work_reference_is_not_guessed")
+    pure.decorator_list.append(ast.parse("pytest.mark.duckdb_spatial", mode="eval").body)
+    with pytest.raises(AssertionError, match="spatial runtime marker allowlist changed"):
+        _assert_native_spatial_boundary(tree)
+
+
+def test_native_spatial_deselection_is_not_run_and_explicit_selection_still_fails(tmp_path):
+    import json
+    import subprocess
+
+    root = tmp_path / "checkout"
+    suite = root / "tests/geometry"
+    suite.mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["duckdb_spatial: existing native extension required"]\n',
+        encoding="utf-8")
+    node = suite / "test_native_selection.py"
+    node.write_text("import pytest\n"
+                    "def test_pure_db_contract(): assert True\n"
+                    "@pytest.mark.duckdb_spatial\n"
+                    "def test_native(): raise RuntimeError('native extension unavailable')\n", encoding="utf-8")
+    out = tmp_path / "offline-proof"
+    out.mkdir()
+    child = """import importlib.util,json,pathlib,sys
+spec=importlib.util.spec_from_file_location('checks',sys.argv[1]);checks=importlib.util.module_from_spec(spec);spec.loader.exec_module(checks)
+print(json.dumps(checks.run_tests(pathlib.Path(sys.argv[2]),'corpus-offline',pathlib.Path(sys.argv[3]))))
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", child, str(ROOT / "scripts/run_offline_checks.py"),
+                             str(root), str(out)], cwd=root, capture_output=True, text=True, check=True)
+    report = json.loads(result.stdout.splitlines()[-1])
+    assert report["status"] == "PASS_WITH_NOT_RUN" and report["passed"] == 1
+    assert report["selected"] == 1 and report["skipped"] == 0 and report["unexpected_skips"] == []
+    assert report["deselected"] == [{"nodeid": "tests/geometry/test_native_selection.py::test_native",
+                                      "status": "NOT_RUN", "markers": ["duckdb_spatial"]}]
+    explicit = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-m", "duckdb_spatial",
+                               str(node) + "::test_native"], cwd=root, capture_output=True, text=True)
+    assert explicit.returncode == 1 and "native extension unavailable" in explicit.stdout
+    assert "1 failed" in explicit.stdout and "skipped" not in explicit.stdout
+
+
 def test_frozen_object_missing_fails_even_when_verifier_is_nonblocking():
     report = {"exit_code": 0, "checks": [
         {"id": "catalogue_sync:manifest", "status": "PASS", "details": {}},
@@ -243,3 +349,87 @@ def test_real_pytest_run_accounts_for_collection_and_skips(tmp_path, source, exp
         assert report["collection_errors"]
     if "pytest.skip" in source:
         assert report["passed"] == 0 and report["unexpected_skips"]
+
+
+@pytest.mark.parametrize("outer_git_redirects", [False, True])
+def test_actual_history_is_not_run_offline_and_fails_explicitly_without_sources(tmp_path, outer_git_redirects):
+    """Use the unchanged actual test/verifier/11-ref registry in a Git tree with no history refs."""
+    import ast
+    import json
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+
+    target = "test_frozen_references_verify_against_legacy"
+    source = ROOT / "tests/world/test_verifier.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    marked = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+              and any(ast.unparse(d) == "pytest.mark.native_source" for d in node.decorator_list)]
+    assert marked == [target], "actual history boundary must not deselect pure Git fixtures"
+    actual = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == target)
+    assert not any("skip" in ast.unparse(d) for d in actual.decorator_list)
+
+    # Reuse the exact existing Git-isolation policy, including caller-supplied
+    # config entries, before the FIRST Git command or child pytest process.
+    redirects = next(ast.literal_eval(node.value) for node in tree.body
+                     if isinstance(node, ast.Assign)
+                     and any(isinstance(name, ast.Name) and name.id == "_GIT_REDIRECT_VARS" for name in node.targets))
+    def safe_env():
+        env = {k: v for k, v in os.environ.items() if k not in redirects
+               and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) and k != "GIT_CONFIG_COUNT"}
+        return dict(env, PYTHONPATH=str(ROOT / "src"), PYTHONUTF8="1")
+
+    victim = tmp_path / "outer-git-victim"
+    subprocess.run(["git", "init", "-q", str(victim)], check=True, env=safe_env())
+    def victim_fingerprint():
+        return {p.relative_to(victim).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in victim.rglob("*") if p.is_file()}
+    victim_before = victim_fingerprint()
+    if outer_git_redirects:
+        # Do not monkeypatch host Git config variables: restoring a native empty
+        # value via os.putenv deletes it on Windows. Give only a disposable child
+        # the hostile environment; its ordinary case must sanitize real os.environ.
+        hostile = dict(safe_env(), GIT_DIR=str(victim / ".git"), GIT_WORK_TREE=str(victim),
+                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="true")
+        node = "tests/world/test_offline_checks.py::test_actual_history_is_not_run_offline_and_fails_explicitly_without_sources[False]"
+        child = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", node],
+                               cwd=ROOT, capture_output=True, text=True, env=hostile)
+        assert child.returncode == 0, child.stdout + child.stderr
+        assert "1 passed" in child.stdout
+        assert victim_fingerprint() == victim_before, "hostile child must not change caller Git repository"
+        return
+    env = safe_env()
+
+    root = tmp_path / "current-only-checkout"
+    (root / "tests/world").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    for relative in ("tests/world/test_verifier.py", "scripts/verify_canonical_repository.py", "scripts/frozen_references.json"):
+        shutil.copyfile(ROOT / relative, root / relative)
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers=["native_source: separately supplied pinned sources"]\n', encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(root)], check=True, env=env)
+    assert (root / ".git" / "config").is_file()
+    for ref in ("legacy", "origin/legacy"):
+        assert subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref+"^{commit}"],
+                              capture_output=True, env=env).returncode != 0
+    output = tmp_path / "offline-proof"
+    output.mkdir()
+    child = """import importlib.util,json,pathlib,sys
+spec=importlib.util.spec_from_file_location('checks',sys.argv[1]);checks=importlib.util.module_from_spec(spec);spec.loader.exec_module(checks)
+print('ACCOUNTING='+json.dumps(checks.run_tests(pathlib.Path(sys.argv[2]),'world-integrity',pathlib.Path(sys.argv[3]))))
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", child, str(ROOT / "scripts/run_offline_checks.py"),
+                             str(root), str(output)], cwd=root, capture_output=True, text=True, check=True, env=env)
+    report = json.loads(result.stdout.split("ACCOUNTING=", 1)[1])
+    assert report["status"] == "PASS_WITH_NOT_RUN", report
+    assert report["passed"] == report["selected"] > 0
+    assert report["failed"] == report["skipped"] == 0 and report["unexpected_skips"] == []
+    assert report["deselected"] == [{"nodeid": f"tests/world/test_verifier.py::{target}",
+                                      "status": "NOT_RUN", "markers": ["native_source"]}]
+    explicit = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "--strict-markers",
+                               f"tests/world/test_verifier.py::{target}"], cwd=root, capture_output=True, text=True, env=env)
+    assert explicit.returncode == 1 and "1 failed" in explicit.stdout
+    assert "Historical source qualification requires locally available" in explicit.stdout
+    assert "skipped" not in explicit.stdout
+    assert victim_fingerprint() == victim_before, "fixture must not change a caller-selected Git repository"

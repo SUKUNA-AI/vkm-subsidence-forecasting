@@ -1,5 +1,13 @@
 # PUBLIC offline CPU checks
 
+The two TA1 SQL-key read/repair cases require a separately prepared compatible
+ta1-geopackage/Fiona runtime. They carry `ta1_runtime` and are explicitly reported
+as `NOT_RUN` by the offline selector; pure transport/GPB checks remain selected.
+Run `python -m pytest -q -m ta1_runtime tests/geometry/test_gpkg_metadata.py` in
+that existing runtime for native qualification. Explicit selection has no
+dependency skip or installation fallback: an absent prerequisite fails. Native
+host receipts are separate evidence, not a claim that offline CI ran TA1.
+
 Owner/table integration on 04.10 adds both narrow model-owner bridge suites,
 native vocabulary binding, table continuations and historical schema checks to
 Windows selection. The 21 exact visual procfs/inotify cases are Windows NOT_RUN;
@@ -33,12 +41,18 @@ rsync is unavailable; publication integrity and symlink cases remain mandatory.
 The ten exact shared-admission-gate cases in receiver/deployment suites need
 POSIX file locking and likewise remain Windows `NOT_RUN`; unrelated cases in
 those files still execute. These allowances never apply on Linux.
-The nightly MCP smoke contract now covers 49 read tools, including the four evidence
+The nightly MCP smoke contract now covers 53 read tools, including the four evidence
 queries. It discovers a permitted record with a bounded list query before reading its
 record, dependency page and review packet. User-defined evidence ids and payloads are
 not written to the smoke report. An absent backend or missing tool fails; an empty
 permitted list leaves dependent calls `SKIP` and the overall smoke `WARN`, never `PASS`.
 These synthetic client checks do not qualify a deployed service or scientific evidence.
+The two scientific tools are `scientific_status` and `scientific_query`: the smoke
+calls status first and uses only its successfully returned permitted query ID and
+snapshot ID, with `limit=1`. It sends no client SQL or invented query ID. Without
+a published permitted query, the query call is explicitly `SKIP` and the smoke is
+`WARN`, not `PASS`. Query/snapshot IDs are omitted from the smoke report arguments.
+This contract change does not enable the optional scientific reader or deploy it.
 
 Run after installing the exact lock files used by the corresponding workflow job:
 
@@ -66,6 +80,43 @@ as `NOT_RUN`, with their node and exact reason. Deselected `services`, `gpu`,
 `NOT_RUN`; their markers describe real external prerequisites. PyQGIS runtime
 tests remain runnable locally with their marker; pure Python QGIS unit tests run
 in the offline corpus job. Two existing GPU parity tests now have GPU markers.
+
+Seven function families in `tests/geometry/test_db_adapter.py` carry the
+`duckdb_spatial` boundary, with an independent exact allowlist checked by
+`tests/world/test_offline_checks.py`:
+
+- `test_duckdb_reference_wkb_idempotence_and_conflict`
+- `test_every_persisted_metadata_field_fails_closed_without_overwrite`
+- `test_missing_duplicate_and_invalid_batch_records_fail_closed`
+- `test_original_repeat_and_reordered_pg_dict_duckdb_text_are_equivalent`
+- `test_nested_json_boolean_true_is_not_integer_one`
+- `test_native_duckdb_missing_invalid_or_schema_protected_record`
+- `test_jsonb_string_containing_plan_json_is_not_a_batch_object`
+
+The original function executes `LOAD spatial` directly; the six metadata
+families seed real owned DuckDB files via `_seed_native`, which also executes
+`LOAD spatial`. Their parameterization currently collects **42 native cases**;
+the remaining **20 pure database/snapshot cases** stay mandatory offline.
+Unrelated pure tests cannot acquire this marker without failing the independent
+allowlist regression. These counts describe this file, not the whole suite.
+
+The existing platform/version-specific native binary is absent from the offline
+CPU locks. The offline runner records each deselected native node/marker as
+`NOT_RUN`, yielding `PASS_WITH_NOT_RUN` when the selected tests pass. It does not
+count them as passed, download/install the extension, or silently skip an
+explicit native invocation. Qualify the dependency separately in an already
+prepared runtime:
+
+```bash
+python -m pytest -q -m duckdb_spatial tests/geometry/test_db_adapter.py
+python -m pytest --collect-only -q -m duckdb_spatial tests/geometry/test_db_adapter.py
+python -m pytest -q -m "not duckdb_spatial" tests/geometry/test_db_adapter.py
+```
+
+The first command executes the unchanged native dependency and fails when it is
+absent; an offline `NOT_RUN` does not replace it. Existing Windows
+DuckDB/PostGIS geometry receipts remain separate evidence for their exact
+inputs/runtime, not hosted Linux qualification.
 
 CPU Python dependencies are now required: OpenCV, Snowball and morphology skips
 fail the job. Their distribution METADATA was inspected on 01.10.2026 in the
@@ -202,14 +253,36 @@ by 0, 7, 30 and 60 days and verify deterministic injected results. Freshness sti
 uses the production 26/36-hour thresholds, and receipts more than five minutes in
 the future or without a recognised terminal verdict fail.
 
-The world job checks frozen identities directly from Git objects without downloading
-LFS payloads. Missing objects, unavailable legacy branches, or mismatched frozen
-identities fail even when the general verifier treats them as nonblocking.
-Missing tag anchors remain explicit `NOT_RUN` gaps. The public catalogue map and
-manifest check must run and pass; PRIVATE-dependent catalogue comparisons are
-reported as `NOT_RUN`. The runner never creates tags
-or modifies frozen references. PRIVATE source/catalogue synchronization requires
-a separate authorized environment and is outside this job's scope.
+The world job checks current integrity, leakage, schemas, links and the complete
+public catalogue map/manifest using a shallow checkout. Its report marks historical
+reproduction as `NOT_REQUESTED`; that is not a PASS for old releases.
+The one actual historical Git-source test,
+`tests/world/test_verifier.py::test_frozen_references_verify_against_legacy`, carries
+`native_source`: its separately supplied inputs are the pinned `legacy` or
+`origin/legacy` Git objects. Offline CPU deselects exactly that test as NOT_RUN;
+its absence is neither a passed historical check nor an allowed dependency skip.
+Pure Git-fixture closure tests in the same file remain CPU checks. To qualify the
+real historical sources in an already prepared checkout, run:
+
+```bash
+python -m pytest -q -m native_source tests/world/test_verifier.py::test_frozen_references_verify_against_legacy
+```
+
+Explicit invocation without the required refs fails. It does not fetch history,
+install anything, substitute synthetic sources, or relax the eleven registry
+reference/hash assertions. Record the actual history anchor SHA with the result;
+a shallow public CI run does not claim this qualification.
+
+Run `python scripts/verify_canonical_repository.py --include-history` separately
+when historical frozen/retired reproduction is required. That mode keeps all old
+hash and closure checks, reports unavailable refs as NOT_RUN and never creates tags.
+Its `historical_reproduction` summary reports NOT_RUN when none of the requested
+historical checks completes, and PARTIAL when only some complete. The overall
+report uses NOT_RUN or PASS_WITH_NOT_RUN in those cases; current failures still fail.
+The current source-reading builder reproduces its 258 points and seven comparisons
+from hash-pinned ordinary source tables, without a legacy branch or retired inputs.
+PRIVATE source/catalogue synchronization still requires a separately authorized
+environment and is outside the public runner's scope.
 
 The package smoke copies source into an external temporary directory, builds a
 wheel, installs it without dependencies into another external directory, and
