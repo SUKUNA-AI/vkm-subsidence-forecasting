@@ -34,17 +34,13 @@ def exact_epoch_index(times, requested_time):
     return int(matches[0])
 
 
-def triangle_weights(xy, triangles, stations, *, tolerance=1e-9):
+def _surface_triangles(xy, triangles):
     xy = np.asarray(xy, dtype=np.float64)
     connectivity = np.asarray(triangles)
-    stations = np.asarray(stations, dtype=np.float64)
-    if (xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 3
-            or stations.ndim != 2 or stations.shape[1] != 2):
-        raise ValueError("Expected XY nodes and XY stations")
-    if not np.isfinite(xy).all() or not np.isfinite(stations).all():
-        raise ValueError("Node and station coordinates must be finite")
-    if not np.isfinite(tolerance) or tolerance < 0:
-        raise ValueError("The support tolerance must be finite and non-negative")
+    if xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 3:
+        raise ValueError("Expected XY nodes")
+    if not np.isfinite(xy).all():
+        raise ValueError("Node coordinates must be finite")
     if (connectivity.ndim != 2 or connectivity.shape[1] != 3
             or len(connectivity) == 0 or connectivity.dtype.kind not in "iuf"):
         raise ValueError("Triangle connectivity must contain nonempty integer indices")
@@ -58,6 +54,18 @@ def triangle_weights(xy, triangles, stations, *, tolerance=1e-9):
     determinant = np.linalg.det(basis)
     if np.any(determinant <= 0):
         raise ValueError("Triangles must have positive signed area")
+    return xy, triangles, vertices, basis
+
+
+def triangle_weights(xy, triangles, stations, *, tolerance=1e-9):
+    xy, triangles, vertices, basis = _surface_triangles(xy, triangles)
+    stations = np.asarray(stations, dtype=np.float64)
+    if stations.ndim != 2 or stations.shape[1] != 2:
+        raise ValueError("Expected XY stations")
+    if not np.isfinite(stations).all():
+        raise ValueError("Station coordinates must be finite")
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("The support tolerance must be finite and non-negative")
     inverse = np.linalg.inv(basis)
     weights = np.zeros((len(stations), len(xy)), dtype=np.float64)
     supports = []
