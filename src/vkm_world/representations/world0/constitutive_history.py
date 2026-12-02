@@ -3,8 +3,8 @@
 SI, small strains; engineering Voigt xx, yy, zz, xy, yz, xz at the FE boundary.
 Material trials use Mandel tensors. All groups share one equilibrium and pressure
 solve; no material memory is committed before both balances and regime checks.
-The finite-duration mechanics of excavation are deliberately not inferred here:
-instantaneous C4 updates retain an OPEN event-energy recipient.
+Instantaneous C4 updates retain an OPEN event-energy recipient by default.
+An explicit dry Maxwell scenario can account for a reversible unloading actuator.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import splu
 
 from .multiseam import _quadrature, quadrature_data
-from .constitutive import (ConstitutiveState, strain_to_mandel,
+from .constitutive import (ConstitutiveState, DeviatoricMaxwell, strain_to_mandel,
     stress_to_engineering, tangent_to_engineering)
 from .hydromechanics import WaterState
 
@@ -102,10 +102,15 @@ class ConstitutiveHistory:
                  layer_id, patch_id, event_rows=(), event_metadata=None,
                  water=None, world_identity, linear_solver=None,
                  force_atol_n=.02, force_rtol=2e-10, strain_limit=.05,
-                 maximum_iterations=30):
+                 maximum_iterations=30, quasistatic_actuator=None):
         if mesh.volumetric_average:
             raise ValueError('full quadrature required by material memory')
         self.mesh, self.groups, self.water = mesh, tuple(groups), water
+        if quasistatic_actuator is not None and (
+                not isinstance(quasistatic_actuator, str) or not quasistatic_actuator.strip() or
+                water is not None or any(type(g.model) is not DeviatoricMaxwell for g in self.groups)):
+            raise ValueError('an actuator scenario requires dry elastic or linear Maxwell mechanics')
+        self.quasistatic_actuator = quasistatic_actuator
         self.linear_solver = linear_solver
         self.free = mesh.free_dofs
         self.density = frozen(np.asarray(density, float))
@@ -199,6 +204,8 @@ class ConstitutiveHistory:
             groups=[(g.identifier,digest(g.cells),g.model.signature,g.qualifier) for g in self.groups],
             events=hashlib.sha256(json.dumps([self.by_time,self.event_metadata,self.event_times],sort_keys=True).encode()).hexdigest(),
             numerical=[self.force_atol_n,self.force_rtol,self.strain_limit,self.maximum_iterations])
+        if self.quasistatic_actuator is not None:
+            values['quasistatic_actuator'] = self.quasistatic_actuator
         if self.water is not None:
             w=self.water
             values['water']=dict(B=sparse_binding(w.B),Bt=sparse_binding(w.Bt),L=sparse_binding(w.L),
@@ -414,7 +421,54 @@ class ConstitutiveHistory:
             raise ValueError('step must stop at or before next unapplied exact event')
         return self.step(state,target_s)
 
+    def _linear_excavation_ledger(self, previous, updated, actuator):
+        """Work at fixed memory on the retained support under a linear unloading ramp."""
+        u0 = previous.displacement_m
+        u1 = updated.displacement_m
+        motion = u1 - u0
+        if np.any(motion[self.mesh.fixed_dofs] != 0.):
+            raise ValueError('dry excavation actuator requires unchanged fixed coordinates')
+        removed = previous.support - updated.support
+        before = self.response(previous, u0, 0., updated.support, (), tangent=False)
+        after = self.response(previous, u1, 0., updated.support, (), tangent=False)
+        gravity_before = self.body_force(previous.support, ())
+        gravity_after = self.body_force(updated.support, ())
+        strain0 = before['strain']
+        unweighted_stress = np.einsum('eij,egj->egi', self.mesh.D[self.domain], strain0, optimize=True)
+        stored_density = .5 * np.sum(strain0 * unweighted_stress, axis=-1)
+        for group, local, trial in zip(self.groups, self.group_local, before['trials'], strict=True):
+            unweighted_stress[local] = stress_to_engineering(trial.stress)
+            strain_elastic = np.einsum('ij,...j->...i', group.model.S, trial.stress)
+            stored_density[local] = .5 * np.sum(trial.stress * strain_elastic, axis=-1)
+        weights_removed = self.weights * removed[:, None]
+        removed_force = self.scatter(np.einsum('egvi,egv,eg->ei', self.b, unweighted_stress,
+                                               weights_removed, optimize=True))
+        holding = gravity_before - gravity_after - removed_force
+        # The applied force decreases from holding to zero along the equilibrium line.
+        # Both the force and displacement vary affinely in the homotopy parameter.
+        holding_work = .5 * float(holding @ motion)
+        gravity_work = float(gravity_after @ motion)
+        strain_increment = after['strain'] - strain0
+        stored_change_retained = .5 * float((self.base_matrix @ (u0 + u1)) @ motion)
+        stored_change_retained += .5 * float(np.sum(self.weights[..., None] * strain_increment *
+                                                   (before['stress'] + after['stress'])))
+        exported = float(np.sum(weights_removed * stored_density))
+        imbalance = gravity_work + holding_work - stored_change_retained
+        scale = max(1., abs(gravity_work), abs(holding_work), abs(stored_change_retained))
+        if (not np.isfinite([imbalance, scale, exported]).all() or exported < 0. or
+                holding_work > 1e-7 * scale or abs(imbalance) > 1e-7 * scale):
+            raise ValueError('dry excavation work balance failed')
+        return dict(event_energy_status='CLOSED_PRESCRIBED_ACTUATOR_SCENARIO', actuator=actuator,
+                    physical_admission=False,
+                    physical_duration_s=0., frozen_memory=True, gravity_work_j=gravity_work,
+                    holding_work_j=holding_work, actuator_received_energy_j=-holding_work,
+                    fixed_reaction_work_j=0., exported_rock_energy_j=exported, added_material_energy_j=0.,
+                    total_stored_energy_change_j=stored_change_retained-exported, viscosity_dissipation_j=0.,
+                    plastic_dissipation_j=0., representation_defect_j=0., residual_j=imbalance,
+                    relative_residual=abs(imbalance)/scale)
+
     def apply_events(self,state):
+        """Apply an exact calendar event under the default or explicit unloading contract."""
         if state.event_cursor>=len(self.event_times) or self.event_times[state.event_cursor]!=state.time_s:
             raise ValueError('not an unapplied exact event')
         support = state.support.copy()
@@ -432,6 +486,8 @@ class ConstitutiveHistory:
                 support[ids] -= fraction
                 removed_mass += fraction*float(self.volume[ids]@self.density[self.domain[ids]])
             else: fill.setdefault(row['event_id'],[]).append((ids,fraction))
+        if self.quasistatic_actuator is not None and (cohorts or fill):
+            raise ValueError('the excavation actuator contract requires a group without active fill')
         if np.any(support<0) or np.any(support>state.support): raise ValueError('invalid cumulative excavation')
         strain = self.strain(state.displacement_m)
         for identifier,rows in fill.items():
@@ -451,6 +507,7 @@ class ConstitutiveHistory:
         installed_capacity=np.zeros(len(self.domain))
         for cohort in cohorts:np.add.at(installed_capacity,cohort.cells,cohort.capacity_reference_fraction)
         if np.any(installed_capacity>1-support+1e-12):raise ValueError('backfill exceeds excavated reference capacity')
+        previous_debug = self.last_diagnostics, self.last_blocks
         updated,diag = self.step(state,state.time_s,support=support,cohorts=cohorts,cursor=state.event_cursor+1)
         for old,new in zip(state.materials,updated.materials,strict=True):
             for key in old.memory: np.testing.assert_array_equal(old.memory[key],new.memory[key])
@@ -462,6 +519,14 @@ class ConstitutiveHistory:
         expected = -sum(r.get('body_mass_change_kg') or 0 for r in self.by_time[state.time_s])
         if not np.isclose(removed_mass,expected,rtol=1e-10,atol=1e-3):
             raise StepFailure('source rock mass and actual carrier disagree',state,updated.displacement_m,diag,candidate_state=updated)
+        if self.quasistatic_actuator is not None:
+            try:
+                ledger = self._linear_excavation_ledger(state, updated, self.quasistatic_actuator)
+            except ValueError as exc:
+                self.last_diagnostics, self.last_blocks = previous_debug
+                raise StepFailure(str(exc),state,updated.displacement_m,diag,candidate_state=updated) from exc
+            diag.update(event_energy_status=ledger['event_energy_status'], event_energy_j=ledger,
+                        physical_admission=False)
         return updated,diag
 
     def checkpoint(self,path,state,*,accepted=True):
@@ -487,6 +552,8 @@ class ConstitutiveHistory:
         np.savez_compressed(path,**arrays)
         sidecar=dict(schema='vkm.grouped-history-binding/1',identity=self.identity,accepted=accepted,
             sha256=hashlib.sha256(path.read_bytes()).hexdigest(),dependencies=self.identity_payload)
+        if self.quasistatic_actuator is not None:
+            sidecar.update(physical_admission=False, scenario_contract=self.quasistatic_actuator)
         Path(str(path)+'.binding.json').write_text(json.dumps(sidecar,ensure_ascii=False,indent=2),encoding='utf-8')
 
     def reopen(self,path):
@@ -494,6 +561,9 @@ class ConstitutiveHistory:
         side=json.loads(Path(str(path)+'.binding.json').read_text(encoding='utf-8'))
         if side.get('accepted') is not True:
             raise ValueError('rejected trial or unchecked checkpoint cannot be restored as accepted memory')
+        if self.quasistatic_actuator is not None and (
+                side.get('physical_admission') is not False or side.get('scenario_contract') != self.quasistatic_actuator):
+            raise ValueError('checkpoint actuator scope mismatch')
         if side['identity']!=self.identity or side['sha256']!=hashlib.sha256(path.read_bytes()).hexdigest():
             raise ValueError('checkpoint hash/dependency mismatch')
         with np.load(path,allow_pickle=False) as d:

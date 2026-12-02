@@ -4,20 +4,21 @@ import pytest
 from scipy.sparse import csr_matrix
 from vkm_world.observations.operators import leveling
 from vkm_world.representations.world0.multiseam import ElasticMesh
-from vkm_world.representations.world0.constitutive import Nishihara,Lubby2
+from vkm_world.representations.world0.constitutive import DeviatoricMaxwell,Nishihara,Lubby2
 from vkm_world.representations.world0.constitutive_history import MaterialGroup,ConstitutiveHistory,StepFailure
 from vkm_world.representations.world0.hydromechanics import WaterModel
 from vkm_world.representations.world0.checkpoint_storage import write_raw_checkpoint
 
 
-def make(*,water=False,events=False,strain_limit=.05,variant=1.):
+def make(*,water=False,events=False,strain_limit=.05,variant=1.,laws=None,actuator=None):
     xy=np.array([[0,0],[1,0],[1,1],[0,1]])
     xyz=np.vstack([np.column_stack((xy,np.full(4,z))) for z in (0,1,2)])
     cells=np.array([[0,1,2,3,4,5,6,7],[4,5,6,7,8,9,10,11]])
     mesh=ElasticMesh(xyz,cells,np.full(2,3e7),np.full(2,.25),np.arange(4))
     K=2e7;G=1.2e7
-    laws=[Nishihara(K,G,K*2,G*2,1e9,1e9,1e10,1e4),
-          Lubby2(K,G,G*3,1e9,1e10*variant,mK=1e-7,mM=1e-7)]
+    if laws is None:
+        laws=[Nishihara(K,G,K*2,G*2,1e9,1e9,1e10,1e4),
+              Lubby2(K,G,G*3,1e9,1e10*variant,mK=1e-7,mM=1e-7)]
     groups=[MaterialGroup(str(i),np.array([i]),m,'SYNTHETIC_NOT_FIELD') for i,m in enumerate(laws)]
     hydro=None
     if water:
@@ -32,7 +33,8 @@ def make(*,water=False,events=False,strain_limit=.05,variant=1.):
         meta={'fill':dict(fill_fraction=.7,fill_density_kg_m3=1800.,fill_young_pa=2.8e7)}
     return ConstitutiveHistory(mesh,groups,density=[2100,2200],gravity=9.81,support_cells=np.array([0]),
         layer_id=[0,1],patch_id=[0,0],event_rows=rows,event_metadata=meta,water=hydro,
-        world_identity='synthetic-two-layers',strain_limit=strain_limit,force_atol_n=1e-8)
+        world_identity='synthetic-two-layers',strain_limit=strain_limit,force_atol_n=1e-8,
+        quasistatic_actuator=actuator)
 
 
 def test_actual_joint_tensor_equilibrium_and_memory():
@@ -48,6 +50,31 @@ def test_actual_joint_tensor_equilibrium_and_memory():
     assert not nxt.displacement_m.flags.writeable
     assert d['material_energy_j']['0']['physical_dissipation']>=0
 
+
+def test_dry_excavation_actuator_does_nonzero_work_and_scope_is_explicit():
+    laws = [DeviatoricMaxwell(2e7, 1.2e7, 1e8) for _ in range(2)]
+    model = make(events=True, laws=laws, actuator='synthetic reversible support')
+    initial, _ = model.initial()
+    pre, _ = model.advance(initial, 2.)
+    post, diagnostic = model.apply_events(pre)
+    active = post.support
+    curve = model.response(pre, pre.displacement_m, 0., active, ())
+    holding = curve['force'] - model.body_force(active, ())
+    deflection = post.displacement_m - pre.displacement_m
+    expected = -.5*float(deflection @ (curve['matrix'] @ deflection))
+    ledger = diagnostic['event_energy_j']
+    assert ledger['holding_work_j'] < -1e-6
+    assert ledger['holding_work_j'] == pytest.approx(expected, rel=1e-10)
+    assert ledger['holding_work_j'] == pytest.approx(.5*float(holding @ deflection), rel=1e-10)
+    legacy_model = make(events=True, laws=laws)
+    legacy_initial, _ = legacy_model.initial()
+    legacy_pre, _ = legacy_model.advance(legacy_initial, 2.)
+    _, legacy = legacy_model.apply_events(legacy_pre)
+    assert legacy['event_energy_status'] == 'OPEN_INSTANTANEOUS_RELEASE_RECIPIENT'
+    assert legacy_model.identity != model.identity and diagnostic['physical_admission'] is False
+    pre_fill, _ = model.advance(post, 3.)
+    with pytest.raises(ValueError, match='without active fill'):
+        model.apply_events(pre_fill)
 
 def test_restart_matches_uninterrupted_joint_fields(tmp_path):
     model=make(water=True)
