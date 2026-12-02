@@ -79,10 +79,14 @@ inputs/holdout_candidates/t1_final_v3/*
 .DS_Store
 Thumbs.db
 
-# Local Claude Code config: MCP servers (addresses, token references) and local state — never committed
-.mcp.json
+# Local agent config and worktrees: credentials, endpoints and machine paths — never committed.
 .claude/worktrees/
 .claude/settings.local.json
-
-# local Codex config (tokens, machine paths) - never commit
 .codex/
+
+# Local MCP endpoints, credentials and machine paths; commit only the portable template.
+/.mcp.json
+!.mcp.json.example
+
+# Third-party local harness runtime; not project source or verifier scope.
+/tools/agent-harness-venv/

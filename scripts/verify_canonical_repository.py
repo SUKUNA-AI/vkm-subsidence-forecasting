@@ -102,6 +102,8 @@ HOST_PATH_PATTERNS = (
     ("posix_host_dir", re.compile(r"(?<![\w.~/\-])/(?:home|Users|root|mnt|media)/[\w.\-]")),
 )
 WALK_SKIP_DIRS = {".git", "work", "__pycache__", ".pytest_cache", "node_modules"}
+# Local third-party runtimes are neither canonical source nor leakage-scan scope.
+LOCAL_TOOL_ENV_PREFIXES = ("tools/agent-harness-venv/",)
 
 
 @dataclass
@@ -266,7 +268,10 @@ class Context:
                     dirnames[:] = [d for d in dirnames if d not in WALK_SKIP_DIRS and not d.startswith(".venv")]
                     rel = Path(dirpath).relative_to(self.root)
                     names.extend((rel / f).as_posix() for f in filenames)
-            self.repo_files_cache = sorted({n for n in names if (self.root / n).is_file()})
+            self.repo_files_cache = sorted({
+                n for n in names
+                if (self.root / n).is_file() and not n.startswith(LOCAL_TOOL_ENV_PREFIXES)
+            })
         return self.repo_files_cache
 
 

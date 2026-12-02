@@ -80,7 +80,7 @@ requirements/ansys.lock.txt
 ### 2.2 Исполнение, пулы, таймауты
 
 - **Runner.** Задание исполняет отдельный процесс `python -m vkm_jobs.runner <job_dir>` (detached). Он переживает
-  MCP-сервер: перезапуск Claude Code не убивает многочасовой расчёт. Runner держит Windows Job Object с
+ Runner держит Windows Job Object с
   KILL_ON_JOB_CLOSE над деревом процессов приложения. Он же отвечает за таймаут, отмену (файл `cancel.request`),
   `status.json` и receipt.
 - **Статусы:** `QUEUED → RUNNING → SUCCEEDED | FAILED | CHECK_FAILED | TIMED_OUT | CANCELLED | LICENSE_UNAVAILABLE |
@@ -106,10 +106,6 @@ requirements/ansys.lock.txt
   | optiSLang | 24 ч | 72 ч |
   | сессия | простой 1800 с | жизнь 12 ч |
 
-- **Лимиты Claude Code** (документация MCP): stdio-вызов прерывается после 30 мин без ответа и progress; вызов длиннее
-  2 мин уходит в фон; результат — не больше 25 000 токенов. Поэтому `*_run` возвращает `job_id` сразу (или ждёт
-  `wait_s ≤ 600`); `job_wait` шлёт progress не реже раза в 30 с; ответы — сводки до 20 000 символов, а логи читаются
-  через `job_read` со смещением и `grep`.
 
 `JobRef` = `{job_id, status, pool, queue_position?, job_dir (логический путь), receipt? (если готово за wait_s)}`.
 
@@ -170,7 +166,7 @@ result, error}`. Коды ошибок: `INVALID_ARGUMENT`, `NOT_FOUND`, `APP_UN
 
 | Вариант | Плюсы | Минусы | Решение |
 |---|---|---|---|
-| официальный MATLAB MCP Server (`github.com/matlab/matlab-mcp-server`; до v0.11 назывался «MATLAB MCP Core Server»; v0.14.0 от 25.09.2026) | от MathWorks, выпуски раз в 1–2 недели; stdio; бинарник на Go 19,5 МБ, Python не нужен; MATLAB R2021a и новее; постоянная сессия; 5 tools; свои tools из JSON (`--extension-file`); Claude Code поддерживается | нет receipt, таймаута и кода выхода; телеметрия включена по умолчанию; лицензия MathWorks (BSD-подобная, использование только вместе с продуктами MathWorks); один сервер — один пользователь | **берём** для интерактива |
+| официальный MATLAB MCP Server (`github.com/matlab/matlab-mcp-server`; до v0.11 назывался «MATLAB MCP Core Server»; v0.14.0 от 25.09.2026) | от MathWorks, выпуски раз в 1–2 недели; stdio; бинарник на Go 19,5 МБ, Python не нужен; MATLAB R2021a и новее; постоянная сессия; 5 tools; свои tools из JSON (`--extension-file`) | нет receipt, таймаута и кода выхода; телеметрия включена по умолчанию; лицензия MathWorks (BSD-подобная, использование только вместе с продуктами MathWorks); один сервер — один пользователь | **берём** для интерактива |
 | MATLAB Engine API for Python | полный API из Python, общий движок | для R2025b нужен Python ≤ 3.12, проект на 3.13, значит системная установка Python 3.12 | не берём |
 | `matlab -batch` из нашего сервера | чистый процесс, код выхода, лог, таймаут, параллельные задания; старт около 7 с; новых пакетов не нужно | нет общей памяти между вызовами | **берём** для заданий |
 | MATLAB Agentic Toolkit (навыки и тот же сервер) | готовые навыки MATLAB | инсталлятор пишет в конфиг агента | по желанию пользователя |
@@ -238,7 +234,7 @@ MODEL_CHOICE. Параметры приходят со статусом и `sour
 | 1 | `matlab-mcp-server-windows-x64.exe` v0.14.0 из GitHub Releases `matlab/matlab-mcp-server`. SHA-256 сверить с полем `digest` релиза; хранить вне клона в `%LOCALAPPDATA%\vkm\tools\matlab-mcp-server\0.14.0\` | 19,5 МБ | **да** (исполняемый файл) |
 | 2 | `vkm-matlab` работает в существующем `work/venv-desktop` (mcp 2.2.0, pywin32); новых пакетов нет. `python -m vkm_matlab.setup_session` готовит `$VKM_SIM_ROOT/matlab/`: снимок `matlab/`, `startup.m`, `vkm_tools.json` | 0 | нет |
 | 3 (опц.) | `MATLABMCPServerToolbox.mltbx` — нужен только для режима `existing` (подключение к открытому MATLAB пользователя через `shareMATLABSession()`) | 60 КБ | да (add-on MATLAB) |
-| 4 (опц.) | MATLAB Agentic Toolkit — навыки MATLAB | малый | да (меняет конфиг Claude Code) |
+| 4 (опц.) | MATLAB Agentic Toolkit — навыки MATLAB | малый ||
 
 ### 3.6 Первый smoke по каждому tool
 
@@ -294,7 +290,7 @@ MODEL_CHOICE. Параметры приходят со статусом и `sour
 | `mapdl_run_deck` | `(deck?: str ≤ 1 МБ, deck_path?: str, includes?: [str], jobname="file", np=4 ≤ 4, parallel="smp"\|"dmp", ram_mb?: int, license_type?: str, keep=["rst","db","out","err","log","mntr"], allow_sys=false, timeout_s=7200, wait_s=0, checks?: [Check], label?) → JobRef` | любая колода APDL. Scratch (`.full`, `.esav`, `.emat`) удаляется после успеха по белому списку, удаление записано в receipt |
 | `mech_run_script` | `(script?: str, script_path?: str, inputs?: [str], timeout_s=3600, wait_s=0, checks?, label?) → JobRef` | весь API скриптинга Mechanical (`ExtAPI`, `Model`, `DataModel`); входы — mechdb, wbpj, геометрия |
 | `wb_run_journal` | `(journal?: str, journal_path?: str, project?: str, timeout_s=3600, wait_s=0, checks?, label?) → JobRef` | журналы Workbench (IronPython) |
-| `osl_run` | `(mode: "script"\|"run_project", project?: str, script?: str, timeout_s=86400, wait_s=0, checks?, label?) → JobRef` | Python API optiSLang и запуск проекта. **Гейт:** анализ чувствительности и Monte Carlo — только по явному указанию задачи (CLAUDE.md) |
+| `osl_run` | `(mode: "script"\|"run_project", project?: str, script?: str, timeout_s=86400, wait_s=0, checks?, label?) → JobRef` | Python API optiSLang и запуск проекта. **Гейт:** анализ чувствительности и Monte Carlo — только по явному указанию задачи |
 | `ansys_run_python` | `(script: str, attach?: session_id, inputs?: [str], uses_license: bool, timeout_s=3600, wait_s=0, checks?, label?) → JobRef` | любой PyAnsys в процессе задания (`venv-ansys`): PyMAPDL к сессии через `vkm_ansys.connect(session_id)`, PyDPF, встроенный Mechanical `App()`, PyWorkbench, PyOptiSLang |
 | `ansys_session_start` | `(product: "mapdl"\|"mechanical"\|"workbench", np=4, idle_timeout_s=1800, label?)` | интерактивная сессия. Журнал: у MAPDL — `log_apdl` (все команды), у Mechanical и Workbench — тексты скриптов |
 | `ansys_session_run` | `(session_id, input: str, kind: "apdl"\|"apdl_file"\|"python", timeout_s=600)` | MAPDL — `input_strings` или `input`; Mechanical — `run_python_script`; Workbench — `run_script_string`. Каждый вызов даёт receipt вызова |
@@ -413,50 +409,6 @@ MODEL_CHOICE. Параметры приходят со статусом и `sour
   - Для плагина нужен .NET 8 SDK (есть только 6.0.201); установка — с одобрения пользователя (DN-G8).
 - Общий слой заданий (§2) годится и для `accoreconsole`: ASCII-корень, Job Object, receipt.
 
-## 6. Подключение к Claude Code
-
-Серверы прописываются в локальном `.mcp.json` (git-ignored; изменения — с согласия пользователя). Значения берутся из
-переменных окружения:
-
-```json
-{
-  "mcpServers": {
-    "matlab": {
-      "type": "stdio",
-      "command": "${VKM_MATLAB_MCP_EXE}",
-      "args": ["--matlab-root=${VKM_MATLAB_ROOT}", "--matlab-session-mode=new", "--matlab-display-mode=nodesktop",
-               "--initial-working-folder=${VKM_SIM_ROOT}/matlab/session",
-               "--extension-file=${VKM_SIM_ROOT}/matlab/vkm_tools.json",
-               "--log-folder=${VKM_SIM_ROOT}/logs/matlab-mcp", "--disable-telemetry=true"]
-    },
-    "vkm-matlab": {
-      "type": "stdio",
-      "command": "${VKM_PYTHON}",
-      "args": ["-m", "vkm_matlab.mcp_server"],
-      "env": {"PYTHONUTF8": "1", "VKM_SIM_ROOT": "${VKM_SIM_ROOT}", "VKM_MATLAB_ROOT": "${VKM_MATLAB_ROOT}"}
-    },
-    "vkm-ansys": {
-      "type": "stdio",
-      "command": "${VKM_ANSYS_PYTHON}",
-      "args": ["-m", "vkm_ansys.mcp_server"],
-      "env": {"PYTHONUTF8": "1", "VKM_SIM_ROOT": "${VKM_SIM_ROOT}", "VKM_ANSYS_ROOT": "${VKM_ANSYS_ROOT:-}"},
-      "timeout": 1800000
-    }
-  }
-}
-```
-
-- `VKM_PYTHON` — интерпретатор `work/venv-desktop`, `VKM_ANSYS_PYTHON` — интерпретатор `work/venv-ansys`.
-- `VKM_ANSYS_ROOT` по умолчанию берётся из `AWP_ROOT261`.
-- MATLAB в официальном сервере стартует при первом вызове. Держать его запущенным без нужды не стоит.
-
-Разрешения задаёт пользователь (`.claude/settings.local.json`):
-- **allow** — discovery и чтение заданий: `*_status`, `*_help`, `*_which`, `*_toolboxes`, `mapdl_command_help`,
-  `mech_api_search`, `job_status`, `job_list`, `job_read`, `job_receipt`, `job_wait`;
-- **ask** — всё исполняющее: `matlab_run`, `vkm_session_*`, встроенные `evaluate_matlab_code` и `run_matlab_file`,
-  `mapdl_run_deck`, `mech_run_script`, `wb_run_journal`, `osl_run`, `ansys_run_python`, `ansys_session_*`,
-  `ansys_ladder_run`, typed-задания; а также `job_cancel` и `job_publish_receipt`.
-
 ## 7. Тестирование
 
 - **Контракт без приложений** — по образцу `tests/corpus/test_cad_mcp.py`: список tools, аннотации (read, write,
@@ -518,7 +470,7 @@ MODEL_CHOICE. Параметры приходят со статусом и `sour
 | 1 | бинарник MATLAB MCP Server v0.14.0 (`matlab-mcp-server-windows-x64.exe`) | GitHub Releases `matlab/matlab-mcp-server` | 19,5 МБ | интерактивная сессия MATLAB |
 | 2 | `work/venv-ansys` и крупные пакеты PyAnsys: `ansys-mapdl-core` (с vtk, scipy, matplotlib) и `ansys-dpf-core` | PyPI | ≈ 190–200 МБ загрузки, ≈ 0,7–0,8 ГБ на диске | весь `vkm-ansys` |
 | 3 | записи серверов в локальный `.mcp.json` и правила разрешений | — | — | подключение |
-| 4 | первые запуски решателей (smoke, лестница) — по явному указанию задачи (CLAUDE.md) | — | время лицензии Ansys | лестница |
+| 4 | первые запуски решателей (smoke, лестница) — по явному указанию задачи | — | время лицензии Ansys | лестница |
 | 5 (опц.) | `MATLABMCPServerToolbox.mltbx` (режим `existing`) и MATLAB Agentic Toolkit | GitHub | 60 КБ; малый | подключение к открытому MATLAB; навыки |
 | 6 (не рекомендуется) | Python 3.12 и `matlabengine` 25.2 | python.org; дерево MATLAB | ≈ 25–30 МБ | только если понадобится Engine API |
 
@@ -565,7 +517,6 @@ MODEL_CHOICE. Параметры приходят со статусом и `sour
   https://tools.docs.pyansys.com/version/stable/user_guide/secure_grpc.html
 - MAPDL: лицензии HPC (до 4 ядер без HPC) и коды выхода — Operations Guide и Parallel Processing Guide,
   https://ansyshelp.ansys.com/
-- Claude Code MCP (таймауты, фон, лимит вывода, `.mcp.json`): https://code.claude.com/docs/en/mcp
 - Autodesk: Product Help MCP Server — https://adsknews.autodesk.com/en/news/product-help-mcp-server/ и
   https://blog.autodesk.io/autodesk-help-mcp-server/ ; статьи о Civil 3D в Core Console — поддержка Autodesk (заголовки
   выше, тексты недоступны без входа)

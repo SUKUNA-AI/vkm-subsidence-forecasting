@@ -8,7 +8,7 @@ away (``CREATE_BREAKAWAY_FROM_JOB``, e.g. per-user service hosts shared with oth
 POSIX: a new session (process group); ``kill()`` is ``killpg(SIGKILL)``.
 
 :func:`spawn_detached` starts a runner outside the caller's process tree (``DETACHED_PROCESS``, and
-``CREATE_BREAKAWAY_FROM_JOB`` when the parent job allows it) so that a restart of Claude Code or of the MCP server
+``CREATE_BREAKAWAY_FROM_JOB`` when the parent job allows it) so that a restart of the MCP server
 does not kill a long computation.
 """
 from __future__ import annotations

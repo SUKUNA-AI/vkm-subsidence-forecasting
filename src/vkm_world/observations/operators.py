@@ -182,3 +182,85 @@ def unique_evidence_groups(records):
         key = record["physical_series_id"]
         groups.setdefault(key, []).append(record["record_id"])
     return groups
+
+
+def _covariance_eigenvalues(covariance):
+    values = np.asarray(covariance, dtype=np.float64)
+    if (values.ndim != 2 or values.shape[0] != values.shape[1]
+            or values.shape[0] == 0 or not np.isfinite(values).all()):
+        raise ValueError("Covariance must be a nonempty finite square matrix")
+    scale = max(1.0, float(np.max(np.abs(values))))
+    if not np.allclose(values, values.T, rtol=0, atol=1e-12 * scale):
+        raise ValueError("Covariance must be explicitly symmetric")
+    eigenvalues = np.linalg.eigvalsh(values)
+    tolerance = len(values) * np.finfo(np.float64).eps * max(1.0, float(eigenvalues[-1]))
+    if eigenvalues[0] < -tolerance:
+        raise ValueError("Covariance must be positive semidefinite")
+    return values, eigenvalues, tolerance
+
+
+def difference_covariance(covariance, design):
+    """Return R_delta = D R D^T without inventing missing uncertainty."""
+    values, _, _ = _covariance_eigenvalues(covariance)
+    design = np.asarray(design, dtype=np.float64)
+    if (design.ndim != 2 or design.shape[1] != len(values)
+            or design.shape[0] == 0 or not np.isfinite(design).all()):
+        raise ValueError("Differencing design must be finite and match the covariance")
+    result = design @ values @ design.T
+    # Remove only floating assembly asymmetry; input asymmetry was rejected above.
+    return 0.5 * (result + result.T)
+
+
+def covariance_whitener(covariance, *, expected_rank=None):
+    """Whiten a full-rank PSD covariance, rejecting unresolved rank failure.
+
+    Singular observations require an explicit reduced observation model; this
+    helper never silently drops directions or substitutes a pseudoinverse.
+    """
+    values, eigenvalues, tolerance = _covariance_eigenvalues(covariance)
+    rank = int(np.count_nonzero(eigenvalues > tolerance))
+    if expected_rank is not None:
+        if isinstance(expected_rank, (bool, np.bool_)) or not isinstance(expected_rank, Integral):
+            raise ValueError("Expected covariance rank must be an integer")
+        if rank != expected_rank:
+            raise ValueError("Observed covariance rank differs from the declared rank")
+    if rank != len(values):
+        raise ValueError("Full-rank covariance is required; reduce the observation model explicitly")
+    eigenvalues, eigenvectors = np.linalg.eigh(values)
+    return (eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T
+
+
+def baseline_metrics(predicted, observed, *, unit, increments=None):
+    """Deterministic synthetic/readback metrics with explicit residual sign.
+
+    residuals are predicted minus observed. These are descriptive errors, not
+    field validation unless the observation role and provenance are established.
+    """
+    if not isinstance(unit, str) or not unit.strip():
+        raise ValueError("An explicit physical unit is required")
+
+    def summarize(a, b):
+        a = np.asarray(a, dtype=np.float64)
+        b = np.asarray(b, dtype=np.float64)
+        if (a.ndim != 1 or b.ndim != 1 or a.shape != b.shape or len(a) == 0
+                or not np.isfinite(a).all() or not np.isfinite(b).all()):
+            raise ValueError("Metric inputs must be matching finite nonempty vectors")
+        residual = a - b
+        return {
+            "count": int(len(residual)),
+            "residual_convention": "predicted_minus_observed",
+            "bias": float(np.mean(residual)),
+            "mae": float(np.mean(np.abs(residual))),
+            "rmse": float(np.sqrt(np.mean(residual ** 2))),
+            "max_abs": float(np.max(np.abs(residual))),
+        }
+
+    result = {"unit": unit, "values": summarize(predicted, observed)}
+    if increments is not None:
+        increments = np.asarray(increments, dtype=np.float64)
+        predicted = np.asarray(predicted, dtype=np.float64)
+        observed = np.asarray(observed, dtype=np.float64)
+        if increments.shape != predicted.shape:
+            raise ValueError("Baseline increments must match the observation vector")
+        result["increments"] = summarize(predicted + increments, observed + increments)
+    return result

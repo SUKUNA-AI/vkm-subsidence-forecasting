@@ -1,0 +1,46 @@
+{
+  "mcpServers": {
+    "vkm-corpus": {
+      "type": "http",
+      "url": "${VKM_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${VKM_MCP_TOKEN}"
+      }
+    },
+    "vkm-cad": {
+      "type": "stdio",
+      "command": "${VKM_PYTHON}",
+      "args": ["-m", "vkm_cad.mcp_server"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "VKM_WORK": "${VKM_WORK}",
+        "VKM_API_URL": "${VKM_API_URL}",
+        "VKM_API_TOKEN_FILE": "${VKM_API_TOKEN_FILE}"
+      }
+    },
+    "vkm-drawio": {
+      "type": "stdio",
+      "command": "${VKM_PYTHON}",
+      "args": ["-m", "vkm_drawio.mcp_server"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "VKM_WORK": "${VKM_WORK}"
+      }
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    },
+    "semantic-scholar": {
+      "command": "uvx",
+      "args": ["s2-mcp-server"]
+    },
+    "zotero": {
+      "command": "npx",
+      "args": ["-y", "zotero-mcp"],
+      "env": {
+        "ZOTERO_LOCAL": "true"
+      }
+    }
+  }
+}

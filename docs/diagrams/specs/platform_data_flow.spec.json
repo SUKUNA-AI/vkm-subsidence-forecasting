@@ -1,1317 +1,1316 @@
 {
- "pages": [
-  {
-   "id": "data_flow",
-   "name": "Поток данных",
-   "layout": "none",
-   "page_width": 1960,
-   "page_height": 1190,
-   "background": "#ffffff",
-   "grid": false,
-   "nodes": [
+  "pages": [
     {
-     "id": "title",
-     "label": "Платформа корпуса: source → DOCUMENT → NAV → проекции → MCP (13.10.2026)",
-     "x": 20,
-     "y": 12,
-     "w": 1920,
-     "h": 30,
-     "preset": "text",
-     "style": "fontSize=20;align=left;fontStyle=1;"
+      "id": "data_flow",
+      "name": "Поток данных",
+      "layout": "none",
+      "page_width": 1960,
+      "page_height": 1190,
+      "background": "#ffffff",
+      "grid": false,
+      "nodes": [
+        {
+          "id": "title",
+          "label": "Платформа корпуса: source → DOCUMENT → NAV → проекции → MCP (13.10.2026)",
+          "x": 20,
+          "y": 12,
+          "w": 1920,
+          "h": 30,
+          "preset": "text",
+          "style": "fontSize=20;align=left;fontStyle=1;"
+        },
+        {
+          "id": "subtitle",
+          "label": "Канон CORE: snap-20261007T103222Z-2d71e9e8 (OCR v2). 271 источник, 27 135 страниц; 253 COMPLETE, 16 PARTIAL, 2 SKIPPED. API и MCP — образ 1b20e03, пакет каталогов 85bf6c1e00d9. Проекции пересобираемы; автоматические результаты не evidence.",
+          "x": 20,
+          "y": 44,
+          "w": 1920,
+          "h": 25,
+          "preset": "text",
+          "style": "fontSize=12;align=left;fontColor=#444444;"
+        },
+        {
+          "id": "priv",
+          "label": "PRIVATE-репозиторий (Git + LFS)",
+          "x": 30,
+          "y": 90,
+          "w": 250,
+          "h": 450,
+          "preset": "swimlane",
+          "style": "swimlane;startSize=28;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
+        },
+        {
+          "id": "reg",
+          "label": "SOURCE_REGISTER.csv — 271 источник",
+          "x": 15,
+          "y": 45,
+          "w": 220,
+          "h": 50,
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
+          "parent": "priv"
+        },
+        {
+          "id": "raw",
+          "label": "Файлы источников: PDF · DjVu · EPUB · DOCX",
+          "x": 15,
+          "y": 115,
+          "w": 220,
+          "h": 60,
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
+          "parent": "priv"
+        },
+        {
+          "id": "wreg",
+          "label": "Курируемые Work и связи (00_registry)",
+          "x": 15,
+          "y": 195,
+          "w": 220,
+          "h": 55,
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
+          "parent": "priv"
+        },
+        {
+          "id": "evp",
+          "label": "evidence vNext (11_evidence_vnext/): полные записи с цитатами",
+          "x": 15,
+          "y": 275,
+          "w": 220,
+          "h": 75,
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
+          "parent": "priv"
+        },
+        {
+          "id": "priv_note",
+          "label": "в PUBLIC не попадают",
+          "x": 15,
+          "y": 365,
+          "w": 220,
+          "h": 30,
+          "preset": "text",
+          "style": "fontSize=11;align=left;fontColor=#555555;",
+          "parent": "priv"
+        },
+        {
+          "id": "pub",
+          "label": "PUBLIC-репозиторий",
+          "x": 30,
+          "y": 580,
+          "w": 250,
+          "h": 410,
+          "preset": "swimlane",
+          "style": "swimlane;startSize=28;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
+        },
+        {
+          "id": "pubcat",
+          "label": "catalogues/ и evidence/ — 117 CSV без цитат (статус, scope, scale)",
+          "x": 15,
+          "y": 45,
+          "w": 220,
+          "h": 75,
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
+          "parent": "pub"
+        },
+        {
+          "id": "catpack",
+          "label": "vkm-corpus catalogues pack → catalogues.duckdb + manifest.json (коммит PUBLIC, sha256 и строки файлов)",
+          "x": 15,
+          "y": 160,
+          "w": 220,
+          "h": 105,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "pub"
+        },
+        {
+          "id": "newcat",
+          "label": "13.10 в пакете (навигация, не evidence):\n• entity_index — указатель объектов мира, 2 838 строк (build_entity_index.py)\n• model_formula_links — модели реестра ↔ формулы корпуса, 1 064 строки (build_model_formula_links.py)",
+          "x": 15,
+          "y": 285,
+          "w": 220,
+          "h": 115,
+          "parent": "pub",
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;align=left;spacingLeft=6;spacingRight=4;"
+        },
+        {
+          "id": "ws",
+          "label": "WORKSTATION · WSL — producer",
+          "x": 320,
+          "y": 90,
+          "w": 320,
+          "h": 900,
+          "preset": "swimlane",
+          "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
+        },
+        {
+          "id": "regimport",
+          "label": "registry verify / import: sha256 против реестра",
+          "x": 15,
+          "y": 45,
+          "w": 290,
+          "h": 55,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "ws"
+        },
+        {
+          "id": "extract",
+          "label": "run extract по фазам:\n1 prepare — формат, страницы двумя методами, нативный текст\n2 visual — рендер 200 dpi, PP-DocLayoutV3\n3 ocr — GLM-OCR, где нужно; import-layer — слой OCR v2 PADDLEOCR_VL\n4 commit — источник целиком",
+          "x": 15,
+          "y": 120,
+          "w": 290,
+          "h": 135,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;align=left;spacingLeft=6;spacingRight=4;",
+          "parent": "ws"
+        },
+        {
+          "id": "staging",
+          "label": "STAGING: Parquet-партиции, LAYOUT_RAW, OCR_RAW, маркеры коммитов",
+          "x": 15,
+          "y": 275,
+          "w": 290,
+          "h": 80,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "preset": "cylinder",
+          "parent": "ws"
+        },
+        {
+          "id": "worker",
+          "label": "Воркер заданий: план → подтверждение → запуск → публикация",
+          "x": 15,
+          "y": 380,
+          "w": 290,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "ws"
+        },
+        {
+          "id": "outlines",
+          "label": "Оглавления файлов: закладки PDF, навигация EPUB, outline DjVu → JSON на снимок",
+          "x": 15,
+          "y": 470,
+          "w": 290,
+          "h": 70,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "ws"
+        },
+        {
+          "id": "navbuild",
+          "label": "nav build (GPU, RAPIDS; ≈ 4 мин + figure_series ≈ 4 мин): sections · formulas · tables · parameters · duplicates · concepts · translations · topics · figure_series → store.pack → nav.duckdb",
+          "x": 15,
+          "y": 570,
+          "w": 290,
+          "h": 115,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "ws"
+        },
+        {
+          "id": "ws_note",
+          "label": "входы nav build: копия DuckDB снимка, векторы единиц, оглавления",
+          "x": 15,
+          "y": 700,
+          "w": 290,
+          "h": 40,
+          "preset": "text",
+          "style": "fontSize=11;align=left;fontColor=#555555;",
+          "parent": "ws"
+        },
+        {
+          "id": "core",
+          "label": "CORE · CANONICAL-корень (compose «vkm-core»)",
+          "x": 680,
+          "y": 90,
+          "w": 1000,
+          "h": 900,
+          "preset": "swimlane",
+          "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
+        },
+        {
+          "id": "rec",
+          "label": "core reconcile — по порядку",
+          "x": 15,
+          "y": 60,
+          "w": 280,
+          "h": 500,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=1;rounded=0;",
+          "parent": "core"
+        },
+        {
+          "id": "admit",
+          "label": "1 допуск коммитов: sha, схема, цепочка родителей",
+          "x": 15,
+          "y": 35,
+          "w": 250,
+          "h": 55,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "rec"
+        },
+        {
+          "id": "snap",
+          "label": "2 снимок + валидатор: CURRENT сдвигается только при PASS",
+          "x": 15,
+          "y": 105,
+          "w": 250,
+          "h": 70,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "parent": "rec"
+        },
+        {
+          "id": "duck",
+          "label": "3 DuckDB",
+          "x": 15,
+          "y": 195,
+          "w": 250,
+          "h": 55,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "rec"
+        },
+        {
+          "id": "neo",
+          "label": "4 Neo4j DOCUMENT (wipe, проверки C1–C16)",
+          "x": 15,
+          "y": 265,
+          "w": 250,
+          "h": 65,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "rec"
+        },
+        {
+          "id": "os",
+          "label": "5 OpenSearch BM25",
+          "x": 15,
+          "y": 345,
+          "w": 250,
+          "h": 50,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "rec"
+        },
+        {
+          "id": "rrec",
+          "label": "квитанция reconcile: RECONCILED / WITH_FAILURES / SNAPSHOT_NOT_PASSED / FAILED",
+          "x": 15,
+          "y": 410,
+          "w": 250,
+          "h": 75,
+          "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=13;",
+          "preset": "document",
+          "parent": "rec"
+        },
+        {
+          "id": "lab",
+          "label": "lab_refresh.sh --snapshot <ID>",
+          "x": 15,
+          "y": 600,
+          "w": 280,
+          "h": 260,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=1;rounded=0;",
+          "parent": "core"
+        },
+        {
+          "id": "units",
+          "label": "Единицы снимка: 184 006",
+          "x": 15,
+          "y": 35,
+          "w": 250,
+          "h": 50,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "parent": "lab"
+        },
+        {
+          "id": "dense",
+          "label": "jina-v5-nano: 184 006 dense vectors",
+          "x": 15,
+          "y": 100,
+          "w": 250,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "lab"
+        },
+        {
+          "id": "late",
+          "label": "mLateOn: 184 006 late units, 23,45 млн token vectors",
+          "x": 15,
+          "y": 175,
+          "w": 250,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "lab"
+        },
+        {
+          "id": "s_nav",
+          "label": "NAV текущего снимка: nav.duckdb + CURRENT; Neo4j DOCUMENT/NAV",
+          "x": 330,
+          "y": 60,
+          "w": 135,
+          "h": 175,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
+          "parent": "core"
+        },
+        {
+          "id": "s_cat",
+          "label": "derived/ catalogues/ <пакет> + CURRENT: 85bf6c1e00d9, 117 CSV",
+          "x": 475,
+          "y": 60,
+          "w": 125,
+          "h": 175,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
+          "parent": "core"
+        },
+        {
+          "id": "s_duck",
+          "label": "DuckDB канона (только чтение)",
+          "x": 330,
+          "y": 255,
+          "w": 270,
+          "h": 55,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "s_neo",
+          "label": "Neo4j: DOCUMENT + слой NAV",
+          "x": 330,
+          "y": 325,
+          "w": 270,
+          "h": 65,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "s_os",
+          "label": "OpenSearch: BM25 + dense 184 006 + page-visual 26 744",
+          "x": 330,
+          "y": 405,
+          "w": 270,
+          "h": 50,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "s_rx",
+          "label": "CORE rx580-retrieval: dense, late MaxSim, Qwen3-VL page-visual query",
+          "x": 330,
+          "y": 775,
+          "w": 270,
+          "h": 60,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "api",
+          "label": "VKM API /v1\n\nобъекты — по ID из DuckDB канона; кандидаты поиска — ID из OpenSearch; соседи — из Neo4j; NavStore (nav.duckdb + канон); досье, указатель объектов (find_entities, ветвь entity:PAGE) и модели формул (registry_models) — пакет каталогов; работы автора (find_works, ветвь author:PAGE) — авторы канона; вектор запроса и MaxSim — rx580-retrieval\n\nконверт vkm.envelope/1; MCP-поиск по умолчанию — краткий вид vkm.brief/1; подмены канона текстом проекции нет",
+          "x": 640,
+          "y": 60,
+          "w": 210,
+          "h": 800,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;verticalAlign=top;spacingTop=4;",
+          "parent": "core"
+        },
+        {
+          "id": "mcp",
+          "label": "vkm-corpus: 51 read-only инструмент",
+          "x": 870,
+          "y": 620,
+          "w": 115,
+          "h": 95,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "mcpadmin",
+          "label": "MCP vkm-corpus-admin: задания plan-first",
+          "x": 870,
+          "y": 740,
+          "w": 115,
+          "h": 100,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "core"
+        },
+        {
+          "id": "edge",
+          "label": "EDGE",
+          "x": 1720,
+          "y": 90,
+          "w": 220,
+          "h": 520,
+          "preset": "swimlane",
+          "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL vkm_ops: задания, воркеры (не канон)",
+          "x": 15,
+          "y": 55,
+          "w": 190,
+          "h": 90,
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
+          "preset": "cylinder",
+          "parent": "edge"
+        },
+        {
+          "id": "gw",
+          "label": "шлюз реранка",
+          "x": 15,
+          "y": 215,
+          "w": 190,
+          "h": 50,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "edge"
+        },
+        {
+          "id": "v35",
+          "label": "Текст EDGE: UNAVAILABLE; rerank_text → CORE mLateOn",
+          "x": 15,
+          "y": 300,
+          "w": 190,
+          "h": 70,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "edge"
+        },
+        {
+          "id": "m0",
+          "label": "jina-reranker-m0: изображения, ≤ 8",
+          "x": 15,
+          "y": 400,
+          "w": 190,
+          "h": 70,
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
+          "parent": "edge"
+        },
+        {
+          "id": "claude",
+          "x": 1720,
+          "y": 700,
+          "w": 220,
+          "h": 110,
+          "style": "fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;"
+        },
+        {
+          "id": "n1",
+          "label": "Проекции и производные удаляются и собираются заново из снимка: DuckDB — duckdb build; Neo4j — graph ddl + graph rebuild; OpenSearch — search build; векторы — lab_refresh; NAV — nav build + nav graph-load; каталоги — catalogues pack + publish. Опоры журнала evidence переносятся на новый снимок отдельно (evidence rebase-plan / rebase-publish).",
+          "x": 30,
+          "y": 1030,
+          "w": 1260,
+          "h": 60,
+          "preset": "note",
+          "style": "fontSize=12;align=left;verticalAlign=top;spacingLeft=6;spacingTop=4;fillColor=#ffffff;strokeColor=#666666;"
+        },
+        {
+          "id": "legend",
+          "label": "Легенда",
+          "x": 1320,
+          "y": 1025,
+          "w": 620,
+          "h": 152,
+          "preset": "container",
+          "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=#ffffff;strokeColor=#666666;dashed=0;rounded=0;"
+        },
+        {
+          "id": "lg_sw_evidence",
+          "label": "",
+          "x": 10,
+          "y": 30,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#d5e8d4;strokeColor=#82b366;"
+        },
+        {
+          "id": "lg_tx_evidence",
+          "label": "источник, evidence, реальные наблюдения",
+          "x": 52,
+          "y": 28,
+          "w": 560,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_derived",
+          "label": "",
+          "x": 10,
+          "y": 59,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;"
+        },
+        {
+          "id": "lg_tx_derived",
+          "label": "данные: канон, STAGING, проекции, производные каталоги (пересобираются)",
+          "x": 52,
+          "y": 57,
+          "w": 560,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_service",
+          "label": "",
+          "x": 10,
+          "y": 88,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#fff2cc;strokeColor=#d6b656;"
+        },
+        {
+          "id": "lg_tx_service",
+          "label": "сервис, инструмент, шаг процесса",
+          "x": 52,
+          "y": 86,
+          "w": 560,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "lg_sw_agent",
+          "label": "",
+          "x": 10,
+          "y": 117,
+          "w": 34,
+          "h": 16,
+          "parent": "legend",
+          "preset": "box",
+          "style": "fillColor=#e1d5e7;strokeColor=#9673a6;"
+        },
+        {
+          "id": "lg_tx_agent",
+          "label": "агент Claude",
+          "x": 52,
+          "y": 115,
+          "w": 560,
+          "h": 25,
+          "parent": "legend",
+          "preset": "text",
+          "style": "fontSize=12;verticalAlign=top;"
+        },
+        {
+          "id": "sources",
+          "label": "Источники: PROJECT_STATE_RU.md; docs/corpus_platform/receipts/deploy_20261006_ocr_v2_core.json, deploy_20261007_readd_053_230.json, evidence_rebase_20261007.json, deploy_20261013_search_fixes_formulas.json, deploy_20261013_search_next.json; docs/evidence/REBASE_RU.md; docs/science/MODEL_FORMULA_LINKS_RU.md; catalogues/entities/build_receipt.json; MODEL_SERVICES.md.",
+          "x": 20,
+          "y": 1100,
+          "w": 1280,
+          "h": 50,
+          "preset": "text",
+          "style": "fontSize=11;align=left;fontColor=#555555;"
+        }
+      ],
+      "edges": [
+        {
+          "id": "e_reg",
+          "source": "reg",
+          "target": "regimport",
+          "label": "реестр",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_wreg",
+          "source": "wreg",
+          "target": "regimport",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.3;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_raw",
+          "source": "raw",
+          "target": "extract",
+          "label": "только чтение",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_rawtoc",
+          "source": "raw",
+          "target": "outlines",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=1;exitY=0.8;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              300,
+              253
+            ],
+            [
+              300,
+              595
+            ]
+          ]
+        },
+        {
+          "id": "e_ri",
+          "source": "regimport",
+          "target": "extract",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_ex",
+          "source": "extract",
+          "target": "staging",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_pub",
+          "source": "staging",
+          "target": "admit",
+          "label": "core publish:\nrsync, маркеры\nпоследними",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              662,
+              405
+            ],
+            [
+              662,
+              212
+            ]
+          ]
+        },
+        {
+          "id": "e_a1",
+          "source": "admit",
+          "target": "snap",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_a2",
+          "source": "snap",
+          "target": "duck",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_a3",
+          "source": "duck",
+          "target": "neo",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_a4",
+          "source": "neo",
+          "target": "os",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_a5",
+          "source": "os",
+          "target": "rrec",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_sd",
+          "source": "duck",
+          "target": "s_duck",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_sn",
+          "source": "neo",
+          "target": "s_neo",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_so",
+          "source": "os",
+          "target": "s_os",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_units",
+          "source": "snap",
+          "target": "units",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              702,
+              290
+            ],
+            [
+              702,
+              750
+            ]
+          ]
+        },
+        {
+          "id": "e_l1",
+          "source": "units",
+          "target": "dense",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_l2",
+          "source": "dense",
+          "target": "late",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_dos",
+          "source": "dense",
+          "target": "s_os",
+          "label": "build-vectors",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_lrx",
+          "source": "late",
+          "target": "s_rx",
+          "label": "pack",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_ducknav",
+          "source": "duck",
+          "target": "navbuild",
+          "label": "копия DuckDB\nснимка",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.3;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              668,
+              372
+            ],
+            [
+              668,
+              695
+            ]
+          ]
+        },
+        {
+          "id": "e_toc",
+          "source": "outlines",
+          "target": "navbuild",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_nav",
+          "source": "navbuild",
+          "target": "s_nav",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.75;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              652,
+              746
+            ],
+            [
+              652,
+              132
+            ],
+            [
+              1077,
+              132
+            ]
+          ]
+        },
+        {
+          "id": "e_evp",
+          "source": "evp",
+          "target": "pubcat",
+          "label": "build_public_catalogues.py:\nцитаты удаляются",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_pk",
+          "source": "pubcat",
+          "target": "catpack",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_newcat",
+          "source": "newcat",
+          "target": "catpack",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_cat",
+          "source": "catpack",
+          "target": "s_cat",
+          "label": "catalogues publish",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              14,
+              792
+            ],
+            [
+              14,
+              78
+            ],
+            [
+              1217,
+              78
+            ]
+          ]
+        },
+        {
+          "id": "e_api_s_nav",
+          "source": "s_nav",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.234;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_api_s_cat",
+          "source": "s_cat",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.109;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_api_s_duck",
+          "source": "s_duck",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.278;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_api_s_neo",
+          "source": "s_neo",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.372;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_api_s_os",
+          "source": "s_os",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.463;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_api_s_rx",
+          "source": "s_rx",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.931;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_mcp",
+          "source": "mcp",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.759;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_mcpa",
+          "source": "mcpadmin",
+          "target": "api",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.912;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_rr",
+          "source": "api",
+          "target": "gw",
+          "label": "visual rerank по ID",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.225;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_plan",
+          "source": "api",
+          "target": "pg",
+          "label": "PLAN_REQUEST",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.05;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_gw1",
+          "source": "gw",
+          "target": "v35",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_gw2",
+          "source": "gw",
+          "target": "m0",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.93;exitY=1;exitDx=0;exitDy=0;entryX=0.93;entryY=0;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_cl",
+          "source": "claude",
+          "target": "mcp",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.3;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_cla",
+          "source": "claude",
+          "target": "mcpadmin",
+          "label": "",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.8;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;"
+        },
+        {
+          "id": "e_job",
+          "source": "worker",
+          "target": "pg",
+          "label": "план → plan_sha256 → запуск",
+          "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;",
+          "waypoints": [
+            [
+              328,
+              500
+            ],
+            [
+              328,
+              1005
+            ],
+            [
+              1950,
+              1005
+            ],
+            [
+              1950,
+              190
+            ]
+          ]
+        }
+      ]
     },
     {
-     "id": "subtitle",
-     "label": "Канон CORE: snap-20261007T103222Z-2d71e9e8 (OCR v2). 271 источник, 27 135 страниц; 253 COMPLETE, 16 PARTIAL, 2 SKIPPED. API и MCP — образ 1b20e03, пакет каталогов 85bf6c1e00d9. Проекции пересобираемы; автоматические результаты не evidence.",
-     "x": 20,
-     "y": 44,
-     "w": 1920,
-     "h": 25,
-     "preset": "text",
-     "style": "fontSize=12;align=left;fontColor=#444444;"
-    },
-    {
-     "id": "priv",
-     "label": "PRIVATE-репозиторий (Git + LFS)",
-     "x": 30,
-     "y": 90,
-     "w": 250,
-     "h": 450,
-     "preset": "swimlane",
-     "style": "swimlane;startSize=28;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
-    },
-    {
-     "id": "reg",
-     "label": "SOURCE_REGISTER.csv — 271 источник",
-     "x": 15,
-     "y": 45,
-     "w": 220,
-     "h": 50,
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
-     "parent": "priv"
-    },
-    {
-     "id": "raw",
-     "label": "Файлы источников: PDF · DjVu · EPUB · DOCX",
-     "x": 15,
-     "y": 115,
-     "w": 220,
-     "h": 60,
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
-     "parent": "priv"
-    },
-    {
-     "id": "wreg",
-     "label": "Курируемые Work и связи (00_registry)",
-     "x": 15,
-     "y": 195,
-     "w": 220,
-     "h": 55,
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
-     "parent": "priv"
-    },
-    {
-     "id": "evp",
-     "label": "evidence vNext (11_evidence_vnext/): полные записи с цитатами",
-     "x": 15,
-     "y": 275,
-     "w": 220,
-     "h": 75,
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
-     "parent": "priv"
-    },
-    {
-     "id": "priv_note",
-     "label": "в PUBLIC не попадают",
-     "x": 15,
-     "y": 365,
-     "w": 220,
-     "h": 30,
-     "preset": "text",
-     "style": "fontSize=11;align=left;fontColor=#555555;",
-     "parent": "priv"
-    },
-    {
-     "id": "pub",
-     "label": "PUBLIC-репозиторий",
-     "x": 30,
-     "y": 580,
-     "w": 250,
-     "h": 410,
-     "preset": "swimlane",
-     "style": "swimlane;startSize=28;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
-    },
-    {
-     "id": "pubcat",
-     "label": "catalogues/ и evidence/ — 117 CSV без цитат (статус, scope, scale)",
-     "x": 15,
-     "y": 45,
-     "w": 220,
-     "h": 75,
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;",
-     "parent": "pub"
-    },
-    {
-     "id": "catpack",
-     "label": "vkm-corpus catalogues pack → catalogues.duckdb + manifest.json (коммит PUBLIC, sha256 и строки файлов)",
-     "x": 15,
-     "y": 160,
-     "w": 220,
-     "h": 105,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "pub"
-    },
-    {
-     "id": "newcat",
-     "label": "13.10 в пакете (навигация, не evidence):\n• entity_index — указатель объектов мира, 2 838 строк (build_entity_index.py)\n• model_formula_links — модели реестра ↔ формулы корпуса, 1 064 строки (build_model_formula_links.py)",
-     "x": 15,
-     "y": 285,
-     "w": 220,
-     "h": 115,
-     "parent": "pub",
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;align=left;spacingLeft=6;spacingRight=4;"
-    },
-    {
-     "id": "ws",
-     "label": "WORKSTATION · WSL — producer",
-     "x": 320,
-     "y": 90,
-     "w": 320,
-     "h": 900,
-     "preset": "swimlane",
-     "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
-    },
-    {
-     "id": "regimport",
-     "label": "registry verify / import: sha256 против реестра",
-     "x": 15,
-     "y": 45,
-     "w": 290,
-     "h": 55,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "ws"
-    },
-    {
-     "id": "extract",
-     "label": "run extract по фазам:\n1 prepare — формат, страницы двумя методами, нативный текст\n2 visual — рендер 200 dpi, PP-DocLayoutV3\n3 ocr — GLM-OCR, где нужно; import-layer — слой OCR v2 PADDLEOCR_VL\n4 commit — источник целиком",
-     "x": 15,
-     "y": 120,
-     "w": 290,
-     "h": 135,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;align=left;spacingLeft=6;spacingRight=4;",
-     "parent": "ws"
-    },
-    {
-     "id": "staging",
-     "label": "STAGING: Parquet-партиции, LAYOUT_RAW, OCR_RAW, маркеры коммитов",
-     "x": 15,
-     "y": 275,
-     "w": 290,
-     "h": 80,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "preset": "cylinder",
-     "parent": "ws"
-    },
-    {
-     "id": "worker",
-     "label": "Воркер заданий: план → подтверждение → запуск → публикация",
-     "x": 15,
-     "y": 380,
-     "w": 290,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "ws"
-    },
-    {
-     "id": "outlines",
-     "label": "Оглавления файлов: закладки PDF, навигация EPUB, outline DjVu → JSON на снимок",
-     "x": 15,
-     "y": 470,
-     "w": 290,
-     "h": 70,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "ws"
-    },
-    {
-     "id": "navbuild",
-     "label": "nav build (GPU, RAPIDS; ≈ 4 мин + figure_series ≈ 4 мин): sections · formulas · tables · parameters · duplicates · concepts · translations · topics · figure_series → store.pack → nav.duckdb",
-     "x": 15,
-     "y": 570,
-     "w": 290,
-     "h": 115,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "ws"
-    },
-    {
-     "id": "ws_note",
-     "label": "входы nav build: копия DuckDB снимка, векторы единиц, оглавления",
-     "x": 15,
-     "y": 700,
-     "w": 290,
-     "h": 40,
-     "preset": "text",
-     "style": "fontSize=11;align=left;fontColor=#555555;",
-     "parent": "ws"
-    },
-    {
-     "id": "core",
-     "label": "CORE · CANONICAL-корень (compose «vkm-core»)",
-     "x": 680,
-     "y": 90,
-     "w": 1000,
-     "h": 900,
-     "preset": "swimlane",
-     "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
-    },
-    {
-     "id": "rec",
-     "label": "core reconcile — по порядку",
-     "x": 15,
-     "y": 60,
-     "w": 280,
-     "h": 500,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=1;rounded=0;",
-     "parent": "core"
-    },
-    {
-     "id": "admit",
-     "label": "1 допуск коммитов: sha, схема, цепочка родителей",
-     "x": 15,
-     "y": 35,
-     "w": 250,
-     "h": 55,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "rec"
-    },
-    {
-     "id": "snap",
-     "label": "2 снимок + валидатор: CURRENT сдвигается только при PASS",
-     "x": 15,
-     "y": 105,
-     "w": 250,
-     "h": 70,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "parent": "rec"
-    },
-    {
-     "id": "duck",
-     "label": "3 DuckDB",
-     "x": 15,
-     "y": 195,
-     "w": 250,
-     "h": 55,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "rec"
-    },
-    {
-     "id": "neo",
-     "label": "4 Neo4j DOCUMENT (wipe, проверки C1–C16)",
-     "x": 15,
-     "y": 265,
-     "w": 250,
-     "h": 65,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "rec"
-    },
-    {
-     "id": "os",
-     "label": "5 OpenSearch BM25",
-     "x": 15,
-     "y": 345,
-     "w": 250,
-     "h": 50,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "rec"
-    },
-    {
-     "id": "rrec",
-     "label": "квитанция reconcile: RECONCILED / WITH_FAILURES / SNAPSHOT_NOT_PASSED / FAILED",
-     "x": 15,
-     "y": 410,
-     "w": 250,
-     "h": 75,
-     "style": "fillColor=#ffffff;strokeColor=#666666;fontSize=13;",
-     "preset": "document",
-     "parent": "rec"
-    },
-    {
-     "id": "lab",
-     "label": "lab_refresh.sh --snapshot <ID>",
-     "x": 15,
-     "y": 600,
-     "w": 280,
-     "h": 260,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=none;strokeColor=#999999;dashed=1;rounded=0;",
-     "parent": "core"
-    },
-    {
-     "id": "units",
-     "label": "Единицы снимка: 184 006",
-     "x": 15,
-     "y": 35,
-     "w": 250,
-     "h": 50,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "parent": "lab"
-    },
-    {
-     "id": "dense",
-     "label": "jina-v5-nano: 184 006 dense vectors",
-     "x": 15,
-     "y": 100,
-     "w": 250,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "lab"
-    },
-    {
-     "id": "late",
-     "label": "mLateOn: 184 006 late units, 23,45 млн token vectors",
-     "x": 15,
-     "y": 175,
-     "w": 250,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "lab"
-    },
-    {
-     "id": "s_nav",
-     "label": "NAV текущего снимка: nav.duckdb + CURRENT; Neo4j DOCUMENT/NAV",
-     "x": 330,
-     "y": 60,
-     "w": 135,
-     "h": 175,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
-     "parent": "core"
-    },
-    {
-     "id": "s_cat",
-     "label": "derived/ catalogues/ <пакет> + CURRENT: 85bf6c1e00d9, 117 CSV",
-     "x": 475,
-     "y": 60,
-     "w": 125,
-     "h": 175,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;",
-     "parent": "core"
-    },
-    {
-     "id": "s_duck",
-     "label": "DuckDB канона (только чтение)",
-     "x": 330,
-     "y": 255,
-     "w": 270,
-     "h": 55,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "s_neo",
-     "label": "Neo4j: DOCUMENT + слой NAV",
-     "x": 330,
-     "y": 325,
-     "w": 270,
-     "h": 65,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "s_os",
-     "label": "OpenSearch: BM25 + dense 184 006 + page-visual 26 744",
-     "x": 330,
-     "y": 405,
-     "w": 270,
-     "h": 50,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "s_rx",
-     "label": "CORE rx580-retrieval: dense, late MaxSim, Qwen3-VL page-visual query",
-     "x": 330,
-     "y": 775,
-     "w": 270,
-     "h": 60,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "api",
-     "label": "VKM API /v1\n\nобъекты — по ID из DuckDB канона; кандидаты поиска — ID из OpenSearch; соседи — из Neo4j; NavStore (nav.duckdb + канон); досье, указатель объектов (find_entities, ветвь entity:PAGE) и модели формул (registry_models) — пакет каталогов; работы автора (find_works, ветвь author:PAGE) — авторы канона; вектор запроса и MaxSim — rx580-retrieval\n\nконверт vkm.envelope/1; MCP-поиск по умолчанию — краткий вид vkm.brief/1; подмены канона текстом проекции нет",
-     "x": 640,
-     "y": 60,
-     "w": 210,
-     "h": 800,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;verticalAlign=top;spacingTop=4;",
-     "parent": "core"
-    },
-    {
-     "id": "mcp",
-     "label": "vkm-corpus: 51 read-only инструмент",
-     "x": 870,
-     "y": 620,
-     "w": 115,
-     "h": 95,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "mcpadmin",
-     "label": "MCP vkm-corpus-admin: задания plan-first",
-     "x": 870,
-     "y": 740,
-     "w": 115,
-     "h": 100,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "core"
-    },
-    {
-     "id": "edge",
-     "label": "EDGE",
-     "x": 1720,
-     "y": 90,
-     "w": 220,
-     "h": 520,
-     "preset": "swimlane",
-     "style": "swimlane;startSize=28;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=14;swimlaneFillColor=#ffffff;rounded=0;"
-    },
-    {
-     "id": "pg",
-     "label": "PostgreSQL vkm_ops: задания, воркеры (не канон)",
-     "x": 15,
-     "y": 55,
-     "w": 190,
-     "h": 90,
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;",
-     "preset": "cylinder",
-     "parent": "edge"
-    },
-    {
-     "id": "gw",
-     "label": "шлюз реранка",
-     "x": 15,
-     "y": 215,
-     "w": 190,
-     "h": 50,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "edge"
-    },
-    {
-     "id": "v35",
-     "label": "Текст EDGE: UNAVAILABLE; rerank_text → CORE mLateOn",
-     "x": 15,
-     "y": 300,
-     "w": 190,
-     "h": 70,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "edge"
-    },
-    {
-     "id": "m0",
-     "label": "jina-reranker-m0: изображения, ≤ 8",
-     "x": 15,
-     "y": 400,
-     "w": 190,
-     "h": 70,
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;",
-     "parent": "edge"
-    },
-    {
-     "id": "claude",
-     "label": "Codex / Claude Code на WORKSTATION: read-only vkm-corpus; локальная обработка A/B/C",
-     "x": 1720,
-     "y": 700,
-     "w": 220,
-     "h": 110,
-     "style": "fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;"
-    },
-    {
-     "id": "n1",
-     "label": "Проекции и производные удаляются и собираются заново из снимка: DuckDB — duckdb build; Neo4j — graph ddl + graph rebuild; OpenSearch — search build; векторы — lab_refresh; NAV — nav build + nav graph-load; каталоги — catalogues pack + publish. Опоры журнала evidence переносятся на новый снимок отдельно (evidence rebase-plan / rebase-publish).",
-     "x": 30,
-     "y": 1030,
-     "w": 1260,
-     "h": 60,
-     "preset": "note",
-     "style": "fontSize=12;align=left;verticalAlign=top;spacingLeft=6;spacingTop=4;fillColor=#ffffff;strokeColor=#666666;"
-    },
-    {
-     "id": "legend",
-     "label": "Легенда",
-     "x": 1320,
-     "y": 1025,
-     "w": 620,
-     "h": 152,
-     "preset": "container",
-     "style": "container=1;collapsible=0;verticalAlign=top;align=left;spacingLeft=8;spacingTop=2;fontSize=12;fontStyle=1;fillColor=#ffffff;strokeColor=#666666;dashed=0;rounded=0;"
-    },
-    {
-     "id": "lg_sw_evidence",
-     "label": "",
-     "x": 10,
-     "y": 30,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#d5e8d4;strokeColor=#82b366;"
-    },
-    {
-     "id": "lg_tx_evidence",
-     "label": "источник, evidence, реальные наблюдения",
-     "x": 52,
-     "y": 28,
-     "w": 560,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_derived",
-     "label": "",
-     "x": 10,
-     "y": 59,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;strokeColor=#6c8ebf;"
-    },
-    {
-     "id": "lg_tx_derived",
-     "label": "данные: канон, STAGING, проекции, производные каталоги (пересобираются)",
-     "x": 52,
-     "y": 57,
-     "w": 560,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_service",
-     "label": "",
-     "x": 10,
-     "y": 88,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#fff2cc;strokeColor=#d6b656;"
-    },
-    {
-     "id": "lg_tx_service",
-     "label": "сервис, инструмент, шаг процесса",
-     "x": 52,
-     "y": 86,
-     "w": 560,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "lg_sw_agent",
-     "label": "",
-     "x": 10,
-     "y": 117,
-     "w": 34,
-     "h": 16,
-     "parent": "legend",
-     "preset": "box",
-     "style": "fillColor=#e1d5e7;strokeColor=#9673a6;"
-    },
-    {
-     "id": "lg_tx_agent",
-     "label": "агент Claude",
-     "x": 52,
-     "y": 115,
-     "w": 560,
-     "h": 25,
-     "parent": "legend",
-     "preset": "text",
-     "style": "fontSize=12;verticalAlign=top;"
-    },
-    {
-     "id": "sources",
-     "label": "Источники: PROJECT_STATE_RU.md; docs/corpus_platform/receipts/deploy_20261006_ocr_v2_core.json, deploy_20261007_readd_053_230.json, evidence_rebase_20261007.json, deploy_20261013_search_fixes_formulas.json, deploy_20261013_search_next.json; docs/evidence/REBASE_RU.md; docs/science/MODEL_FORMULA_LINKS_RU.md; catalogues/entities/build_receipt.json; MODEL_SERVICES.md.",
-     "x": 20,
-     "y": 1100,
-     "w": 1280,
-     "h": 50,
-     "preset": "text",
-     "style": "fontSize=11;align=left;fontColor=#555555;"
+      "id": "figures_geometry",
+      "name": "Рисунки, геометрия, геология",
+      "layout": "none",
+      "page_width": 1520,
+      "page_height": 920,
+      "grid": true,
+      "nodes": [
+        {
+          "id": "title",
+          "label": "A / B / C — исходные рисунки, геометрия и геология (локальная работа)",
+          "preset": "text",
+          "style": "text;align=left;fontSize=22;fontStyle=1;html=1;verticalAlign=middle;whiteSpace=wrap;",
+          "x": 20.0,
+          "y": 10.0,
+          "w": 1470.0,
+          "h": 40.0
+        },
+        {
+          "id": "source",
+          "label": "PRIVATE source files\nSHA-256, source/page/figure/object\nPDF, DOCX, DjVu",
+          "preset": "box",
+          "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 20.0,
+          "y": 90.0,
+          "w": 220.0,
+          "h": 110.0
+        },
+        {
+          "id": "native",
+          "label": "Извлечение исходного объекта\nPDF paths/text/XObjects/clips/masks\nDOCX media/relationships/OLE\nwhole → regions → overlapping tiles",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 290.0,
+          "y": 90.0,
+          "w": 280.0,
+          "h": 150.0
+        },
+        {
+          "id": "read",
+          "label": "A: GLM-OCR — массовое чтение\nQwen — сохранённый сравнительный прогон\nliteral transcription + review\nодна GPU-задача + gpu.lock\nAUTO_EXTRACTED_UNREVIEWED",
+          "preset": "box",
+          "style": "fillColor=#fff2cc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 620.0,
+          "y": 90.0,
+          "w": 250.0,
+          "h": 150.0
+        },
+        {
+          "id": "quality",
+          "label": "Проверка чтения\ngold accuracy ≠ reader agreement\nsource resolution / extraction error\nUNREADABLE / UNKNOWN",
+          "preset": "box",
+          "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 920.0,
+          "y": 90.0,
+          "w": 250.0,
+          "h": 150.0
+        },
+        {
+          "id": "astra",
+          "label": "ASTRA_REVIEW_REQUIRED\nexact crop + coordinates + question\noptions + uncertainty + impact\nотдельная будущая сессия",
+          "preset": "box",
+          "style": "dashed=1;fillColor=#f5f5f5;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 1220.0,
+          "y": 90.0,
+          "w": 270.0,
+          "h": 150.0
+        },
+        {
+          "id": "sourcegeo",
+          "label": "B: source geometry\nnative vector / raster segmentation\nпанели, блоки, выработки, точки\n2.5D + time; planned ≠ executed",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 290.0,
+          "y": 350.0,
+          "w": 280.0,
+          "h": 150.0
+        },
+        {
+          "id": "registration",
+          "label": "Опорные точки и регистрация\nsimilarity → affine → projective\nresiduals / RMS / max / LOO\nнеподтверждённая CRS = UNKNOWN",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 620.0,
+          "y": 350.0,
+          "w": 250.0,
+          "h": 150.0
+        },
+        {
+          "id": "geology",
+          "label": "C: геология источника\nколонки, разрезы, скважины, picks\nsection/source coordinates допустимы\n3D surfaces не достраиваются",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 290.0,
+          "y": 610.0,
+          "w": 280.0,
+          "h": 140.0
+        },
+        {
+          "id": "qgis",
+          "label": "Локальный PyQGIS / GDAL\nvkm-qgis: thin MCP + worker\nGeoPackage, layers, features,\ncontrol points, overlay, render/export",
+          "preset": "box",
+          "style": "fillColor=#fff2cc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 920.0,
+          "y": 350.0,
+          "w": 250.0,
+          "h": 150.0
+        },
+        {
+          "id": "privateout",
+          "label": "work / PRIVATE outputs\nskru1_geometry_v1.gpkg\nsource layers + registered layers\nprovenance + temporal conflicts",
+          "preset": "box",
+          "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 1220.0,
+          "y": 350.0,
+          "w": 270.0,
+          "h": 150.0
+        },
+        {
+          "id": "evidence",
+          "label": "Проверенная оцифровка → evidence\nпроверка scope, scale, статуса\nзатем интерпретация → WorldSpec\nUNKNOWN сохраняется",
+          "preset": "box",
+          "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 920.0,
+          "y": 610.0,
+          "w": 250.0,
+          "h": 140.0
+        },
+        {
+          "id": "public",
+          "label": "PUBLIC\ncode + schemas + synthetic tests\nsanitized receipts / aggregate metrics\nцитаты, картинки, координаты PRIVATE",
+          "preset": "box",
+          "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
+          "x": 1220.0,
+          "y": 610.0,
+          "w": 270.0,
+          "h": 140.0
+        },
+        {
+          "id": "paused",
+          "label": "PhysicalWorld / Ansys / OGS + MFront / ML / solver calculations приостановлены до отдельной команды владельца.",
+          "preset": "note",
+          "style": "backgroundOutline=1;dashed=1;fillColor=#f5f5f5;html=1;shape=note;size=14;whiteSpace=wrap;",
+          "x": 20.0,
+          "y": 810.0,
+          "w": 1470.0,
+          "h": 70.0
+        }
+      ],
+      "edges": [
+        {
+          "id": "e0",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "source",
+          "target": "native",
+          "waypoints": []
+        },
+        {
+          "id": "e1",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "native",
+          "target": "read",
+          "waypoints": []
+        },
+        {
+          "id": "e2",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "read",
+          "target": "quality",
+          "waypoints": []
+        },
+        {
+          "id": "e3",
+          "label": "",
+          "preset": "arrow",
+          "style": "dashed=1;edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "quality",
+          "target": "astra",
+          "waypoints": []
+        },
+        {
+          "id": "e4",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "native",
+          "target": "sourcegeo",
+          "waypoints": []
+        },
+        {
+          "id": "e5",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "sourcegeo",
+          "target": "registration",
+          "waypoints": []
+        },
+        {
+          "id": "e6",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.2;exitX=0;exitY=0.8;html=1;rounded=0;",
+          "source": "native",
+          "target": "geology",
+          "waypoints": [
+            [
+              260.0,
+              210.0
+            ],
+            [
+              260.0,
+              638.0
+            ]
+          ]
+        },
+        {
+          "id": "e7",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "registration",
+          "target": "qgis",
+          "waypoints": []
+        },
+        {
+          "id": "e8",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
+          "source": "qgis",
+          "target": "privateout",
+          "waypoints": []
+        },
+        {
+          "id": "e9",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.85;exitX=1;exitY=0.5;html=1;rounded=0;",
+          "source": "geology",
+          "target": "privateout",
+          "waypoints": [
+            [
+              590.0,
+              680.0
+            ],
+            [
+              590.0,
+              555.0
+            ],
+            [
+              1205.0,
+              555.0
+            ],
+            [
+              1205.0,
+              478.0
+            ]
+          ]
+        },
+        {
+          "id": "e10",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.2;exitX=0;exitY=0.8;html=1;rounded=0;",
+          "source": "quality",
+          "target": "evidence",
+          "waypoints": [
+            [
+              890.0,
+              210.0
+            ],
+            [
+              890.0,
+              638.0
+            ]
+          ]
+        },
+        {
+          "id": "e11",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0.5;entryY=0;exitX=0;exitY=0.8;html=1;rounded=0;",
+          "source": "privateout",
+          "target": "evidence",
+          "waypoints": [
+            [
+              1195.0,
+              470.0
+            ],
+            [
+              1195.0,
+              580.0
+            ],
+            [
+              1045.0,
+              580.0
+            ]
+          ]
+        },
+        {
+          "id": "e12",
+          "label": "",
+          "preset": "arrow",
+          "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=1;entryY=0.2;exitX=1;exitY=0.8;html=1;rounded=0;",
+          "source": "privateout",
+          "target": "public",
+          "waypoints": [
+            [
+              1510.0,
+              470.0
+            ],
+            [
+              1510.0,
+              638.0
+            ]
+          ]
+        }
+      ]
     }
-   ],
-   "edges": [
-    {
-     "id": "e_reg",
-     "source": "reg",
-     "target": "regimport",
-     "label": "реестр",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_wreg",
-     "source": "wreg",
-     "target": "regimport",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.3;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_raw",
-     "source": "raw",
-     "target": "extract",
-     "label": "только чтение",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_rawtoc",
-     "source": "raw",
-     "target": "outlines",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=1;exitY=0.8;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       300,
-       253
-      ],
-      [
-       300,
-       595
-      ]
-     ]
-    },
-    {
-     "id": "e_ri",
-     "source": "regimport",
-     "target": "extract",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_ex",
-     "source": "extract",
-     "target": "staging",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_pub",
-     "source": "staging",
-     "target": "admit",
-     "label": "core publish:\nrsync, маркеры\nпоследними",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       662,
-       405
-      ],
-      [
-       662,
-       212
-      ]
-     ]
-    },
-    {
-     "id": "e_a1",
-     "source": "admit",
-     "target": "snap",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_a2",
-     "source": "snap",
-     "target": "duck",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_a3",
-     "source": "duck",
-     "target": "neo",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_a4",
-     "source": "neo",
-     "target": "os",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_a5",
-     "source": "os",
-     "target": "rrec",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_sd",
-     "source": "duck",
-     "target": "s_duck",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_sn",
-     "source": "neo",
-     "target": "s_neo",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_so",
-     "source": "os",
-     "target": "s_os",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_units",
-     "source": "snap",
-     "target": "units",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       702,
-       290
-      ],
-      [
-       702,
-       750
-      ]
-     ]
-    },
-    {
-     "id": "e_l1",
-     "source": "units",
-     "target": "dense",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_l2",
-     "source": "dense",
-     "target": "late",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_dos",
-     "source": "dense",
-     "target": "s_os",
-     "label": "build-vectors",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_lrx",
-     "source": "late",
-     "target": "s_rx",
-     "label": "pack",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_ducknav",
-     "source": "duck",
-     "target": "navbuild",
-     "label": "копия DuckDB\nснимка",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.3;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       668,
-       372
-      ],
-      [
-       668,
-       695
-      ]
-     ]
-    },
-    {
-     "id": "e_toc",
-     "source": "outlines",
-     "target": "navbuild",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_nav",
-     "source": "navbuild",
-     "target": "s_nav",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.75;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       652,
-       746
-      ],
-      [
-       652,
-       132
-      ],
-      [
-       1077,
-       132
-      ]
-     ]
-    },
-    {
-     "id": "e_evp",
-     "source": "evp",
-     "target": "pubcat",
-     "label": "build_public_catalogues.py:\nцитаты удаляются",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_pk",
-     "source": "pubcat",
-     "target": "catpack",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_newcat",
-     "source": "newcat",
-     "target": "catpack",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_cat",
-     "source": "catpack",
-     "target": "s_cat",
-     "label": "catalogues publish",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       14,
-       792
-      ],
-      [
-       14,
-       78
-      ],
-      [
-       1217,
-       78
-      ]
-     ]
-    },
-    {
-     "id": "e_api_s_nav",
-     "source": "s_nav",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.234;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_api_s_cat",
-     "source": "s_cat",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.109;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_api_s_duck",
-     "source": "s_duck",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.278;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_api_s_neo",
-     "source": "s_neo",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.372;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_api_s_os",
-     "source": "s_os",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.463;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_api_s_rx",
-     "source": "s_rx",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.931;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_mcp",
-     "source": "mcp",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.759;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_mcpa",
-     "source": "mcpadmin",
-     "target": "api",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.912;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_rr",
-     "source": "api",
-     "target": "gw",
-     "label": "visual rerank по ID",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.225;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_plan",
-     "source": "api",
-     "target": "pg",
-     "label": "PLAN_REQUEST",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.05;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_gw1",
-     "source": "gw",
-     "target": "v35",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_gw2",
-     "source": "gw",
-     "target": "m0",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.93;exitY=1;exitDx=0;exitDy=0;entryX=0.93;entryY=0;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_cl",
-     "source": "claude",
-     "target": "mcp",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.3;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_cla",
-     "source": "claude",
-     "target": "mcpadmin",
-     "label": "",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;dashed=1;exitX=0;exitY=0.8;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;"
-    },
-    {
-     "id": "e_job",
-     "source": "worker",
-     "target": "pg",
-     "label": "план → plan_sha256 → запуск",
-     "style": "rounded=1;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;",
-     "waypoints": [
-      [
-       328,
-       500
-      ],
-      [
-       328,
-       1005
-      ],
-      [
-       1950,
-       1005
-      ],
-      [
-       1950,
-       190
-      ]
-     ]
-    }
-   ]
-  },
-  {
-   "id": "figures_geometry",
-   "name": "Рисунки, геометрия, геология",
-   "layout": "none",
-   "page_width": 1520,
-   "page_height": 920,
-   "grid": true,
-   "nodes": [
-    {
-     "id": "title",
-     "label": "A / B / C — исходные рисунки, геометрия и геология (локальная работа)",
-     "preset": "text",
-     "style": "text;align=left;fontSize=22;fontStyle=1;html=1;verticalAlign=middle;whiteSpace=wrap;",
-     "x": 20.0,
-     "y": 10.0,
-     "w": 1470.0,
-     "h": 40.0
-    },
-    {
-     "id": "source",
-     "label": "PRIVATE source files\nSHA-256, source/page/figure/object\nPDF, DOCX, DjVu",
-     "preset": "box",
-     "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 20.0,
-     "y": 90.0,
-     "w": 220.0,
-     "h": 110.0
-    },
-    {
-     "id": "native",
-     "label": "Извлечение исходного объекта\nPDF paths/text/XObjects/clips/masks\nDOCX media/relationships/OLE\nwhole → regions → overlapping tiles",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 290.0,
-     "y": 90.0,
-     "w": 280.0,
-     "h": 150.0
-    },
-    {
-     "id": "read",
-     "label": "A: GLM-OCR — массовое чтение\nQwen — сохранённый сравнительный прогон\nliteral transcription + review\nодна GPU-задача + gpu.lock\nAUTO_EXTRACTED_UNREVIEWED",
-     "preset": "box",
-     "style": "fillColor=#fff2cc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 620.0,
-     "y": 90.0,
-     "w": 250.0,
-     "h": 150.0
-    },
-    {
-     "id": "quality",
-     "label": "Проверка чтения\ngold accuracy ≠ reader agreement\nsource resolution / extraction error\nUNREADABLE / UNKNOWN",
-     "preset": "box",
-     "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 920.0,
-     "y": 90.0,
-     "w": 250.0,
-     "h": 150.0
-    },
-    {
-     "id": "astra",
-     "label": "ASTRA_REVIEW_REQUIRED\nexact crop + coordinates + question\noptions + uncertainty + impact\nотдельная будущая сессия",
-     "preset": "box",
-     "style": "dashed=1;fillColor=#f5f5f5;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 1220.0,
-     "y": 90.0,
-     "w": 270.0,
-     "h": 150.0
-    },
-    {
-     "id": "sourcegeo",
-     "label": "B: source geometry\nnative vector / raster segmentation\nпанели, блоки, выработки, точки\n2.5D + time; planned ≠ executed",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 290.0,
-     "y": 350.0,
-     "w": 280.0,
-     "h": 150.0
-    },
-    {
-     "id": "registration",
-     "label": "Опорные точки и регистрация\nsimilarity → affine → projective\nresiduals / RMS / max / LOO\nнеподтверждённая CRS = UNKNOWN",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 620.0,
-     "y": 350.0,
-     "w": 250.0,
-     "h": 150.0
-    },
-    {
-     "id": "geology",
-     "label": "C: геология источника\nколонки, разрезы, скважины, picks\nsection/source coordinates допустимы\n3D surfaces не достраиваются",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 290.0,
-     "y": 610.0,
-     "w": 280.0,
-     "h": 140.0
-    },
-    {
-     "id": "qgis",
-     "label": "Локальный PyQGIS / GDAL\nvkm-qgis: thin MCP + worker\nGeoPackage, layers, features,\ncontrol points, overlay, render/export",
-     "preset": "box",
-     "style": "fillColor=#fff2cc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 920.0,
-     "y": 350.0,
-     "w": 250.0,
-     "h": 150.0
-    },
-    {
-     "id": "privateout",
-     "label": "work / PRIVATE outputs\nskru1_geometry_v1.gpkg\nsource layers + registered layers\nprovenance + temporal conflicts",
-     "preset": "box",
-     "style": "fillColor=#dae8fc;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 1220.0,
-     "y": 350.0,
-     "w": 270.0,
-     "h": 150.0
-    },
-    {
-     "id": "evidence",
-     "label": "Проверенная оцифровка → evidence\nпроверка scope, scale, статуса\nзатем интерпретация → WorldSpec\nUNKNOWN сохраняется",
-     "preset": "box",
-     "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 920.0,
-     "y": 610.0,
-     "w": 250.0,
-     "h": 140.0
-    },
-    {
-     "id": "public",
-     "label": "PUBLIC\ncode + schemas + synthetic tests\nsanitized receipts / aggregate metrics\nцитаты, картинки, координаты PRIVATE",
-     "preset": "box",
-     "style": "fillColor=#d5e8d4;html=1;rounded=1;whiteSpace=wrap;",
-     "x": 1220.0,
-     "y": 610.0,
-     "w": 270.0,
-     "h": 140.0
-    },
-    {
-     "id": "paused",
-     "label": "PhysicalWorld / Ansys / OGS + MFront / ML / solver calculations приостановлены до отдельной команды владельца.",
-     "preset": "note",
-     "style": "backgroundOutline=1;dashed=1;fillColor=#f5f5f5;html=1;shape=note;size=14;whiteSpace=wrap;",
-     "x": 20.0,
-     "y": 810.0,
-     "w": 1470.0,
-     "h": 70.0
-    }
-   ],
-   "edges": [
-    {
-     "id": "e0",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "source",
-     "target": "native",
-     "waypoints": []
-    },
-    {
-     "id": "e1",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "native",
-     "target": "read",
-     "waypoints": []
-    },
-    {
-     "id": "e2",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "read",
-     "target": "quality",
-     "waypoints": []
-    },
-    {
-     "id": "e3",
-     "label": "",
-     "preset": "arrow",
-     "style": "dashed=1;edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "quality",
-     "target": "astra",
-     "waypoints": []
-    },
-    {
-     "id": "e4",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "native",
-     "target": "sourcegeo",
-     "waypoints": []
-    },
-    {
-     "id": "e5",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "sourcegeo",
-     "target": "registration",
-     "waypoints": []
-    },
-    {
-     "id": "e6",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.2;exitX=0;exitY=0.8;html=1;rounded=0;",
-     "source": "native",
-     "target": "geology",
-     "waypoints": [
-      [
-       260.0,
-       210.0
-      ],
-      [
-       260.0,
-       638.0
-      ]
-     ]
-    },
-    {
-     "id": "e7",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "registration",
-     "target": "qgis",
-     "waypoints": []
-    },
-    {
-     "id": "e8",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;html=1;rounded=0;",
-     "source": "qgis",
-     "target": "privateout",
-     "waypoints": []
-    },
-    {
-     "id": "e9",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.85;exitX=1;exitY=0.5;html=1;rounded=0;",
-     "source": "geology",
-     "target": "privateout",
-     "waypoints": [
-      [
-       590.0,
-       680.0
-      ],
-      [
-       590.0,
-       555.0
-      ],
-      [
-       1205.0,
-       555.0
-      ],
-      [
-       1205.0,
-       478.0
-      ]
-     ]
-    },
-    {
-     "id": "e10",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0;entryY=0.2;exitX=0;exitY=0.8;html=1;rounded=0;",
-     "source": "quality",
-     "target": "evidence",
-     "waypoints": [
-      [
-       890.0,
-       210.0
-      ],
-      [
-       890.0,
-       638.0
-      ]
-     ]
-    },
-    {
-     "id": "e11",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=0.5;entryY=0;exitX=0;exitY=0.8;html=1;rounded=0;",
-     "source": "privateout",
-     "target": "evidence",
-     "waypoints": [
-      [
-       1195.0,
-       470.0
-      ],
-      [
-       1195.0,
-       580.0
-      ],
-      [
-       1045.0,
-       580.0
-      ]
-     ]
-    },
-    {
-     "id": "e12",
-     "label": "",
-     "preset": "arrow",
-     "style": "edgeStyle=orthogonalEdgeStyle;endArrow=classic;entryX=1;entryY=0.2;exitX=1;exitY=0.8;html=1;rounded=0;",
-     "source": "privateout",
-     "target": "public",
-     "waypoints": [
-      [
-       1510.0,
-       470.0
-      ],
-      [
-       1510.0,
-       638.0
-      ]
-     ]
-    }
-   ]
-  }
- ]
+  ]
 }

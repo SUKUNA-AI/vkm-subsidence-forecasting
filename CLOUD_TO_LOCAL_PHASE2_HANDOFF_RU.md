@@ -433,7 +433,7 @@ python scripts/export_worldspec_schema.py && git diff --exit-code schemas/
 
 ## 11. Правила, которые нельзя нарушать в Phase 2
 
-См. [CLAUDE.md](CLAUDE.md), [SCIENTIFIC_RULES_RU.md](docs/governance/SCIENTIFIC_RULES_RU.md),
+См. [AGENTS.md](AGENTS.md), [SCIENTIFIC_RULES_RU.md](docs/governance/SCIENTIFIC_RULES_RU.md),
 [VALIDATION_POLICY_RU.md](docs/governance/VALIDATION_POLICY_RU.md). Коротко:
 
 - UNKNOWN остаётся UNKNOWN; нет данных ≠ ноль; нет информации ≠ однородность.

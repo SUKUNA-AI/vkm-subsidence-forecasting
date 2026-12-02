@@ -1,7 +1,6 @@
 # VKM Corpus Platform v0 — MCP-серверы и tools
 
-Практический справочник по четырём MCP-серверам платформы: что они умеют, в каком виде отвечают, как их подключить к
-Claude Code. Решения — [журнал координатора](../implementation_work/COORDINATOR_DECISIONS.md) (CP-16, CP-19, ответы на
+ Решения — [журнал координатора](../implementation_work/COORDINATOR_DECISIONS.md) (CP-16, CP-19, ответы на
 H-12, H-13, H-18, H-20, H-38…H-40, H-45, H-47), проект — [проект G](../implementation_work/AGENT_G_API_MCP_CAD_DESIGN.md).
 Схемы: [поток данных](../diagrams/platform_data_flow.svg), [топология хостов](../diagrams/platform_hosts.svg).
 
@@ -81,10 +80,7 @@ PostgreSQL (тест), поэтому «сырой SQL/Cypher» через MCP �
 `search_text` 60 013 → 6 086, `search_objects` (8 объектов) 19 076 → 1 533; без пробелов-разделителей JSON — ещё ≈ 5 %
 меньше. Около 2,7 тыс. знаков краткого ответа — сниппеты.
 
-`reconstruct_topic`: текст ответа — markdown-оглавление в пределах `budget_chars` (как раньше), `structured_content` —
-короткая сводка (`dossier_id`, `object_kind`, `review_status`, `navigation_only`, `mode`, `budget` с числом урезанных
-записей по частям, `counts` по частям, `meta` с кодами предупреждений): Claude Code показывает модели именно
-`structured_content`, и полный JSON досье (на CORE ≈ 25 тыс. знаков при `budget_chars = 4000`) обесценивал бюджет.
+
 `include_json = true` возвращает полный `ApiResponse` (`TOPIC_DOSSIER`: ранжированные страницы по ярусам, данные каждой
 записи). На синтетическом досье: 18 220 → 837 знаков.
 
@@ -482,57 +478,6 @@ Read-инструменты не вызывают команды и не сох�
 `docs/diagrams/specs/*.spec.json` командой `python -m vkm_drawio.cli create --root public --path <имя>.drawio --spec
 docs/diagrams/specs/<имя>.spec.json --overwrite` (тест сверяет байты).
 
-## 6. Подключение к Claude Code
-
-`.mcp.json` в репозиторий не коммитится (DN-G7): скопируйте шаблон в неотслеживаемый `.mcp.json` в корне клона или
-добавьте серверы командой `claude mcp add -s local`. Значения — только переменные окружения пользователя (URL, токены,
-рабочие каталоги); в шаблоне нет путей и секретов. Claude Code подставляет `${VAR}` и `${VAR:-default}`; незаданную
-переменную серверы `vkm-cad` и `vkm-drawio` считают незаданной.
-
-```json
-{
-  "mcpServers": {
-    "vkm-corpus": {
-      "type": "http",
-      "url": "${VKM_MCP_URL}",
-      "headers": {"Authorization": "Bearer ${VKM_MCP_TOKEN}"}
-    },
-    "vkm-cad": {
-      "type": "stdio",
-      "command": "${VKM_PYTHON:-python}",
-      "args": ["-m", "vkm_cad.mcp_server"],
-      "env": {"PYTHONUTF8": "1", "VKM_WORK": "${VKM_WORK}", "VKM_CAD_SCRATCH": "${VKM_CAD_SCRATCH:-}",
-              "VKM_CAD_JOBS": "${VKM_CAD_JOBS:-}",
-              "VKM_CAD_ALLOW_HIDDEN_INSTANCE": "${VKM_CAD_ALLOW_HIDDEN_INSTANCE:-}",
-              "VKM_API_URL": "${VKM_API_URL:-}", "VKM_API_TOKEN": "${VKM_API_TOKEN:-}"}
-    },
-    "vkm-drawio": {
-      "type": "stdio",
-      "command": "${VKM_PYTHON:-python}",
-      "args": ["-m", "vkm_drawio.mcp_server"],
-      "env": {"PYTHONUTF8": "1", "VKM_WORK": "${VKM_WORK}", "VKM_DRAWIO_EXE": "${VKM_DRAWIO_EXE:-}"}
-    }
-  }
-}
-```
-
-Администрирование подключается отдельно и только на время работы (каждый вызов подтверждает человек; tools
-`mcp__vkm-corpus-admin__*` не добавлять в allow-списки):
-
-```json
-{"mcpServers": {"vkm-corpus-admin": {"type": "http", "url": "${VKM_MCP_ADMIN_URL}",
-                                     "headers": {"Authorization": "Bearer ${VKM_MCP_ADMIN_TOKEN}"}}}}
-```
-
-`VKM_PYTHON` — интерпретатор окружения, где пакет установлен (`pip install -e ".[desktop]"` для мостов,
-`".[corpus-services]"` для скриптового клиента). Stdio-серверы пишут логи в stderr и в `$VKM_WORK/logs/*.jsonl`; stdout —
-только протокол (тест).
-
-Переменные `vkm-cad` v1 (все необязательны): `VKM_CAD_JOBS` — корень заданий (по умолчанию `$VKM_WORK/cad_jobs`);
-`VKM_CAD_ALLOW_HIDDEN_INSTANCE=1` — разрешить `python_com` (решение пользователя, §4.1); `VKM_ACAD_INSTALL_DIR` —
-каталог AutoCAD, если реестр не подходит; `VKM_CSC` — путь к `csc.exe`/`csc.dll`; `VKM_CAD_AUDIT=0` — отключить аудит
-побочных эффектов. Резервному пути нужен scipy (`pip install scipy`; проверено 1.18.1).
-
 ## 7. Развёртывание на CORE
 
 Образ `infra/core/api/Dockerfile` (python:3.13-slim по digest, без прав root, секретов нет) используют четыре сервиса
@@ -557,8 +502,3 @@ CANONICAL`, `core reconcile --run-id <RUN>`). Все они работают о�
    receipt.json` (токен — из `VKM_MCP_TOKEN[_FILE]`). Проверяет каждый шаг, поля конвертов и ответы провенанса,
    пишет JSON-receipt без текста документов. Режим `--dry-run` прогоняет ту же цепочку на синтетическом каноне внутри
    процесса.
-2. Прогон агентом (только с согласия пользователя — расходует план): `claude -p` с `--mcp-config <файл с одним
-   vkm-corpus> --strict-mcp-config --tools "" --allowedTools "mcp__vkm-corpus" --permission-mode dontAsk --output-format
-   stream-json`; вердикт — по аудиту транскрипта: все `tool_use` — `mcp__vkm-corpus__*`, цепочка в нужном порядке,
-   ответы `rerank_visual` ссылаются на артефакты-изображения, итог называет `object_id` с `processing_run_id` и
-   `review_status` и не выдаёт автоматические объекты за факты.
