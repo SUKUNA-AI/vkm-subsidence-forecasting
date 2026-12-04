@@ -25,7 +25,11 @@ class LinearCandidate:
     action: Callable[[np.ndarray], np.ndarray]
 
 
-def guarded_solver(matrix, digest, dt_s, authority, candidate, calls):
+class FactorOverrideRejected(RuntimeError):
+    """Retry with the complete original factor after an alternate route failed."""
+
+
+def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complete_override=False):
     """Reject malformed or inaccurate candidates and reuse the original factor."""
     def solve(rhs):
         begin = time.monotonic()
@@ -55,28 +59,42 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls):
                         reason = "RESIDUAL_LIMIT"
                 except (ArithmeticError, MemoryError, RuntimeError, TypeError, ValueError):
                     reason = "CANDIDATE_ERROR"
+        rejected = dict(dt_s=dt_s, kind=reason,
+                        solver=candidate.name if candidate is not None else "adopted_Cholesky",
+                        relative_residual=relative if relative is None or np.isfinite(relative) else None)
+        if complete_override:
+            calls.append({**rejected, "elapsed_s": time.monotonic()-begin,
+                          "factor_fallback": False, "complete_override_rejected": True})
+            raise FactorOverrideRejected(f"Complete alternate factor failed its trial: {reason}")
         result = authority(rhs)
-        calls.append(dict(dt_s=dt_s, kind=reason,
-                          solver=candidate.name if candidate is not None else "adopted_Cholesky",
-                          relative_residual=relative if relative is None or np.isfinite(relative) else None,
-                          elapsed_s=time.monotonic()-begin, factor_fallback=candidate is not None))
+        calls.append({**rejected, "elapsed_s": time.monotonic()-begin,
+                      "factor_fallback": candidate is not None})
         return result
 
     return solve
 
 
-def trial_bound(bound, candidates, calls):
+def trial_bound(bound, candidates, calls, factor_overrides=None):
     """Shadow only factor.solve on a fresh instance of the production adapter."""
     clone = copy.copy(bound)
     clone.tally = dict(bound.tally)
     factor_cache = {}
+    overrides = factor_overrides or {}
 
     def for_dt(dt):
         if dt not in factor_cache:
-            factor = bound.factor(dt)
+            overridden = dt in overrides
+            if overridden:
+                try:
+                    factor = overrides[dt]()
+                except (ArithmeticError, KeyError, MemoryError, OSError, RuntimeError, TypeError, ValueError) as error:
+                    raise FactorOverrideRejected(f"Complete alternate setup failed: {error}") from error
+            else:
+                factor = bound.factor(dt)
             candidate = candidates.get(dt)
             digest = matrix_digest(factor["A"]) if candidate is not None else None
-            solver = guarded_solver(factor["A"], digest, dt, factor["solve"], candidate, calls)
+            solver = guarded_solver(factor["A"], digest, dt, factor["solve"], candidate, calls,
+                                    complete_override=overridden)
             factor_cache[dt] = {**factor, "solve": solver}
         return factor_cache[dt]
 
@@ -84,31 +102,34 @@ def trial_bound(bound, candidates, calls):
     return clone
 
 
-def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept=None):
+def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept=None, *,
+                  factor_overrides=None):
     """Commit accuracy tally only for a guarded trial; retry with native factor if rejected."""
     if candidates and accept is None:
         raise ValueError("A native candidate needs an explicit complete-step admission rule")
+    if set(factor_overrides or {}) - set(candidates):
+        raise ValueError("A complete factor override needs a jointly admitted candidate")
     initial = bound.engine.fields_sha(fields)
     original_tally = dict(bound.tally)
     calendar = adopted.pin(bound.store / "checkpoint.json")
     output.mkdir(parents=True, exist_ok=False)
     calls = []
 
-    def try_step(tag, chosen):
+    def try_step(tag, chosen, overrides=None):
         path = output / tag
         path.mkdir()
-        clone = trial_bound(bound, chosen, calls)
+        clone = trial_bound(bound, chosen, calls, factor_overrides=overrides)
         snapshot = {name: array.copy() for name, array in fields.items()}
         result, record = clone.step(snapshot, begin, end, path)
         return result, record, clone.tally
 
     try:
-        result, step, tally = try_step("trial", candidates)
+        result, step, tally = try_step("trial", candidates, factor_overrides)
         if accept is not None and not accept(result, step):
             raise ValueError("Additional comparison rejected the full candidate physical step")
         route = "TRIAL_PASSED"
     except (ArithmeticError, AssertionError, RuntimeError, ValueError) as error:
-        if not any(row["kind"] == "CANDIDATE_ACCEPTED" for row in calls):
+        if not factor_overrides and not any(row["kind"] == "CANDIDATE_ACCEPTED" for row in calls):
             raise
         bound.remaining()
         adopted.require(original_tally == bound.tally and initial == bound.engine.fields_sha(fields),
