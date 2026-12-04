@@ -1,0 +1,254 @@
+"""Use a digest-bound linear solver candidate inside the adopted B23 native step."""
+
+import copy
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from native_binding import DT_S, bind_origin, matrix_digest, parser
+
+
+LINEAR_RTOL = 1.0e-10
+PROTECTED_GOAL_TOLERANCE_M = 1.0e-8
+
+
+@dataclass(frozen=True)
+class LinearCandidate:
+    """The action receives only a private RHS vector, with no mutable state."""
+
+    name: str
+    expected_matrix_digest: str
+    action: Callable[[np.ndarray], np.ndarray]
+
+
+def guarded_solver(matrix, digest, dt_s, authority, candidate, calls):
+    """Reject malformed or inaccurate candidates and reuse the original factor."""
+    def solve(rhs):
+        begin = time.monotonic()
+        reason = "NO_CANDIDATE"
+        relative = None
+        if candidate is not None:
+            if candidate.expected_matrix_digest != digest:
+                reason = "WRONG_OPERATOR_IDENTITY"
+            else:
+                try:
+                    proposal = candidate.action(rhs.copy())
+                    if not isinstance(proposal, np.ndarray) or proposal.shape != rhs.shape:
+                        reason = "WRONG_SHAPE"
+                    elif proposal.dtype != np.float64:
+                        reason = "WRONG_DTYPE"
+                    elif not np.isfinite(proposal).all():
+                        reason = "NONFINITE"
+                    else:
+                        relative = float(np.linalg.norm(matrix @ proposal - rhs)
+                                         / max(1., np.linalg.norm(rhs)))
+                        if np.isfinite(relative) and relative <= LINEAR_RTOL:
+                            result = proposal.copy()
+                            calls.append(dict(dt_s=dt_s, kind="CANDIDATE_ACCEPTED",
+                                              solver=candidate.name, relative_residual=relative,
+                                              elapsed_s=time.monotonic()-begin, factor_fallback=False))
+                            return result
+                        reason = "RESIDUAL_LIMIT"
+                except (ArithmeticError, MemoryError, RuntimeError, TypeError, ValueError):
+                    reason = "CANDIDATE_ERROR"
+        result = authority(rhs)
+        calls.append(dict(dt_s=dt_s, kind=reason,
+                          solver=candidate.name if candidate is not None else "adopted_Cholesky",
+                          relative_residual=relative if relative is None or np.isfinite(relative) else None,
+                          elapsed_s=time.monotonic()-begin, factor_fallback=candidate is not None))
+        return result
+
+    return solve
+
+
+def trial_bound(bound, candidates, calls):
+    """Shadow only factor.solve on a fresh instance of the production adapter."""
+    clone = copy.copy(bound)
+    clone.tally = dict(bound.tally)
+    factor_cache = {}
+
+    def for_dt(dt):
+        if dt not in factor_cache:
+            factor = bound.factor(dt)
+            candidate = candidates.get(dt)
+            digest = matrix_digest(factor["A"]) if candidate is not None else None
+            solver = guarded_solver(factor["A"], digest, dt, factor["solve"], candidate, calls)
+            factor_cache[dt] = {**factor, "solve": solver}
+        return factor_cache[dt]
+
+    clone.factor = for_dt
+    return clone
+
+
+def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept=None):
+    """Commit accuracy tally only for a guarded trial; retry with native factor if rejected."""
+    if candidates and accept is None:
+        raise ValueError("A native candidate needs an explicit complete-step admission rule")
+    initial = bound.engine.fields_sha(fields)
+    original_tally = dict(bound.tally)
+    calendar = adopted.pin(bound.store / "checkpoint.json")
+    output.mkdir(parents=True, exist_ok=False)
+    calls = []
+
+    def try_step(tag, chosen):
+        path = output / tag
+        path.mkdir()
+        clone = trial_bound(bound, chosen, calls)
+        snapshot = {name: array.copy() for name, array in fields.items()}
+        result, record = clone.step(snapshot, begin, end, path)
+        return result, record, clone.tally
+
+    try:
+        result, step, tally = try_step("trial", candidates)
+        if accept is not None and not accept(result, step):
+            raise ValueError("Additional comparison rejected the full candidate physical step")
+        route = "TRIAL_PASSED"
+    except (ArithmeticError, AssertionError, RuntimeError, ValueError) as error:
+        if not any(row["kind"] == "CANDIDATE_ACCEPTED" for row in calls):
+            raise
+        bound.remaining()
+        adopted.require(original_tally == bound.tally and initial == bound.engine.fields_sha(fields),
+                        "Candidate attempt changed accepted physical input or budget")
+        adopted.put(output / "REJECTED_TRIAL.json",
+                    dict(status="REJECTED", reason=str(error), prior_clock_s=begin,
+                         starting_tally=original_tally, prior_state_sha256=initial,
+                         calls=list(calls)))
+        result, step, tally = try_step("authoritative_retry", {})
+        route = "FALLBACK_AFTER_PHYSICAL_REJECTION"
+    adopted.require(initial == bound.engine.fields_sha(fields) and original_tally == bound.tally
+                    and calendar == adopted.pin(bound.store / "checkpoint.json"),
+                    "Detached native step changed accepted prior state, budget or calendar")
+    bound.tally = dict(tally)
+    return result, step, dict(route=route, linear_calls=calls, prior_fields_unchanged=True, calendar_write=False)
+
+
+def compare_states(model, reference, value):
+    if reference.keys() != value.keys():
+        raise ValueError("Native candidate changed state field layout")
+    for key in reference:
+        if reference[key].shape != value[key].shape or reference[key].dtype != value[key].dtype:
+            raise ValueError(f"Native candidate changed shape or dtype for {key}")
+    delta_U = (value["U"] - reference["U"]) / model["D"]
+    delta_Q = (value["Q"] - reference["Q"]) / model["D"]
+    return dict(raw_solver_U_over_D_max_abs=float(np.max(np.abs(delta_U))),
+                raw_solver_Q_over_D_max_abs=float(np.max(np.abs(delta_Q))),
+                raw_stored_U_max_abs=float(np.max(np.abs(value["U"] - reference["U"]))),
+                raw_stored_Q_max_abs=float(np.max(np.abs(value["Q"] - reference["Q"]))),
+                protected_goals_abs_m=np.abs(model["raw_goals"].T @ delta_U).tolist(),
+                different_fields=sum(not np.array_equal(reference[k], value[k]) for k in reference),
+                total_state_fields=len(reference))
+
+
+def check_native(args):
+    started = time.monotonic()
+    adopted, bound, fields, origin_ref, _, origin = bind_origin(args)
+    binding_ref = adopted.pin(args.binding, args.binding_sha256)
+    binding = adopted.read(binding_ref)
+    adopted.require(binding["origin"] == origin_ref and binding["dt_s"] == DT_S,
+                    "D07 ALGB binding differs from the accepted origin/step")
+    args.output.mkdir(parents=True, exist_ok=False)
+    begin = origin["clock_s"]
+    end = begin + DT_S
+    base_tally = dict(bound.tally)
+    engine, model = bound.engine, bound.model
+    factor = bound.factor(DT_S)
+    half = bound.factor(DT_S//2)
+    expected = binding["outputs"]["A_NATIVE_CSR"]["matrix_digest"]
+    expected_half = binding["outputs"]["A_HALF_NATIVE_CSR"]["matrix_digest"]
+    adopted.require(matrix_digest(factor["A"]) == expected and matrix_digest(half["A"]) == expected_half,
+                    "Recovered actual factors differ from ALGB matrix identities")
+    program = adopted.put(args.output / "D07_PROGRAM.json", dict(
+        origin=origin_ref, D01=binding_ref, implementation=adopted.pin(Path(__file__)),
+        begin_s=begin, end_s=end, factor_bindings=bound.factor_refs, max_wall_s=args.max_wall_s,
+        linear_residual_limit=LINEAR_RTOL, protected_goal_tolerance_m=PROTECTED_GOAL_TOLERANCE_M,
+        validation="baseline, actual FP64 mixed-precision iterative refinement candidate, bad proposals, physical rollback, cold state",
+        first_candidate_may_use_reference_factor=True, speedup_claim=False, calendar_write=False))
+
+    base, base_step, base_hook = advance_bound(adopted, bound, fields, begin, end,
+                                               args.output / "baseline", {})
+    baseline_tally = dict(bound.tally)
+    adopted.require(all(row["kind"] == "NO_CANDIDATE" for row in base_hook["linear_calls"]),
+                    "Baseline called a candidate")
+
+    def refined(factors):
+        def action(rhs):
+            rough = factors["solve"](rhs).astype(np.float32).astype(np.float64)
+            return rough + factors["solve"](rhs - factors["A"] @ rough)
+        return action
+
+    good = {
+        DT_S: LinearCandidate("mixed_precision_refinement_with_same_factor", expected, refined(factor)),
+        DT_S//2: LinearCandidate("mixed_precision_refinement_with_same_factor", expected_half, refined(half)),
+    }
+
+    observed_candidate_comparisons = []
+
+    def compare_candidate(value, step):
+        errors = compare_states(model, base, value)
+        observed_candidate_comparisons.append(errors)
+        return (
+            step["status"] == "PASS"
+            and max(errors["protected_goals_abs_m"]) <= PROTECTED_GOAL_TOLERANCE_M
+        )
+
+    bound.tally = dict(base_tally)
+    candidate, candidate_step, reported = advance_bound(
+        adopted, bound, fields, begin, end, args.output/"candidate", good, accept=compare_candidate)
+    adopted.put(args.output / "D07_CANDIDATE_COMPARISON.json",
+                dict(comparisons=observed_candidate_comparisons, candidate_hook=reported,
+                     full_coordinates_reported_not_used_as_a_separate_goal=True))
+    adopted.require(len(reported["linear_calls"]) == 3 and
+                    all(row["kind"] == "CANDIDATE_ACCEPTED" for row in reported["linear_calls"]),
+                    "Independent D07 path did not actually consume a candidate at each native solve")
+    accepted = engine.detached(args.output, "D07_NATIVE_CANDIDATE.npz", candidate, end,
+                               "P04 D07 adopted guarded native step with digest-bound callback", program)
+    engine.compare(engine.birth.b14.reopened(accepted), candidate)
+
+    first_bad_call = True
+
+    def bad_half(rhs):
+        nonlocal first_bad_call
+        if first_bad_call:
+            first_bad_call = False
+            return np.full_like(rhs, np.nan)
+        return np.empty(0)
+
+    bad = {DT_S: LinearCandidate("wrong_basis", expected_half, lambda rhs: rhs),
+           DT_S//2: LinearCandidate("malformed", expected_half, bad_half)}
+    bound.tally = dict(base_tally)
+    fallback, _, fallback_report = advance_bound(adopted, bound, fields, begin, end,
+                                                   args.output / "bad_candidates", bad, accept=compare_candidate)
+    engine.compare(fallback, base)
+    adopted.require(bound.tally == baseline_tally
+                    and [row["kind"] for row in fallback_report["linear_calls"]]
+                    == ["WRONG_OPERATOR_IDENTITY", "NONFINITE", "WRONG_SHAPE"],
+                    "Malformed candidates did not fall back exactly")
+
+    bound.tally = dict(base_tally)
+    retried, _, retry = advance_bound(adopted, bound, fields, begin, end,
+                                       args.output/"reject_after_native_trial", good,
+                                       accept=lambda value, step: False)
+    engine.compare(retried, base)
+    adopted.require(retry["route"] == "FALLBACK_AFTER_PHYSICAL_REJECTION" and bound.tally == baseline_tally,
+                    "A discarded guarded step was not rolled back exactly")
+    return adopted.put(args.output/"D07_NATIVE_HOOK.json", dict(
+        task="D07", status="SCOPED_PASS", scope="ACTUAL_FIRST_POSITIVE_NATIVE_B23_STEP_AND_TRANSACTIONAL_HOOK",
+        program=program, source_origin=origin_ref, d01=binding_ref, clock_s=end, dt_s=DT_S,
+        baseline_step=base_step, candidate_step=candidate_step, accepted=candidate_step["status"] == "PASS",
+        candidate_calls=reported, rejected_linear_candidates=fallback_report, rejected_trial_fallback=retry,
+        native_successor=accepted, protected_comparison=compare_states(model, base, candidate),
+        state_fields=engine.fields_sha(candidate), cold_restart_byte_equal=True,
+        state_historical_prefix_count=len(origin["committed_ids"]),
+        fallback_to_same_input_and_original_factors=True, calendar_write=False,
+        trained_candidate_used=False, native_model_admitted=False, elapsed_s=time.monotonic()-started))
+
+
+if __name__ == "__main__":
+    cli = parser(__doc__)
+    cli.add_argument("--binding", type=Path, required=True)
+    cli.add_argument("--binding-sha256", required=True)
+    print(json.dumps(check_native(cli.parse_args()), ensure_ascii=True), flush=True)

@@ -170,13 +170,16 @@ class LinearGoalErrors:
     adjoint_relative_residual: float
 
 
-def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rtol=1e-10):
+def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rtol=1e-10,
+                       adjoint_solve=None):
     """Evaluate exact-adjoint DWR for one fixed linear assembled system.
 
     ``goals`` has one row per functional; ``groups`` owns each assembled
     coordinate once, including a separate shared-port ownership where needed.
     The nonnegative sum is conservative in exact arithmetic. The adjoint
     residual is a numerical verification, with no nonlinear/event bound.
+    An optional existing transposed-system solver receives the goal columns.
+    Its answers pass the same original-system residual check as the default.
     """
     k = csc_matrix(matrix, dtype=float)
     n = k.shape[0]
@@ -200,7 +203,10 @@ def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rto
         groups_by_index[label] = ix.astype(int, copy=False)
     if len(owned) != n:
         raise ValueError("goal accounting omitted assembled DOFs")
-    adjoints = splu(k).solve(g.T, trans="T")
+    adjoints = (splu(k).solve(g.T, trans="T") if adjoint_solve is None
+                else np.asarray(adjoint_solve(g.T.copy()), dtype=float))
+    if adjoints.shape != g.T.shape or not np.isfinite(adjoints).all():
+        raise ValueError("adjoint solver returned nonfinite values or a different goal support")
     error = k.T @ adjoints - g.T
     relative = float((np.linalg.norm(error, axis=0) / np.maximum(np.linalg.norm(g, axis=1), np.finfo(float).tiny)).max())
     if not np.isfinite(relative) or relative > adjoint_rtol:
