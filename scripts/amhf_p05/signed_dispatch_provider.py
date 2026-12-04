@@ -22,12 +22,36 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
         readback["status"] == "SCOPED_PASS" and readback["survived_original_full_physical_guards"]
         and len(readback["physical_cases"]) >= 4
         and baseline["status"] == "SCOPED_PASS" and baseline["case"] == "B23"
-        and config["profile"] in {"cost", "cold_matched"},
+        and config["profile"] in {"cost", "cold_matched", "fresh_factor"},
         "Complete native signed-cut route needs unchanged physical qualification",
     )
     choices, capability, direct_costs, experiment, overrides = {}, {}, {}, {}, {}
     observations = dict(signed_qualification=signed_ref, signed_provider=source,
                         factor_profile=factor_profile, setup=dict(), mode=config["profile"])
+
+    fresh_cost = {}
+    if config["profile"] == "fresh_factor":
+        if bound.factors:
+            raise ValueError("Measured fresh-target profile requires an initially empty target-factor process cache")
+        observations["exact_target_files_preserved"] = True
+        observations["fresh_target_policy_scope"] = (
+            "Simulated target factor unavailability; build costs measured independently on exact "
+            "operator, compliant with detached original fallback"
+        )
+        observations["full_native_factor_rebuild_receipts"] = []
+        for source_ref in config["fresh_target_build_receipts"]:
+            reference = adopted.pin(source_ref["path"], source_ref["sha256"])
+            artifact = adopted.read(reference)
+            if (artifact["status"] != "SCOPED_PASS" or artifact["case"] != factor_profile
+                    or artifact["actual_operator"] != "B23" or artifact["measured_first_factorization"] is not True):
+                raise ValueError("Fresh-target cost is not measured on the exact qualified factor profile")
+            observations["full_native_factor_rebuild_receipts"].append(reference)
+            for key, row in artifact["rows"].items():
+                if key in fresh_cost or row["status"] != "SCOPED_PASS":
+                    raise ValueError("Distinct successful fresh setup receipts required")
+                fresh_cost[key] = row
+        if set(fresh_cost) != {str(dt) for dt in matrix_sha256}:
+            raise ValueError("Measure complete factor setup for both exact full and half durations")
 
     for dt, digest in matrix_sha256.items():
         key = str(dt)
@@ -49,7 +73,13 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
         direct_p95 = float(np.quantile(direct_times, 0.95))
         route_p95 = float(np.quantile(route_times, 0.95))
         remaining_rhs = 2 if dt == min(matrix_sha256) else 1
-        direct_costs[dt] = Cost(control["authoritative_cold_reopen_seconds"], direct_p95,
+        direct_setup_s = control["authoritative_cold_reopen_seconds"]
+        if fresh_cost:
+            row = fresh_cost[key]
+            if row["matrix_digest"] != digest or row["original_fp64_relative_residual"] > 1e-10:
+                raise ValueError("Fresh native build does not bind exact independently qualified operator")
+            direct_setup_s = row["cold_target_build_plus_copy_s"]
+        direct_costs[dt] = Cost(direct_setup_s, direct_p95,
                                 max(0.0, direct_p95 - median(direct_times)), remaining_rhs,
                                 dt in bound.factors, True)
         measured_setup = report["old_cold_reopen_seconds"] + report["setup_seconds"]

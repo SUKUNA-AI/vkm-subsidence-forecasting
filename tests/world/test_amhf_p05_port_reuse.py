@@ -74,3 +74,13 @@ def test_original_residual_rejects_bad_rank_despite_unchanged_goal():
     assert all(row['dual_goal_max_m'] == 0. for row in observed['trials'])
     assert any(not row['passed'] and row['relative_residual'] > 1e-10 for row in observed['trials'])
     np.testing.assert_allclose(current @ actual, np.ones(6), atol=1e-14, rtol=0.)
+
+
+def test_dual_rejects_sensitive_objective_below_original_residual_limit():
+    matrix = csr_matrix(np.diag([1e-8, 1.]))
+    goals = csr_matrix([[1., 0.]])
+    audit = GoalAudit(matrix, goals, np.array([[1e8], [0.]]), 1e-8, 1e-10, 0., 0.)
+    result = audit.check(np.array([1e-8, 1.]), np.array([0.999, 1.]))
+    assert result['relative_residual'] < audit.residual_tolerance
+    assert result['dual_goal_max_m'] > audit.goal_tolerance
+    assert not result['passed']
