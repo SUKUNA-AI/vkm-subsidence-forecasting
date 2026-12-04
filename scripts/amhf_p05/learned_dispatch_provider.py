@@ -18,6 +18,73 @@ from vkm_world.representations.world0.solver_capability import Capability
 KEY = "PHYSICSNEMO_FIXED_COARSE_PCG"
 
 
+def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iteration_limit, attempts):
+    """Reuse the fixed coarse branch and original FP64 acceptance on one exact operand."""
+    staged = {}
+
+    def prepare(dt=dt, digest=digest, pins=basis, cache=staged):
+        if cache:
+            return cache
+        factor = bound.factor(dt)
+        original = factor["A"]
+        if matrix_digest(original) != digest:
+            raise ValueError("Current physical factor does not use this frozen numerical operator")
+        working, scale, _ = equilibrate(original)
+        if (working != working.T).nnz:
+            raise ValueError("Fixed PCG requires the qualified symmetric FP64 working matrix")
+        resident = csr_to_device(working)
+        prepared = {}
+        for category, pin in pins.items():
+            reference = adopted.pin(pin["path"], pin["sha256"])
+            z = sparse.load_npz(reference["path"]).tocsr()
+            decomposition = checked_gram(working, z)
+            prepared[category] = additive_inverse(working, z, decomposition, device=resident.device)
+        cache.update(original=original, authority=factor["solve"], resident=resident, scale=scale,
+                     preconditioners=prepared)
+        return cache
+
+    def trial(rhs, prepare=prepare):
+        setup_start = perf_counter()
+        factor = prepare()
+        setup_s = perf_counter() - setup_start
+        scaled = torch.as_tensor((rhs / factor["scale"])[:, None], dtype=torch.float64, device="cuda")
+        preconditioners = factor["preconditioners"]
+        learned = preconditioners["LEARNED"]
+        classical = preconditioners["CLASSICAL"]
+
+        # Measure the actual first fixed-inverse action relative to the equal-rank baseline.
+        readback_started = perf_counter()
+        matched = classical(scaled)
+        effect = torch.linalg.vector_norm(learned(scaled) - matched) / torch.linalg.vector_norm(matched).clamp_min(
+            torch.finfo(torch.float64).tiny)
+        effect = float(effect)
+        if not np.isfinite(effect):
+            raise ValueError("Nonfinite initial learned action relative to matched classical basis")
+        mechanism_check_s = perf_counter() - readback_started
+        actual_started = perf_counter()
+        weights = torch.as_tensor(factor["scale"][:, None], dtype=torch.float64, device="cuda")
+        candidate = solve(lambda block: torch.sparse.mm(factor["resident"], block), learned, scaled,
+                          max_iterations=iteration_limit, residual_weights=weights)
+        value = candidate.solution.cpu().numpy()[:, 0] / factor["scale"]
+        solve_s = perf_counter() - actual_started
+
+        reference_started = perf_counter()
+        authoritative = factor["authority"](rhs.copy())
+        gate = verify_original(factor["original"], rhs[:, None], value[:, None],
+                               authoritative[:, None], protected_goals)
+        auxiliary_s = perf_counter() - reference_started
+        attempts.append(dict(
+            setup_s=setup_s, iterative_s=solve_s, independent_reference_validation_s=auxiliary_s,
+            learned_mechanism_readback_s=mechanism_check_s, initial_preconditioner_relative_delta=effect,
+            iterations=candidate.iterations, termination=candidate.reason, **gate))
+        fallback = None if gate["accepted"][0] else "ORIGINAL_OPERATOR_RESIDUAL_ENERGY_OR_GOAL_GATE"
+        if candidate.reason[0] != "target":
+            fallback = f"PCG_{candidate.reason[0]}"
+        return TrialSolution(value, "LEARNED_COARSE", candidate.iterations[0], fallback, effect)
+
+    return trial
+
+
 def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile, config, output):
     summary_ref = adopted.pin(config["numeric_admission"]["path"], config["numeric_admission"]["sha256"])
     summary = adopted.read(summary_ref)
@@ -67,68 +134,10 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
         direct_costs[dt] = Cost(operator["direct_setup_s"], operator["direct_solve_p95_s"],
                                 operator["direct_timing_uncertainty_s"], duration_rhs, dt in bound.factors, True)
         capabilities[dt] = Capability(digest, "SPD", "PCG", "G57 exact original factor witness", None)
-        staged = {}
         observations["attempts"][key] = []
-
-        def prepare(dt=dt, digest=digest, pins=basis, cache=staged):
-            if cache:
-                return cache
-            factor = bound.factor(dt)
-            original = factor["A"]
-            if matrix_digest(original) != digest:
-                raise ValueError("Current physical factor does not use this frozen numerical operator")
-            working, scale, _ = equilibrate(original)
-            if (working != working.T).nnz:
-                raise ValueError("Fixed PCG requires the qualified symmetric FP64 working matrix")
-            resident = csr_to_device(working)
-            prepared = {}
-            for category, pin in pins.items():
-                reference = adopted.pin(pin["path"], pin["sha256"])
-                z = sparse.load_npz(reference["path"]).tocsr()
-                decomposition = checked_gram(working, z)
-                prepared[category] = additive_inverse(working, z, decomposition, device=resident.device)
-            cache.update(original=original, authority=factor["solve"], resident=resident, scale=scale,
-                         preconditioners=prepared)
-            return cache
-
-        def trial(rhs, prepare=prepare, key=key):
-            setup_start = perf_counter()
-            factor = prepare()
-            setup_s = perf_counter() - setup_start
-            scaled = torch.as_tensor((rhs / factor["scale"])[:, None], dtype=torch.float64, device="cuda")
-            preconditioners = factor["preconditioners"]
-            learned = preconditioners["LEARNED"]
-            classical = preconditioners["CLASSICAL"]
-
-            # Measure the actual first fixed-inverse action relative to the equal-rank baseline.
-            readback_started = perf_counter()
-            matched = classical(scaled)
-            effect = torch.linalg.vector_norm(learned(scaled) - matched) / torch.linalg.vector_norm(matched).clamp_min(
-                torch.finfo(torch.float64).tiny)
-            effect = float(effect)
-            if not np.isfinite(effect):
-                raise ValueError("Nonfinite initial learned action relative to matched classical basis")
-            mechanism_check_s = perf_counter() - readback_started
-            actual_started = perf_counter()
-            weights = torch.as_tensor(factor["scale"][:, None], dtype=torch.float64, device="cuda")
-            candidate = solve(lambda block: torch.sparse.mm(factor["resident"], block), learned, scaled,
-                              max_iterations=iteration_limit, residual_weights=weights)
-            value = candidate.solution.cpu().numpy()[:, 0] / factor["scale"]
-            solve_s = perf_counter() - actual_started
-
-            reference_started = perf_counter()
-            authoritative = factor["authority"](rhs.copy())
-            gate = verify_original(factor["original"], rhs[:, None], value[:, None],
-                                   authoritative[:, None], protected_goals)
-            auxiliary_s = perf_counter() - reference_started
-            observations["attempts"][key].append(dict(
-                setup_s=setup_s, iterative_s=solve_s, independent_reference_validation_s=auxiliary_s,
-                learned_mechanism_readback_s=mechanism_check_s, initial_preconditioner_relative_delta=effect,
-                iterations=candidate.iterations, termination=candidate.reason, **gate))
-            fallback = None if gate["accepted"][0] else "ORIGINAL_OPERATOR_RESIDUAL_ENERGY_OR_GOAL_GATE"
-            if candidate.reason[0] != "target":
-                fallback = f"PCG_{candidate.reason[0]}"
-            return TrialSolution(value, "LEARNED_COARSE", candidate.iterations[0], fallback, effect)
+        trial = make_native_trial(
+            adopted, bound, dt, digest, basis, protected_goals, iteration_limit, observations["attempts"][key],
+        )
 
         qual_path = output / f"QUALIFICATION_G58_{dt}.json"
         put_receipt(qual_path, dict(

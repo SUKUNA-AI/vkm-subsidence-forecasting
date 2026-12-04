@@ -93,7 +93,7 @@ def dual_check(trace, scale):
 
 
 @torch.no_grad()
-def infer(model, operator, trace, row_scale, target_rows):
+def infer(model, operator, trace, row_scale, target_rows, *, basis_output=None, label=None):
     basis_started = perf_counter()
     blocks = []
     classical = []
@@ -113,6 +113,14 @@ def infer(model, operator, trace, row_scale, target_rows):
             rank=basis.shape[1], nnz=basis.nnz, gram_condition=gram.condition,
             gram_relative_defect=gram.factor_residual,
             physical_front_trace_rank=int(np.linalg.matrix_rank(port_values)))
+        if basis_output is not None:
+            if not label:
+                raise ValueError("An exact operator label is required to save a basis")
+            path = basis_output / f"{label}_{kind}_Z.npz"
+            if path.exists():
+                raise FileExistsError(path)
+            sparse.save_npz(path, basis)
+            evidence[kind]["basis"] = ref(path)
     return dict(results=evidence, setup_interim_s=perf_counter()-basis_started)
 
 
