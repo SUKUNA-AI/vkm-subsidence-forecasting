@@ -1,0 +1,2 @@
+# Preserve the exact qualified C++ input, including its terminal line ending.
+cudss_trial.cpp -text !eol whitespace=-blank-at-eof,cr-at-eol
