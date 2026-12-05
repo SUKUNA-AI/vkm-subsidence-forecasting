@@ -187,19 +187,27 @@ class SpectralSupportBank:
         sample_ids = [identifier for item in rows for identifier in item["sample_ids"]]
         if len(sample_ids) != len(set(sample_ids)) or len(sample_ids) != sum(item["count"] for item in rows):
             raise ValueError("Spectral sample IDs must be disjoint across the frozen splits")
+        operator_lineage = {}
         for item in rows:
             kind = item.get("source_kind")
             epoch = item.get("available_from_s")
+            lineage = item.get("lineage")
+            carrier = (kind, lineage)
+            if (not isinstance(lineage, str) or not lineage
+                    or operator_lineage.setdefault(item["operator"], carrier) != carrier):
+                raise ValueError("Spectral operators must have one declared carrier lineage")
             if kind == "native":
                 if (type(epoch) is not int or epoch >= recipe["origin_clock_s"]
                         or item["operator"].startswith("B24_")):
                     raise ValueError("Prepared native training operator is outside the pre-origin scope")
             elif kind != "manufactured" or epoch is not None:
                 raise ValueError("Spectral source provenance is not declared")
+        self.support_by_split = {}
 
     def samples(self, split, tier):
         results = []
         total = 0
+        support_rows = {}
         for item in self.manifest["splits"][split]:
             with np.load(checked(item["payload"]), allow_pickle=False) as data:
                 indices, indptr, values = (data[key] for key in ("indices", "indptr", "matrix_data"))
@@ -214,6 +222,8 @@ class SpectralSupportBank:
             digest = hashlib.sha256(rows.astype("<i8", copy=False).tobytes()).hexdigest()
             if digest != item["support_hash"]:
                 raise ValueError("Prepared spectral support differs from its address manifest")
+            carrier = (item["source_kind"], item["lineage"])
+            support_rows.setdefault(carrier, set()).update(rows.tolist())
             matrix = sparse.csr_matrix((values, indices, indptr), shape=(n, n))
             matrix.check_format(full_check=True)
             support = Support(matrix, rows, np.zeros((n, 3)), direction)
@@ -221,6 +231,12 @@ class SpectralSupportBank:
             total += item["count"]
         if total != self.recipe["tier_counts"][tier][split]:
             raise ValueError("Spectral split counts differ from the frozen recipe")
+        # train() materializes both splits before the first optimizer update.
+        # Compare actual addresses across durations, not just whole-support hashes.
+        other = self.support_by_split.get("dev" if split == "train" else "train", {})
+        if any(rows & other[carrier] for carrier, rows in support_rows.items() if carrier in other):
+            raise ValueError("Spectral row addresses overlap between train and development on one carrier")
+        self.support_by_split[split] = support_rows
         return results
 
 
