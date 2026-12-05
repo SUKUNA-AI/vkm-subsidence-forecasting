@@ -197,9 +197,19 @@ def worker(phase, program, output, cfg, paths):
 
 
 def spawn(phase, program, output, timeout):
-    argv = [sys.executable, "-B", __file__, phase, "--program", str(program), "--output", str(output)]
+    executable = sys.executable
+    environment = os.environ.copy()
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # A Windows venv launcher redirects to another process. Launch the
+        # pinned interpreter directly so the recorded marker and owned PID agree.
+        executable = str(Path(sys.base_prefix) / "python.exe")
+        runtime_site = str(Path(sys.prefix) / "Lib/site-packages")
+        configured = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = runtime_site if not configured else os.pathsep.join((runtime_site, configured))
+    argv = [executable, "-B", __file__, phase, "--program", str(program), "--output", str(output)]
     with (output / f"{phase}.log").open("xb") as log:
-        process = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        process = subprocess.Popen(argv, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:
             if phase == "second":
