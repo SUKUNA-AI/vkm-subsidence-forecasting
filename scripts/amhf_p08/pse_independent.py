@@ -18,6 +18,10 @@ from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
 from vkm_world.representations.world0.structured_pse import ResidentPSECarrier, UnifiedPhysicsPSE
 
 
+ORIGINAL_GATES = dict(relative_tolerance=1e-10, protected_tolerance=2e-12,
+                      goal_absolute_tolerance=1e-8, energy_relative_tolerance=1e-7)
+
+
 def compiled_graph_forward(model, resident, frames, r_c, batch_size, device):
     begin = perf_counter()
     packed = resident.pack(frames, r_c)
@@ -79,8 +83,7 @@ def evaluate_group(source, model, args, train_ids):
         coeff, times = compiled_graph_forward(model, resident, frames, rp, 16, args.device)
         latency[arm] = dict(seed_and_complement_s=seed_s, **times)
         model_arms[arm] = coeff
-    gates = dict(goal_rows=goals, protected_basis=decoder.protected, relative_tolerance=1e-10,
-                 protected_tolerance=2e-10, goal_absolute_tolerance=1e-8, energy_relative_tolerance=1e-7)
+    gates = dict(goal_rows=goals, protected_basis=decoder.protected, **ORIGINAL_GATES)
     history = []
     witness = {"rhs": rhs, "teacher": target, "global_seed": global_seed}
     for arm in (*paths, "global_only", "cold_jacobi"):
@@ -193,6 +196,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     result = dict(status="RUNNING", frozen_sha=args.freeze_sha, checkpoint_sha=sha(args.checkpoint),
                   independent_sha=args.independent_sha, actual_model_device=args.device, original_corrector_device="cpu",
+                  original_gates=ORIGINAL_GATES,
                   graph_setup_separately=True, native_or_field_data_opened=False, truth_generated_after_freeze=True,
                   unqualified_comparators={"P07": "Different field ABI and old 1D manufactured family",
                                            "G56": "No independently qualified fixed-basis binding for new 3D carriers"},

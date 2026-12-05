@@ -162,10 +162,13 @@ def main(argv=None):
         tally = dict(bound.tally)
         candidates = {}
 
-        native_goals = np.asarray(bound.model["goals"])
-        native_scale = np.asarray(bound.model["reduced_D"])
-        goal_map = sparse.csr_matrix((native_scale[native_goals], (np.arange(len(native_goals)), native_goals)),
-                                     shape=(len(native_goals), len(native_scale)))
+        native_goals = np.asarray(bound.model["goals"], dtype=np.float64)
+        primal_goal = bound.model["P"].T @ bound.model["raw_goals"]
+        if native_goals.shape != (len(bound.model["free"]), 2) or not np.allclose(
+            native_goals, np.asarray(primal_goal), rtol=2e-13, atol=1e-16,
+        ):
+            raise ValueError("Protected B23 goals must use the exact work-conjugate original carrier")
+        goal_map = sparse.csr_matrix(native_goals.T)
 
         def capture(carrier, make_frame, global_action, exact):
             def action(rhs, context):
