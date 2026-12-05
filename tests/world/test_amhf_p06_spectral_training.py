@@ -46,6 +46,7 @@ def test_prepared_bank_keeps_training_before_origin_and_split_ids_disjoint(tmp_p
         SpectralSupportBank(recipe, "cpu")
 
 
+@pytest.mark.gpu
 def test_spectral_protected_prefix_preserves_anchors_with_same_model_parameters():
     pytest.importorskip("physicsnemo")
     torch.manual_seed(61)
