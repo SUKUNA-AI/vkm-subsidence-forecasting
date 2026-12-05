@@ -226,7 +226,12 @@ class NativeCore:
 
     def affine_prefix(self, a, b, initial, *, device=None,
                       allocation_limit=15 * 2**30, device_reserve=2**30):
-        """Return detached states for prescribed time-major FP64 affine transforms."""
+        """Return detached states for prescribed time-major FP64 affine transforms.
+
+        CUDA uses grouped FP64 mantissas with a wider exponent. A computed state
+        outside the normal range or cancellation involving an out-of-range term
+        raises NativeCoreError (status 2). The caller can select the CPU reference.
+        """
         a = np.ascontiguousarray(_double_array(a))
         steps, lanes = self._dimensions(a, 2)
         b = self._real_block(b, a.shape)

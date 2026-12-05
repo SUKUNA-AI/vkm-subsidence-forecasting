@@ -556,6 +556,10 @@ int32_t amhf_affine_prefix(
             throw amhf::Unavailable("CUB segmented scan not compiled");
 #endif
         }
-        finite(std::span(states, count));
+        if (backend == AMHF_CPU_REFERENCE) {
+            finite(std::span(states, count));
+        } else if (std::any_of(states, states + count, [](double state) { return !std::isfinite(state); })) {
+            throw amhf::Unavailable("CUDA affine prefix exceeds the safe normal FP64 range; use CPU reference");
+        }
     });
 }

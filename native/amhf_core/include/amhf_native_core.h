@@ -103,7 +103,11 @@ AMHF_NATIVE_API int32_t amhf_schur_from_lower(
     double *reduced, uint64_t reduced_count, int32_t backend, int32_t device,
     uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
 /* Chronological affine scan of prescribed time x lane coefficients, with
- * explicit carry and full state readback. Identity/reset bits are retained. */
+ * explicit carry and full state readback. CUDA uses grouped FP64 mantissas
+ * with a wider exponent and requires normal finite computed states or zero.
+ * Leading identities retain the initial bits. CUDA reports unavailable for
+ * computed subnormal or out-of-range states and cancellation involving an
+ * out-of-range term; the serial CPU path remains available. */
 AMHF_NATIVE_API int32_t amhf_affine_prefix(
     int32_t steps, int32_t lanes, const double *a, const double *b, uint64_t coefficient_count,
     const double *initial, uint64_t initial_count, double *states, uint64_t state_count,

@@ -2,15 +2,71 @@
 
 #include <cub/device/device_segmented_scan.cuh>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <vector>
 
 namespace amhf {
 namespace {
 
+// Normalize the FP64 significand and keep the range of grouped products
+// separate from that of states returned through the FP64 host ABI.
+struct Scaled {
+    double fraction;
+    std::int64_t exponent;
+};
+
+__host__ __device__ Scaled normalized(double value, std::int64_t exponent = 0) {
+    int shift = 0;
+    const auto fraction = frexp(value, &shift);
+    return {fraction, fraction == 0. ? 0 : exponent + shift};
+}
+
+__host__ __device__ Scaled multiply(Scaled left, Scaled right) {
+    return normalized(left.fraction * right.fraction, left.exponent + right.exponent);
+}
+
+__host__ __device__ Scaled add(Scaled left, Scaled right) {
+    if (left.fraction == 0.) {
+        return right.fraction == 0. ? normalized(left.fraction + right.fraction) : right;
+    }
+    if (right.fraction == 0.) {
+        return left;
+    }
+    if (left.exponent < right.exponent) {
+        const auto smaller = left;
+        left = right;
+        right = smaller;
+    }
+    const auto gap = left.exponent - right.exponent;
+    // The aligned term cannot change the rounded FP64 significand at a larger gap.
+    if (gap > 54) {
+        return left;
+    }
+    const auto aligned = ldexp(right.fraction, -static_cast<int>(gap));
+    return normalized(left.fraction + aligned, left.exponent);
+}
+
+__host__ __device__ bool cancellation_of_out_of_range_terms(Scaled left, Scaled right) {
+    return left.fraction * right.fraction < 0. && (left.exponent > 1024 || right.exponent > 1024);
+}
+
+__device__ double checked_state(Scaled value) {
+    if (value.fraction == 0.) {
+        return value.fraction;
+    }
+    if (value.exponent < -1021 || value.exponent > 1024) {
+        // Detected on readback. Do not recover a later amplified state from a
+        // prefix whose normal FP64 representation was already lost.
+        return nan("");
+    }
+    return ldexp(value.fraction, static_cast<int>(value.exponent));
+}
+
 struct Affine {
-    double a, b;
+    Scaled a, b;
     std::int32_t active_step;
     bool reset;
+    bool unsafe_offset;
 };
 
 struct Compose {
@@ -21,7 +77,11 @@ struct Compose {
         if (left.active_step < 0 || right.reset) {
             return right;
         }
-        return {right.a * left.a, right.a * left.b + right.b, right.active_step, left.reset};
+        const auto carried = multiply(right.a, left.b);
+        const auto unsafe = left.unsafe_offset || right.unsafe_offset
+            || cancellation_of_out_of_range_terms(carried, right.b);
+        return {multiply(right.a, left.a), add(carried, right.b),
+                right.active_step, left.reset, unsafe};
     }
 };
 
@@ -32,8 +92,8 @@ __global__ void pack_affine(const double* a, const double* b, Affine* packed,
         const auto step = i / lanes;
         const auto lane = i % lanes;
         const auto active = a[i] != 1. || b[i] != 0.;
-        packed[lane * steps + step] = {a[i], b[i],
-            active ? static_cast<std::int32_t>(step) : -1, a[i] == 0.};
+        packed[lane * steps + step] = {normalized(a[i]), normalized(b[i]),
+            active ? static_cast<std::int32_t>(step) : -1, a[i] == 0., false};
     }
 }
 
@@ -50,7 +110,12 @@ __global__ void unpack_prefix(const Affine* prefix, const double* initial, doubl
         } else {
             // Read the same prefix at identity steps to preserve state and signed zero exactly.
             const auto update = segment[active];
-            states[i] = update.reset ? update.b : update.a * initial[lane] + update.b;
+            const auto term = update.reset ? Scaled{0., 0} : multiply(update.a, normalized(initial[lane]));
+            if (update.unsafe_offset || cancellation_of_out_of_range_terms(term, update.b)) {
+                states[i] = nan("");
+            } else {
+                states[i] = checked_state(update.reset ? update.b : add(term, update.b));
+            }
         }
     }
 }

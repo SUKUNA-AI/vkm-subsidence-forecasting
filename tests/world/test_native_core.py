@@ -173,5 +173,35 @@ def test_native_affine_prefix_preserves_chronology_and_restart(core, device):
     after, _ = core.affine_prefix(a[2:], b[2:], before[-1], device=device)
     np.testing.assert_array_equal(after.view(np.uint64), expected[2:].view(np.uint64))
 
-    with pytest.raises(NativeCoreError, match="finite"):
+    with pytest.raises(NativeCoreError, match="finite|normal FP64"):
         core.affine_prefix(np.full((2, 1), 1e308), np.zeros((2, 1)), np.ones(1), device=device)
+
+
+def test_native_affine_prefix_does_not_narrow_product_range(core, device):
+    a = np.array([[1e-200, 1e200], [1e-200, 1e200]])
+    b = np.zeros_like(a)
+    initial = np.array([1e300, 1e-300])
+    states, _ = core.affine_prefix(a, b, initial, device=device)
+    np.testing.assert_allclose(states, np.array([[1e100, 1e-100], [1e-100, 1e100]]),
+                               rtol=2e-15, atol=0.)
+
+    a = np.array([[1e-200], [1e-200], [1e200]])
+    b = np.zeros_like(a)
+    initial = np.ones(1)
+    if device is None:
+        states, _ = core.affine_prefix(a, b, initial)
+        np.testing.assert_array_equal(states[:, 0], np.array([1e-200, 0., 0.]))
+    else:
+        with pytest.raises(NativeCoreError, match="normal FP64") as unsupported:
+            core.affine_prefix(a, b, initial, device=device)
+        assert unsupported.value.status == 2
+
+    a = np.full((2, 1), 1e200)
+    b = np.array([[-1e200], [1.]])
+    if device is None:
+        states, _ = core.affine_prefix(a, b, initial)
+        np.testing.assert_array_equal(states[:, 0], np.array([0., 1.]))
+    else:
+        with pytest.raises(NativeCoreError, match="normal FP64") as unsupported:
+            core.affine_prefix(a, b, initial, device=device)
+        assert unsupported.value.status == 2
