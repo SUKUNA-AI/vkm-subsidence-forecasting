@@ -5,6 +5,17 @@
 #include <cmath>
 #include <vector>
 
+#ifdef AMHF_NATIVE_HAS_TORCH
+#include "torch_resident.hpp"
+
+#include <ATen/ops/all.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#include <ATen/ops/isfinite.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
+
 namespace amhf {
 namespace {
 
@@ -92,8 +103,11 @@ __global__ void pack_affine(const double* a, const double* b, Affine* packed,
         const auto step = i / lanes;
         const auto lane = i % lanes;
         const auto active = a[i] != 1. || b[i] != 0.;
-        packed[lane * steps + step] = {normalized(a[i]), normalized(b[i]),
-            active ? static_cast<std::int32_t>(step) : -1, a[i] == 0., false};
+        const bool invalid = !isfinite(a[i]) || !isfinite(b[i]);
+        packed[lane * steps + step] = invalid
+            ? Affine{{0., 0}, {0., 0}, static_cast<std::int32_t>(step), false, true}
+            : Affine{normalized(a[i]), normalized(b[i]),
+                     active ? static_cast<std::int32_t>(step) : -1, a[i] == 0., false};
     }
 }
 
@@ -105,7 +119,9 @@ __global__ void unpack_prefix(const Affine* prefix, const double* initial, doubl
         const auto lane = i % lanes;
         const auto* segment = prefix + lane * steps;
         const auto active = segment[step].active_step;
-        if (active < 0) {
+        if (!isfinite(initial[lane])) {
+            states[i] = nan("");
+        } else if (active < 0) {
             states[i] = initial[lane];
         } else {
             // Read the same prefix at identity steps to preserve state and signed zero exactly.
@@ -119,6 +135,38 @@ __global__ void unpack_prefix(const Affine* prefix, const double* initial, doubl
         }
     }
 }
+
+cudaError_t scan_affine(void* storage, std::size_t& bytes, Affine* packed, const std::int64_t* offsets,
+                        std::size_t lanes, cudaStream_t stream) {
+    return cub::DeviceSegmentedScan::InclusiveSegmentedScan(
+        storage, bytes, packed, packed, offsets, offsets + 1, lanes, Compose{}, stream);
+}
+
+constexpr int scan_threads = 128;
+
+unsigned scan_blocks(std::size_t items) {
+    return static_cast<unsigned>(std::min<std::size_t>(65535, (items + scan_threads - 1) / scan_threads));
+}
+
+void launch_affine(const double* a, const double* b, const double* initial, double* states,
+                   Affine* packed, const std::int64_t* offsets, void* scratch, std::size_t bytes,
+                   std::size_t steps, std::size_t lanes, cudaStream_t stream) {
+    const auto blocks = scan_blocks(steps * lanes);
+    pack_affine<<<blocks, scan_threads, 0, stream>>>(a, b, packed, steps, lanes);
+    cuda_check(cudaPeekAtLastError(), "pack lane-major affine transforms");
+    cuda_check(scan_affine(scratch, bytes, packed, offsets, lanes, stream),
+               "compose chronological affine transforms using CUB");
+    unpack_prefix<<<blocks, scan_threads, 0, stream>>>(packed, initial, states, steps, lanes);
+    cuda_check(cudaPeekAtLastError(), "unpack chronological affine states");
+}
+
+#ifdef AMHF_NATIVE_HAS_TORCH
+__global__ void affine_offsets(std::int64_t* offsets, std::int64_t lanes, std::int64_t steps) {
+    for (std::int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i <= lanes; i += blockDim.x * gridDim.x) {
+        offsets[i] = i * steps;
+    }
+}
+#endif
 
 }  // namespace
 
@@ -139,22 +187,47 @@ double cuda_affine_prefix(const double* a, const double* b, const double* initia
     }
     const auto* d_offsets = run.upload(offset_buffer, offsets.data(), offsets.size());
     std::size_t scratch_bytes = 0;
-    const auto scan = [&](void* storage) {
-        return cub::DeviceSegmentedScan::InclusiveSegmentedScan(
-            storage, scratch_bytes, packed, packed, d_offsets, d_offsets + 1, lanes,
-            Compose{}, run.stream());
-    };
-    cuda_check(scan(nullptr), "query CUB segmented affine scan storage");
+    cuda_check(scan_affine(nullptr, scratch_bytes, packed, d_offsets, lanes, run.stream()),
+               "query CUB segmented affine scan storage");
     auto* storage = run.allocate<unsigned char>(scratch, scratch_bytes);
 
-    constexpr int threads = 128;
-    const auto blocks = static_cast<unsigned>(std::min<std::size_t>(65535, (count + threads - 1) / threads));
     run.begin();
-    pack_affine<<<blocks, threads, 0, run.stream()>>>(d_a, d_b, packed, steps, lanes);
-    cuda_check(cudaPeekAtLastError(), "pack lane-major affine transforms");
-    cuda_check(scan(storage), "compose chronological affine transforms using CUB");
-    unpack_prefix<<<blocks, threads, 0, run.stream()>>>(packed, d_initial, d_states, steps, lanes);
+    launch_affine(d_a, d_b, d_initial, d_states, packed, d_offsets, storage,
+                  scratch_bytes, steps, lanes, run.stream());
     return run.complete(d_states, states, count);
 }
+
+#ifdef AMHF_NATIVE_HAS_TORCH
+std::tuple<at::Tensor, at::Tensor> affine_resident_cuda(
+        const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial) {
+    check_affine(a, b, initial);
+    const c10::cuda::CUDAGuard guard(a.device());
+    const auto steps = a.size(0);
+    const auto lanes = a.size(1);
+    const auto stream = c10::cuda::getCurrentCUDAStream(a.get_device()).stream();
+    TORCH_CHECK(a.numel() <= std::numeric_limits<std::int64_t>::max() / sizeof(Affine),
+                "AMHF affine temporary storage length overflow");
+    const auto byte_options = a.options().dtype(at::kByte);
+    const auto packed_bytes = static_cast<std::int64_t>(a.numel() * sizeof(Affine));
+    auto packed_tensor = at::empty({packed_bytes}, byte_options);
+    auto* packed = reinterpret_cast<Affine*>(packed_tensor.mutable_data_ptr<std::uint8_t>());
+    auto offset_tensor = at::empty({lanes + 1}, a.options().dtype(at::kLong));
+    auto* offsets = offset_tensor.mutable_data_ptr<std::int64_t>();
+    std::size_t scratch_bytes = 0;
+    cuda_check(scan_affine(nullptr, scratch_bytes, packed, offsets, lanes, stream),
+               "query resident CUB segmented affine storage");
+    TORCH_CHECK(scratch_bytes <= static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()),
+                "AMHF affine scan CUB storage length overflow");
+    auto scratch = at::empty({static_cast<std::int64_t>(std::max<std::size_t>(1, scratch_bytes))}, byte_options);
+    auto result = at::empty_like(a);
+    record_resident_inputs(a.device(), {a, b, initial});
+    affine_offsets<<<scan_blocks(lanes + 1), scan_threads, 0, stream>>>(offsets, lanes, steps);
+    cuda_check(cudaPeekAtLastError(), "build resident affine segment offsets");
+    launch_affine(a.const_data_ptr<double>(), b.const_data_ptr<double>(), initial.const_data_ptr<double>(),
+                  result.mutable_data_ptr<double>(), packed, offsets, scratch.mutable_data_ptr<std::uint8_t>(),
+                  scratch_bytes, steps, lanes, stream);
+    return {result, at::all(at::isfinite(result))};
+}
+#endif
 
 }  // namespace amhf

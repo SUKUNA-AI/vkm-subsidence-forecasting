@@ -9,8 +9,15 @@ namespace amhf {
 void resident_fp64(const at::Tensor& tensor, const at::Tensor& anchor);
 void check_be(const at::Tensor& old, const at::Tensor& drive, const at::Tensor& ratios);
 
+void check_affine(const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial);
+
 void check_work(const at::Tensor& elastic, const at::Tensor& stiffness, const at::Tensor& u0,
                 const at::Tensor& u1, const at::Tensor& q0, const at::Tensor& q1, const at::Tensor& ratios);
+
+#ifdef AMHF_NATIVE_HAS_CUB_SCAN
+std::tuple<at::Tensor, at::Tensor> affine_resident_cuda(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&);
+#endif
 
 #ifdef AMHF_NATIVE_HAS_CUDA
 void record_resident_inputs(const c10::Device& device, std::initializer_list<at::Tensor> inputs);

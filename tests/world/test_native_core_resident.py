@@ -134,3 +134,41 @@ def test_resident_cuda_current_stream_and_input_allocator_lifetime(device):
     np.testing.assert_array_equal(csr_result.cpu().numpy(), csr @ ref)
     np.testing.assert_array_equal(be_result.cpu().numpy().reshape(-1), np.arange(4096, dtype=np.float64))
     assert scratch.shape == be_result.shape
+
+def test_resident_ordered_affine_status_and_extreme_ranges(device):
+    if not hasattr(torch.ops.amhf_native, "affine_prefix"):
+        pytest.skip("This optional native library did not register the resident affine ABI")
+    a = block([[1e-200, 1e200], [1e-200, 1e200]], device)
+    b = torch.zeros_like(a)
+    initial = block([1e300, 1e-300], device)
+    op = torch.ops.amhf_native.affine_prefix.default
+    y, ok = op(a, b, initial)
+    assert ok.device == y.device and ok.dtype == torch.bool and bool(ok)
+    torch.testing.assert_close(y, block([[1e100, 1e-100], [1e-100, 1e100]], device), rtol=2e-15, atol=0.)
+    assert set(torch.library.opcheck(op, (a, b, initial)).values()) == {"SUCCESS"}
+
+    a = block([[1.], [.5], [0.], [1.]], device)
+    b = block([[0.], [1.], [-0.], [0.]], device)
+    initial = block([-0.], device)
+    whole, valid = op(a, b, initial)
+    np.testing.assert_array_equal(whole.cpu().numpy()[:, 0].view(np.uint64),
+                                  np.array([-0., 1., -0., -0.]).view(np.uint64))
+    prefix, prefix_valid = op(a[:2], b[:2], initial)
+    suffix, suffix_valid = op(a[2:], b[2:], prefix[-1])
+    assert bool(valid & prefix_valid & suffix_valid)
+    np.testing.assert_array_equal(suffix.cpu().numpy().view(np.uint64),
+                                  whole[2:].cpu().numpy().view(np.uint64))
+    bad = a.clone()
+    bad[1, 0] = float("nan")
+    assert not bool(op(bad, b, initial)[1])
+    with pytest.raises(RuntimeError, match="autograd"):
+        op(a.clone().requires_grad_(), b, initial)
+
+    a = block([[1e-200], [1e-200], [1e200]], device)
+    b = torch.zeros_like(a)
+    y, ok = op(a, b, block([1.], device))
+    if device == "cuda":
+        assert not bool(ok) and torch.isnan(y[1, 0])
+    else:
+        assert bool(ok)
+        torch.testing.assert_close(y, block([[1e-200], [0.], [0.]], device), rtol=2e-15, atol=0.)

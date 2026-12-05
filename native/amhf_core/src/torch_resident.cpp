@@ -1,4 +1,5 @@
 #include "torch_resident.hpp"
+#include "amhf_native_core.h"
 #include "trial_primitives.hpp"
 
 #include <ATen/Parallel.h>
@@ -45,6 +46,18 @@ void check_be(const at::Tensor& old, const at::Tensor& drive, const at::Tensor& 
                 "AMHF physical BE trial does not accept autograd operands");
 }
 
+void check_affine(const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial) {
+    for (const auto& t : {a, b, initial}) {
+        resident_fp64(t, a);
+        TORCH_CHECK(!t.requires_grad(), "AMHF physical affine scan does not accept autograd operands");
+    }
+    constexpr auto capacity = std::numeric_limits<std::int32_t>::max();
+    TORCH_CHECK(a.dim() == 2 && a.size(0) > 0 && a.size(0) <= capacity
+                && a.size(1) > 0 && a.size(1) <= capacity && b.sizes() == a.sizes()
+                && initial.dim() == 1 && initial.size(0) == a.size(1),
+                "AMHF affine scan requires [steps, lanes] and a matching carry in signed int32 range");
+}
+
 void check_work(const at::Tensor& elastic, const at::Tensor& stiffness, const at::Tensor& u0,
                 const at::Tensor& u1, const at::Tensor& q0, const at::Tensor& q1, const at::Tensor& ratios) {
     check_be(q0, u1, ratios);
@@ -60,6 +73,21 @@ void check_work(const at::Tensor& elastic, const at::Tensor& stiffness, const at
 }
 
 namespace {
+
+std::tuple<at::Tensor, at::Tensor> affine_resident_cpu(
+        const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial) {
+    check_affine(a, b, initial);
+    auto result = at::empty_like(a);
+    double elapsed{};
+    const auto status = amhf_affine_prefix(static_cast<std::int32_t>(a.size(0)),
+        static_cast<std::int32_t>(a.size(1)), a.const_data_ptr<double>(), b.const_data_ptr<double>(),
+        a.numel(), initial.const_data_ptr<double>(), initial.numel(), result.mutable_data_ptr<double>(),
+        result.numel(), AMHF_CPU_REFERENCE, 0, 0, 0, &elapsed);
+    if (status != 0) {
+        result = at::full_like(result, std::numeric_limits<double>::quiet_NaN());
+    }
+    return {result, at::all(at::isfinite(result))};
+}
 
 at::Tensor work_resident_cpu(const at::Tensor& elastic, const at::Tensor& stiffness, const at::Tensor& u0,
                              const at::Tensor& u1, const at::Tensor& q0, const at::Tensor& q1,
@@ -193,6 +221,7 @@ TORCH_LIBRARY(amhf_native, m) {
           "Tensor q0, Tensor q1, Tensor ratios) -> Tensor");
     m.def("schur_affine(Tensor lower, Tensor coupling, Tensor retained, Tensor interior_rhs, "
           "Tensor port_rhs) -> (Tensor, Tensor)");
+    m.def("affine_prefix(Tensor a, Tensor b, Tensor initial) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(amhf_native, CPU, m) {
@@ -200,6 +229,7 @@ TORCH_LIBRARY_IMPL(amhf_native, CPU, m) {
     m.impl("be_trial", be_resident_cpu);
     m.impl("maxwell_work", work_resident_cpu);
     m.impl("schur_affine", schur_affine);
+    m.impl("affine_prefix", affine_resident_cpu);
 }
 
 #ifdef AMHF_NATIVE_HAS_CUDA
@@ -208,6 +238,9 @@ TORCH_LIBRARY_IMPL(amhf_native, CUDA, m) {
     m.impl("be_trial", be_resident_cuda);
     m.impl("maxwell_work", work_resident_cuda);
     m.impl("schur_affine", schur_affine);
+#ifdef AMHF_NATIVE_HAS_CUB_SCAN
+    m.impl("affine_prefix", affine_resident_cuda);
+#endif
 }
 #endif
 

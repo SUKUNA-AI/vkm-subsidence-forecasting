@@ -398,6 +398,11 @@ def load_resident_ops(library):
         def fake_schur_affine(lower, coupling, retained, interior_rhs, port_rhs):
             return retained.new_empty(retained.shape), port_rhs.new_empty(port_rhs.shape)
 
+        if hasattr(torch.ops.amhf_native, "affine_prefix"):
+            @torch.library.register_fake("amhf_native::affine_prefix")
+            def fake_affine_prefix(a, b, initial):
+                return a.new_empty(a.shape), a.new_empty((), dtype=torch.bool)
+
         def setup_csr(ctx, inputs, output):
             crow, column, values, rhs, adjoint_crow, adjoint_column, adjoint_values = inputs
             if rhs.requires_grad:
