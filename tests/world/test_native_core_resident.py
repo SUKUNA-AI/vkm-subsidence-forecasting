@@ -8,6 +8,8 @@ from scipy.linalg import solve_triangular
 
 from vkm_world.representations.world0.native_core import ResidentCSR, load_resident_ops
 
+pytestmark = pytest.mark.native_source
+
 torch = pytest.importorskip("torch")
 
 
