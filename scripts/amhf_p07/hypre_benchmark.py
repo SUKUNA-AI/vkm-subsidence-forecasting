@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -203,17 +204,22 @@ def bridge_report(path, log):
         elif mode == "grid":
             result["grid_sizes"] = list(map(int, f))
         elif mode == "probe":
+            symmetry, work_u, work_v, additivity, zero = (
+                number if math.isfinite(number) else None for number in map(float, f[1:6])
+            )
             result["action_probes"].append(dict(
-                probe=int(f[0]), scaled_symmetry_defect=float(f[1]), work_u=float(f[2]),
-                work_v=float(f[3]), additivity_defect=float(f[4]), zero_norm=float(f[5]),
+                probe=int(f[0]), scaled_symmetry_defect=symmetry, work_u=work_u,
+                work_v=work_v, additivity_defect=additivity, zero_norm=zero,
                 dirty_start_replay_identical=bool(int(f[6]))))
         elif mode == "qualification":
             result.update(preconditioner_probe_pass=bool(int(f[0])), qualification_s=float(f[1]))
         elif mode == "pcg_setup":
             result["pcg_setup_s"] = float(f[0])
         elif mode == "rhs":
+            residual = float(f[4])
             result["rhs"].append(dict(index=int(f[0]), iterations=int(f[1]), converged=bool(int(f[2])),
-                                      hypre_error=int(f[3]), working_relative_residual=float(f[4]),
+                                      hypre_error=int(f[3]),
+                                      working_relative_residual=residual if math.isfinite(residual) else None,
                                       solve_s=float(f[5]), resident_s=float(f[6])))
         elif mode == "terminal":
             result.update(bridge_wall_s=float(f[0]), peak_rss_kib=int(f[1]))
@@ -325,7 +331,8 @@ def run_operator(record, args, folder, repeats, binding):
             stats = bridge["rhs"][repeat * index.size + j]
             if stats["index"] != repeat * index.size + j:
                 raise ValueError("Bridge RHS order changed")
-            admitted = gate_row["accepted"] and stats["converged"] and stats["hypre_error"] == 0
+            admitted = (gate_row["accepted"] and stats["converged"] and stats["hypre_error"] == 0
+                        and stats["working_relative_residual"] is not None)
             if not admitted:
                 rejected.append(j)
             cases.append({**stats, "source_index": int(source_index), "repeat": repeat,
@@ -418,13 +425,22 @@ def main():
         temporary.replace(receipt)
 
     save()
-    for number, record in enumerate(pack["operators"]):
-        row = run_operator(record, args, args.output / f"operator_{number:02d}", args.repeats, binding)
-        result["operators"].append(row)
+    try:
+        for number, record in enumerate(pack["operators"]):
+            row = run_operator(record, args, args.output / f"operator_{number:02d}", args.repeats, binding)
+            result["operators"].append(row)
+            save()
+            print(f"{row['id']} {row['status']}", flush=True)
+        if not result["operators"]:
+            raise ValueError("No operator results from the comparison pack")
+    except Exception as error:
+        result.update(status="FAIL", reason=f"{type(error).__name__}: {error}")
         save()
-        print(f"{row['id']} {row['status']}", flush=True)
-    if not result["operators"]:
-        raise ValueError("No operator results from the comparison pack")
+        raise
+    except KeyboardInterrupt:
+        result.update(status="INTERRUPTED", reason="KeyboardInterrupt")
+        save()
+        raise
     result["status"] = ("SCOPED_PASS" if all(row["status"] == "SCOPED_PASS"
                                              for row in result["operators"])
                         else "HOLD_EXACT_FALLBACK")
