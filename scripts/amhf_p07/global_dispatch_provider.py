@@ -111,6 +111,7 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
             "cost_seconds": [item["seconds"] for item in choice],
             "baseline": source["direct"], "solve": source["result"], "basis": source["basis"],
             "setup_includes_measured_spectral_basis": True,
+            "runtime_is_solver_lower_bound": any("gate_seconds" not in item for item in choice),
         }
         candidates[dt] = []
         if not choice or observations["global"][key]["held_or_unqualified"]:
@@ -120,8 +121,13 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
         capabilities[dt] = Capability(
             digest, "SPD", "PCG", "native Cholesky and pinned global original gates", None
         )
-        choice_times = [item["seconds"] for item in choice]
+        choice_times = [item["seconds"] + item.get("gate_seconds", 0.0) for item in choice]
         warm = float(np.quantile(choice_times, 0.95))
+        if observations["global"][key]["runtime_is_solver_lower_bound"]:
+            if min(choice_times) <= direct[dt].upper():
+                observations["global"][key]["cost_disposition"] = "HOLD_INCOMPLETE_TOTAL_COST"
+                continue
+            observations["global"][key]["cost_disposition"] = "DIRECT_BEATS_OPTIMISTIC_GLOBAL_LOWER_BOUND"
         cost = Cost(
             measured["spectral_s"] + measured["protected_and_modes_s"] + measured["factor_open_s"],
             warm, warm - median(choice_times), remaining, False, len(choice_times) >= 3,
