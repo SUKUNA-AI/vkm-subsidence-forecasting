@@ -29,10 +29,16 @@ def original_pair(adopted, bound, fields, begin, folder, cfg, paths):
     from native_binding import matrix_digest
     from native_hook import LinearCandidate, advance_bound
     from run_scoped_r0 import audit_step
+    from vkm_world.representations.world0.batched_native_pcg import solve as solve_resident_pcg
     from vkm_world.representations.world0.correction_contract import guarded_correction
     from vkm_world.representations.world0.native_core import ResidentCSR, load_resident_ops
 
     torch.set_num_threads(cfg["threads"])
+    device = cfg.get("device", "cpu")
+    if device == "cuda":
+        capacity = int(os.environ["P08_DEVICE_CAP_BYTES"])
+        total = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(capacity / total, 1.0))
     load_resident_ops(paths["dll"])
     end = begin + cfg["step_s"]
     durations = cfg["step_s"], cfg["step_s"] // 2
@@ -79,17 +85,18 @@ def original_pair(adopted, bound, fields, begin, folder, cfg, paths):
             diag = np.asarray(tangent.diagonal(), dtype=np.float64)
             require(np.all(diag > 0) and np.isfinite(diag).all(), "Invalid original Jacobi scale")
             scale = np.reciprocal(np.sqrt(diag))
-            compiled = ResidentCSR.from_scipy(tangent, device="cpu")
-            resident_cache[context.dt_s] = compiled, scale
+            compiled = ResidentCSR.from_scipy(tangent, device=device)
+            scale_device = torch.as_tensor(scale, device=device).unsqueeze(1)
+            resident_cache[context.dt_s] = compiled, scale, scale_device
             setup[str(context.dt_s)] = time.perf_counter() - setup_start
-        compiled, scale = resident_cache[context.dt_s]
+        compiled, scale, scale_device = resident_cache[context.dt_s]
         actions, action_seconds = 0, 0.0
         parity_start = time.perf_counter()
-        observed = np.asarray(compiled.apply(torch.from_numpy(rhs)).numpy())
+        observed = compiled.apply(torch.as_tensor(rhs, device=device)).cpu().numpy()
         expected_action = tangent @ rhs
         defect = float(np.linalg.norm(observed - expected_action) / max(
             np.finfo(np.float64).tiny, np.linalg.norm(expected_action)))
-        row["cpu_vendor_original_csr_parity"] = defect
+        row["resident_original_csr_parity"] = defect
         row["parity_s"] = time.perf_counter() - parity_start
         require(defect <= cfg["sparse_parity_relative_tolerance"], "Original CSR parity failed")
 
@@ -102,6 +109,25 @@ def original_pair(adopted, bound, fields, begin, folder, cfg, paths):
             return result
 
         def solve_iteratively(load, initial_value):
+            if device == "cuda":
+                def device_action(y):
+                    nonlocal actions, action_seconds
+                    called = time.perf_counter()
+                    result = scale_device * compiled.apply(scale_device * y)
+                    action_seconds += time.perf_counter() - called
+                    actions += 1
+                    return result
+
+                device_rhs = scale_device * torch.as_tensor(load[:, None], device=device)
+                result = solve_resident_pcg(
+                    device_action, lambda value: value, device_rhs, tolerance=cfg["inner_rtol"],
+                    max_iterations=cfg["iterations"], check_every=16, resident_optimized=True,
+                )
+                row["torch_pcg_status"] = result.reason[0]
+                row["congruent_true_relative_residual"] = result.scaled_true_relative_residual[0]
+                row["iterations"] = result.iterations[0]
+                row["gpu_vector_transfer_scope"] = "One RHS H2D and final correction D2H inside PCG"
+                return (scale_device * result.solution).cpu().numpy().ravel()
             operator = LinearOperator(tangent.shape, matvec=action, dtype=np.float64)
             value, status = cg(operator, scale * load, x0=initial_value / scale,
                                maxiter=cfg["iterations"], rtol=cfg["inner_rtol"], atol=0.)
@@ -111,6 +137,7 @@ def original_pair(adopted, bound, fields, begin, folder, cfg, paths):
         solution = guarded_correction(tangent, rhs, None, None, iterative_solve=solve_iteratively)
         attempted = solution.iterative
         row.update(attempted_route=attempted.route, resident_actions=actions, resident_action_s=action_seconds,
+                   resident_action_clock="cuda_enqueue_only" if device == "cuda" else "synchronous_cpu",
                    inner_total_s=solution.seconds, iterative_error=attempted.error,
                    iterative_assessment=(asdict(attempted.assessment) if attempted.assessment else None),
                    linear_selected=(solution.selected.route if solution.selected else "FULL_EXACT_FALLBACK"),
@@ -145,7 +172,7 @@ def original_pair(adopted, bound, fields, begin, folder, cfg, paths):
         "original_tally": bound.tally, "original_guard_status": step["status"],
         "exact_field_equality_count": sum(selected[name] == value for name, value in
                                           bound.engine.fields_sha(reference).items()),
-        "original_matrix_sha256": expected, "native_backend_device": "cpu",
+        "original_matrix_sha256": expected, "native_backend_device": device,
         "pair_error_m": step["time_pair_difference_m"], "reference_dispatch": reference_receipt,
         "resident_dispatch": receipt, "substeps": details, "physical_comparison": comparisons[0],
         "original_factor_reopen_s": factor_open_s, "resident_setup_s_by_dt": setup,
@@ -235,7 +262,7 @@ def spawn(phase, program, output, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("run", "first", "second"))
+    parser.add_argument("phase", choices=("run", "first", "second", "pair"))
     parser.add_argument("--program", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -249,11 +276,29 @@ def main():
             and Path(cfg["authorized_output_root"]).resolve() in output.parents
             and cfg["step_s"] == 3524220 and 1 <= cfg["threads"] <= 2,
             "P08 resident run must bind the current grant and fixed B23 outputs/clock")
+    device = cfg.get("device", "cpu")
+    require(device in ("cpu", "cuda"), "Only the published CPU and leased CUDA bindings are supported")
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     imports(cfg["threads"])
+    if device == "cuda":
+        require(args.phase == "pair" and os.environ.get("P08_DEVICE_CAP_BYTES")
+                and os.environ.get("P08_STOP_FILE"),
+                "The CUDA trial must run inside the single P08 GPU lease")
+        if visible is None:
+            del os.environ["CUDA_VISIBLE_DEVICES"]
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = visible
     if "site_fallback" in cfg:
         # An existing isolated Torch runtime may need the host PyArrow wheel
         # for the native source reader. The isolated packages stay first.
         sys.path.append(str(Path(cfg["site_fallback"]).resolve(strict=True)))
+    if args.phase == "pair":
+        output.mkdir()
+        adopted, bound, fields, origin, calendar = bind_native(paths, program, cfg)
+        _, record = original_pair(adopted, bound, fields, origin["clock_s"], output / "pair", cfg, paths)
+        require(pin(bound.store / "checkpoint.json") == calendar, "Detached trial changed the accepted calendar")
+        write(output / "RESULT.json", dict(status="READY_FOR_REVIEW", program=pin(program), pair=record))
+        return
     if args.phase != "run":
         worker(args.phase, program, output, cfg, paths)
         return
