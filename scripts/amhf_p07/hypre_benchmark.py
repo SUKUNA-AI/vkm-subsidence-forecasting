@@ -215,6 +215,12 @@ def bridge_report(path, log):
             result.update(preconditioner_probe_pass=bool(int(f[0])), qualification_s=float(f[1]))
         elif mode == "pcg_setup":
             result["pcg_setup_s"] = float(f[0])
+        elif mode == "device":
+            result["cuda"] = {"name": f[0], "compute_capability": [int(f[1]), int(f[2])],
+                              "upload_s": float(f[3]), "free_bytes_before": int(f[4]),
+                              "free_bytes_after_upload": int(f[5]), "free_bytes_after_setup": int(f[6])}
+        elif mode == "device_finish":
+            result["cuda"]["free_bytes_after_solve"] = int(f[0])
         elif mode == "rhs":
             residual = float(f[4])
             result["rhs"].append(dict(index=int(f[0]), iterations=int(f[1]), converged=bool(int(f[2])),
@@ -239,10 +245,13 @@ def bridge_report(path, log):
         result["operator_complexity"] = sum(level_nnz.values()) / result["nnz"]
     actual_relax = re.search(r"Type 0=Jac,.*?:\s+(\d+)\s+(\d+)\s+(\d+)", log)
     actual_threads = re.search(r"Num OpenMP threads\s*=\s*(\d+)", log)
-    if not actual_relax or not actual_threads or int(actual_threads[1]) not in (1, 2):
+    if "cuda" in result:
+        if not actual_relax or "Execution policy = Device" not in log:
+            raise ValueError("hypre did not record its native device configuration")
+    elif not actual_relax or not actual_threads or int(actual_threads[1]) not in (1, 2):
         raise ValueError("Missing or unsupported host smoother configuration in hypre log")
     result["actual_relax_down_up_coarse"] = list(map(int, actual_relax.groups()))
-    result["actual_openmp_threads"] = int(actual_threads[1])
+    result["actual_openmp_threads"] = int(actual_threads[1]) if actual_threads else None
     return result
 
 
@@ -311,6 +320,8 @@ def run_operator(record, args, folder, repeats, binding):
                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout_s)
     subprocess_wall = perf_counter() - begin
     bridge = bridge_report(stats_path, log_path.read_text(encoding="utf-8", errors="replace"))
+    if ("cuda" in bridge) != args.cuda:
+        raise ValueError("Measured bridge device differs from declared route")
     begin = perf_counter()
     cases = []
     guard_batches = []
@@ -384,6 +395,7 @@ def main():
     parser.add_argument("--bridge", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--wsl", help="Existing distro name when the bridge must run in WSL")
+    parser.add_argument("--cuda", action="store_true", help="Require a native CUDA-enabled bridge")
     parser.add_argument("--threads", type=int, default=2, choices=(1, 2))
     parser.add_argument("--native-dof-binding", type=Path,
                         help="Enable nodal AMG from a checked adopted B23 free/constraint map")
@@ -398,6 +410,8 @@ def main():
         parser.error("RHS limit must be nonnegative and max iterations positive")
     if bool(args.native_dof_binding) != bool(args.native_dof_binding_sha256):
         parser.error("A native DOF binding requires its expected SHA-256")
+    if args.cuda and args.native_dof_binding:
+        parser.error("The qualified CUDA preset is scalar and does not import nodal functions")
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     pack_path = bind({"path": args.pack, "sha256": args.pack_sha256})
@@ -409,12 +423,15 @@ def main():
                        "sha256": args.native_dof_binding_sha256.lower()}
         binding = json.loads(bind(binding_ref).read_text(encoding="utf-8-sig"))
     args.output.mkdir()
+    preset = {**PRESET, "dof_mode": "hash-bound native XYZ nodal" if binding else PRESET["dof_mode"]}
+    if args.cuda:
+        preset.update(execution="CUDA FP64", coarsen_type=8, relax_type=18, coarse_relax_type=18)
     result = {
         "schema": "amhf.p07.hypre-native-comparison/1", "status": "RUNNING",
         "source_pack": {"path": str(pack_path.resolve()), "sha256": args.pack_sha256.lower()},
         "bridge_sha256": digest(args.bridge), "threads": args.threads,
         "repeats": args.repeats, "max_iterations": args.max_iterations, "gates": GATES,
-        "preset": {**PRESET, "dof_mode": "hash-bound native XYZ nodal" if binding else PRESET["dof_mode"]},
+        "preset": preset,
         "native_dof_binding": binding_ref, "operators": [],
     }
     receipt = args.output / "RESULT.json"

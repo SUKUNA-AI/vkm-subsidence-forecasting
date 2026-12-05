@@ -22,7 +22,20 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <sys/resource.h>
+#endif
+
+#ifdef AMHF_HYPRE_CUDA
+#include <cuda_runtime_api.h>
+#ifndef HYPRE_USING_CUDA
+#error The isolated device bridge requires the CUDA-enabled hypre build.
+#endif
+#endif
 
 namespace {
 static_assert(std::endian::native == std::endian::little);
@@ -34,6 +47,15 @@ constexpr MPI_Comm comm = 0;
 constexpr double tolerance = 1e-12;
 constexpr int sweeps = 1;
 constexpr int max_levels = 25;
+#ifdef AMHF_HYPRE_CUDA
+constexpr int coarsen_type = 8;
+constexpr int smoother = 18;
+constexpr int coarse_smoother = 18;
+#else
+constexpr int coarsen_type = 10;
+constexpr int smoother = 6;
+constexpr int coarse_smoother = 9;
+#endif
 using Clock = std::chrono::steady_clock;
 
 double seconds(Clock::time_point start) {
@@ -45,6 +67,40 @@ void check(HYPRE_Int value, const char* operation) {
         throw std::runtime_error(std::string(operation) + " failed: " + std::to_string(value));
     }
 }
+
+std::size_t host_peak_kib() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
+        throw std::runtime_error("Process memory accounting failed");
+    }
+    return counters.PeakWorkingSetSize / 1024;
+#else
+    struct rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        throw std::runtime_error("Process memory accounting failed");
+    }
+    return usage.ru_maxrss;
+#endif
+}
+
+#ifdef AMHF_HYPRE_CUDA
+void check_cuda(cudaError_t value, const char* operation) {
+    if (value != cudaSuccess) {
+        throw std::runtime_error(std::string(operation) + " failed: " + cudaGetErrorString(value));
+    }
+}
+
+std::size_t device_free_bytes() {
+    std::size_t available = 0, total = 0;
+    check_cuda(cudaMemGetInfo(&available, &total), "cudaMemGetInfo");
+    return available;
+}
+
+void device_sync() { check_cuda(cudaDeviceSynchronize(), "CUDA synchronization"); }
+#else
+void device_sync() {}
+#endif
 
 template <typename T> void read(std::istream& source, std::vector<T>& values) {
     source.read(reinterpret_cast<char*>(values.data()), values.size() * sizeof(T));
@@ -70,26 +126,53 @@ class Vector {
 public:
     HYPRE_IJVector ij = nullptr;
     HYPRE_ParVector par = nullptr;
-    ~Vector() { if (ij) HYPRE_IJVectorDestroy(ij); }
+#ifdef AMHF_HYPRE_CUDA
+    double* buffer = nullptr;
+#endif
+    ~Vector() {
+#ifdef AMHF_HYPRE_CUDA
+        if (buffer) cudaFree(buffer);
+#endif
+        if (ij) HYPRE_IJVectorDestroy(ij);
+    }
 
     void create(HYPRE_Int n) {
         check(HYPRE_IJVectorCreate(comm, 0, n - 1, &ij), "IJVectorCreate");
         check(HYPRE_IJVectorSetObjectType(ij, HYPRE_PARCSR), "IJVectorSetObjectType");
         check(HYPRE_IJVectorInitialize(ij), "IJVectorInitialize");
         check(HYPRE_IJVectorAssemble(ij), "IJVectorAssemble");
+#ifdef AMHF_HYPRE_CUDA
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&buffer), sizeof(double) * n),
+                   "allocate CUDA vector exchange buffer");
+#endif
         void* object = nullptr;
         check(HYPRE_IJVectorGetObject(ij, &object), "IJVectorGetObject");
         par = static_cast<HYPRE_ParVector>(object);
     }
 
     void assign(const std::vector<HYPRE_BigInt>& indices, const std::vector<double>& values) {
+#ifdef AMHF_HYPRE_CUDA
+        check_cuda(cudaMemcpy(buffer, values.data(), values.size() * sizeof(double),
+                              cudaMemcpyHostToDevice), "upload vector");
+        check(HYPRE_IJVectorUpdateValues(ij, indices.size(), nullptr, buffer, 1),
+              "IJVectorUpdateValues CUDA");
+#else
         check(HYPRE_IJVectorUpdateValues(ij, indices.size(), indices.data(), values.data(), 1),
               "IJVectorUpdateValues");
+#endif
     }
 
     void fetch(const std::vector<HYPRE_BigInt>& indices, std::vector<double>& values) const {
+#ifdef AMHF_HYPRE_CUDA
+        check(HYPRE_IJVectorGetValues(ij, indices.size(), nullptr, buffer),
+              "IJVectorGetValues CUDA");
+        device_sync();
+        check_cuda(cudaMemcpy(values.data(), buffer, values.size() * sizeof(double),
+                              cudaMemcpyDeviceToHost), "download vector");
+#else
         check(HYPRE_IJVectorGetValues(ij, indices.size(), indices.data(), values.data()),
               "IJVectorGetValues");
+#endif
     }
 };
 
@@ -117,6 +200,11 @@ public:
     void setup_amg(HYPRE_ParCSRMatrix a, HYPRE_ParVector b, HYPRE_ParVector x,
                    const std::vector<std::int32_t>& functions) {
         check(HYPRE_BoomerAMGCreate(&amg), "BoomerAMGCreate");
+#ifdef AMHF_HYPRE_CUDA
+        if (!functions.empty()) {
+            throw std::runtime_error("CUDA bridge preset requires scalar algebraic coarsening");
+        }
+#else
         if (!functions.empty()) {
             check(HYPRE_BoomerAMGSetNumFunctions(amg, 3), "BoomerAMGSetNumFunctions");
             auto* ids = static_cast<HYPRE_Int*>(std::malloc(functions.size() * sizeof(HYPRE_Int)));
@@ -127,21 +215,22 @@ public:
             pending.release(); // The CPU hypre build owns and frees this array.
             check(HYPRE_BoomerAMGSetNodal(amg, 1), "BoomerAMGSetNodal");
         }
+#endif
         check(HYPRE_BoomerAMGSetMaxIter(amg, 1), "BoomerAMGSetMaxIter");
         check(HYPRE_BoomerAMGSetTol(amg, 0.), "BoomerAMGSetTol");
         check(HYPRE_BoomerAMGSetCycleType(amg, 1), "BoomerAMGSetCycleType");
         check(HYPRE_BoomerAMGSetMaxLevels(amg, max_levels), "BoomerAMGSetMaxLevels");
         check(HYPRE_BoomerAMGSetMaxCoarseSize(amg, 9), "BoomerAMGSetMaxCoarseSize");
-        check(HYPRE_BoomerAMGSetCoarsenType(amg, 10), "BoomerAMGSetCoarsenType");
+        check(HYPRE_BoomerAMGSetCoarsenType(amg, coarsen_type), "BoomerAMGSetCoarsenType");
         check(HYPRE_BoomerAMGSetInterpType(amg, 6), "BoomerAMGSetInterpType");
         check(HYPRE_BoomerAMGSetStrongThreshold(amg, .25), "BoomerAMGSetStrongThreshold");
         check(HYPRE_BoomerAMGSetPMaxElmts(amg, 4), "BoomerAMGSetPMaxElmts");
         check(HYPRE_BoomerAMGSetRestriction(amg, 0), "BoomerAMGSetRestriction");
         check(HYPRE_BoomerAMGSetNonGalerkinTol(amg, 0.), "BoomerAMGSetNonGalerkinTol");
-        check(HYPRE_BoomerAMGSetRelaxType(amg, 6), "BoomerAMGSetRelaxType");
+        check(HYPRE_BoomerAMGSetRelaxType(amg, smoother), "BoomerAMGSetRelaxType");
         check(HYPRE_BoomerAMGSetRelaxOrder(amg, 0), "BoomerAMGSetRelaxOrder");
         check(HYPRE_BoomerAMGSetNumSweeps(amg, sweeps), "BoomerAMGSetNumSweeps");
-        check(HYPRE_BoomerAMGSetCycleRelaxType(amg, 9, 3), "BoomerAMGSetCycleRelaxType");
+        check(HYPRE_BoomerAMGSetCycleRelaxType(amg, coarse_smoother, 3), "BoomerAMGSetCycleRelaxType");
         check(HYPRE_BoomerAMGSetPrintLevel(amg, 1), "BoomerAMGSetPrintLevel");
         check(HYPRE_BoomerAMGSetup(amg, a, b, x), "BoomerAMGSetup");
     }
@@ -257,6 +346,16 @@ int run(const char* input_path, const char* output_path, const char* stats_path,
     }
     const auto assembly_start = Clock::now();
     const double input_read_s = seconds(process_start);
+#ifdef AMHF_HYPRE_CUDA
+    cudaDeviceProp hardware{};
+    int device = 0;
+    check_cuda(cudaGetDevice(&device), "get selected CUDA device");
+    check_cuda(cudaGetDeviceProperties(&hardware, device), "get CUDA device properties");
+    const auto baseline_device_free = device_free_bytes();
+    if (baseline_device_free < 1024ULL * 1024 * 1024) {
+        throw std::runtime_error("Insufficient CUDA free memory");
+    }
+#endif
     Runtime runtime;
     check(HYPRE_SetMemoryLocation(HYPRE_MEMORY_HOST), "SetMemoryLocation");
     check(HYPRE_SetExecutionPolicy(HYPRE_EXEC_HOST), "SetExecutionPolicy");
@@ -286,13 +385,31 @@ int run(const char* input_path, const char* output_path, const char* stats_path,
     Vector b, x;
     b.create(rows);
     x.create(rows);
-    const auto setup_start = Clock::now();
     const double assembly_s = seconds(assembly_start);
+#ifdef AMHF_HYPRE_CUDA
+    const auto upload_start = Clock::now();
+    check(HYPRE_IJMatrixMigrate(a.ij, HYPRE_MEMORY_DEVICE), "IJMatrixMigrate");
+    check(HYPRE_IJVectorMigrate(b.ij, HYPRE_MEMORY_DEVICE), "IJVectorMigrate b");
+    check(HYPRE_IJVectorMigrate(x.ij, HYPRE_MEMORY_DEVICE), "IJVectorMigrate x");
+    check(HYPRE_SetMemoryLocation(HYPRE_MEMORY_DEVICE), "select device memory");
+    check(HYPRE_SetExecutionPolicy(HYPRE_EXEC_DEVICE), "select device execution");
+    check(HYPRE_SetSpMVUseVendor(1), "select vendor SpMV");
+    device_sync();
+    const double upload_s = seconds(upload_start);
+    const auto after_upload_device_free = device_free_bytes();
+#endif
+    const auto setup_start = Clock::now();
     Solvers solvers;
     solvers.setup_amg(a.par, b.par, x.par, functions);
+    device_sync();
     stats << "setup\t" HYPRE_RELEASE_VERSION "\t" << rows << '\t' << entries << '\t'
           << input_read_s << '\t' << assembly_s << '\t'
           << seconds(setup_start) << '\n';
+#ifdef AMHF_HYPRE_CUDA
+    stats << "device\t" << hardware.name << '\t' << hardware.major << '\t' << hardware.minor
+          << '\t' << upload_s << '\t' << baseline_device_free << '\t' << after_upload_device_free
+          << '\t' << device_free_bytes() << '\n';
+#endif
     stats.flush();
 
     std::vector<HYPRE_Int> hierarchy(rows), counts(max_levels, 0);
@@ -328,8 +445,10 @@ int run(const char* input_path, const char* output_path, const char* stats_path,
             const auto resident_start = Clock::now();
             b.assign(indices, rhs);
             check(HYPRE_ParVectorSetConstantValues(x.par, 0.), "PCG initial solution");
+            device_sync();
             const auto solve_start = Clock::now();
             const int error = HYPRE_ParCSRPCGSolve(solvers.pcg, a.par, b.par, x.par);
+            device_sync();
             const double solve_s = seconds(solve_start);
             if (error & ~HYPRE_ERROR_CONV) {
                 check(error, "ParCSRPCGSolve");
@@ -351,11 +470,11 @@ int run(const char* input_path, const char* output_path, const char* stats_path,
             throw std::runtime_error("Trailing bytes in benchmark input");
         }
     }
-    struct rusage usage {};
-    if (getrusage(RUSAGE_SELF, &usage) != 0 || !output || !stats) {
-        throw std::runtime_error("Resource accounting or output stream failed");
-    }
-    stats << "terminal\t" << seconds(process_start) << '\t' << usage.ru_maxrss << '\n';
+    if (!output || !stats) throw std::runtime_error("Output stream failed");
+#ifdef AMHF_HYPRE_CUDA
+    stats << "device_finish\t" << device_free_bytes() << '\n';
+#endif
+    stats << "terminal\t" << seconds(process_start) << '\t' << host_peak_kib() << '\n';
     return 0;
 }
 }  // namespace
