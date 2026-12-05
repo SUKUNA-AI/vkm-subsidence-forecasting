@@ -403,6 +403,11 @@ def load_resident_ops(library):
             def fake_affine_prefix(a, b, initial):
                 return a.new_empty(a.shape), a.new_empty((), dtype=torch.bool)
 
+        if hasattr(torch.ops.amhf_native, "cute_port_apply"):
+            @torch.library.register_fake("amhf_native::cute_port_apply")
+            def fake_cute_port_apply(matrix, displacement, affine):
+                return displacement.new_empty(displacement.shape)
+
         def setup_csr(ctx, inputs, output):
             crow, column, values, rhs, adjoint_crow, adjoint_column, adjoint_values = inputs
             if rhs.requires_grad:

@@ -222,6 +222,9 @@ TORCH_LIBRARY(amhf_native, m) {
     m.def("schur_affine(Tensor lower, Tensor coupling, Tensor retained, Tensor interior_rhs, "
           "Tensor port_rhs) -> (Tensor, Tensor)");
     m.def("affine_prefix(Tensor a, Tensor b, Tensor initial) -> (Tensor, Tensor)");
+#ifdef AMHF_NATIVE_HAS_CUTE
+    m.def("cute_port_apply(Tensor matrix, Tensor displacement, Tensor affine) -> Tensor");
+#endif
 }
 
 TORCH_LIBRARY_IMPL(amhf_native, CPU, m) {
@@ -240,6 +243,9 @@ TORCH_LIBRARY_IMPL(amhf_native, CUDA, m) {
     m.impl("schur_affine", schur_affine);
 #ifdef AMHF_NATIVE_HAS_CUB_SCAN
     m.impl("affine_prefix", affine_resident_cuda);
+#endif
+#ifdef AMHF_NATIVE_HAS_CUTE
+    m.impl("cute_port_apply", cute_port_cuda);
 #endif
 }
 #endif

@@ -60,6 +60,17 @@ if(AMHF_NATIVE_TORCH)
     endif()
 endif()
 
+set(AMHF_NATIVE_CUTE_ROOT "" CACHE PATH "Optional CUTLASS C++ root for the local FP64 port tile")
+if(AMHF_NATIVE_CUTE_ROOT)
+    if(NOT AMHF_NATIVE_TORCH OR NOT AMHF_NATIVE_CUDA
+            OR NOT EXISTS "${AMHF_NATIVE_CUTE_ROOT}/include/cute/tensor.hpp")
+        message(FATAL_ERROR "The CuTe port tile requires CUDA, resident Torch and CUTLASS C++ headers")
+    endif()
+    target_sources(amhf_native_core PRIVATE src/cute_port_cuda.cu)
+    target_include_directories(amhf_native_core SYSTEM PRIVATE "${AMHF_NATIVE_CUTE_ROOT}/include")
+    target_compile_definitions(amhf_native_core PRIVATE AMHF_NATIVE_HAS_CUTE)
+endif()
+
 if(MSVC)
     target_compile_options(amhf_native_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/fp:precise>)
 else()

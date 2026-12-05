@@ -26,4 +26,8 @@ at::Tensor work_resident_cuda(const at::Tensor&, const at::Tensor&, const at::Te
                               const at::Tensor&, const at::Tensor&, const at::Tensor&);
 #endif
 
+#ifdef AMHF_NATIVE_HAS_CUTE
+at::Tensor cute_port_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&);
+#endif
+
 }  // namespace amhf

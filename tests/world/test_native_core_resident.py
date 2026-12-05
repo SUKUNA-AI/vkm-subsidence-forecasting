@@ -172,3 +172,18 @@ def test_resident_ordered_affine_status_and_extreme_ranges(device):
     else:
         assert bool(ok)
         torch.testing.assert_close(y, block([[1e-200], [0.], [0.]], device), rtol=2e-15, atol=0.)
+
+def test_cute_local_port_shape_and_resident_fp64(device):
+    if device != "cuda" or not hasattr(torch.ops.amhf_native, "cute_port_apply"):
+        pytest.skip("Optional CuTe CUDA port tile unavailable")
+    op = torch.ops.amhf_native.cute_port_apply.default
+    matrix = block(np.stack((np.eye(18)*2., np.eye(18)*-3.)), device)
+    u = block(np.linspace(-.25, 2., 2*18*5).reshape(2, 18, 5), device)
+    f = block(np.full((2, 18, 5), -.5), device)
+    got = op(matrix, u, f)
+    torch.testing.assert_close(got, torch.bmm(matrix, u) + f)
+    assert set(torch.library.opcheck(op, (matrix, u, f)).values()) == {"SUCCESS"}
+    with pytest.raises(RuntimeError, match="18 coordinates"):
+        op(matrix[:, :17, :17].contiguous(), u[:, :17, :].contiguous(), f[:, :17, :].contiguous())
+    with pytest.raises(RuntimeError, match="detached"):
+        op(matrix, u.requires_grad_(), f)
