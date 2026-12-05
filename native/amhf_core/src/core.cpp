@@ -511,3 +511,51 @@ int32_t amhf_schur_from_lower(
         finite(std::span(reduced, reduced_size));
     });
 }
+int32_t amhf_affine_prefix(
+    int32_t steps, int32_t lanes, const double *a, const double *b, uint64_t coefficient_count,
+    const double *initial, uint64_t initial_count, double *states, uint64_t state_count,
+    int32_t backend, int32_t device, uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes,
+    double *elapsed_ms) {
+    return checked([&] {
+        trial_backend(backend, elapsed_ms);
+        const auto count = extent(steps, lanes);
+        require(states != nullptr && state_count == count, "invalid affine prefix output");
+        const auto linear = input_buffer(a, coefficient_count, count);
+        const auto constant = input_buffer(b, coefficient_count, count);
+        const auto carry = input_buffer(initial, initial_count, lanes);
+        for (const auto& source : {linear, constant, carry}) {
+            disjoint_output(states, count, source);
+        }
+        if (backend == AMHF_CPU_REFERENCE) {
+            *elapsed_ms = cpu_timed([&] {
+                const double* previous = initial;
+                for (std::size_t step = 0; step < static_cast<std::size_t>(steps); ++step) {
+                    const auto begin = step * lanes;
+                    auto* current = states + begin;
+                    for (std::size_t lane = 0; lane < static_cast<std::size_t>(lanes); ++lane) {
+                        const auto i = begin + lane;
+                        if (a[i] == 0.) {
+                            current[lane] = b[i];
+                        } else if (a[i] == 1. && b[i] == 0.) {
+                            current[lane] = previous[lane];
+                        } else {
+                            current[lane] = a[i] * previous[lane] + b[i];
+                        }
+                    }
+                    previous = current;
+                }
+            });
+        } else {
+#ifdef AMHF_NATIVE_HAS_CUB_SCAN
+            *elapsed_ms = amhf::cuda_affine_prefix(a, b, initial, states, steps, lanes,
+                {device, allocation_limit_bytes, device_reserve_bytes});
+#else
+            (void)device;
+            (void)allocation_limit_bytes;
+            (void)device_reserve_bytes;
+            throw amhf::Unavailable("CUB segmented scan not compiled");
+#endif
+        }
+        finite(std::span(states, count));
+    });
+}

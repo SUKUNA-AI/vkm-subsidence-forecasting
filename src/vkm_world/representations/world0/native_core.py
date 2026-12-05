@@ -127,6 +127,8 @@ class NativeCore:
                                          _dptr, _u64, _dptr, _u64, *trial_tail),
             "amhf_schur_from_lower": (_i32, _i32, _i32, _dptr, _u64, _dptr, _u64,
                                        _dptr, _u64, _dptr, _u64, *trial_tail),
+            "amhf_affine_prefix": (_i32, _i32, _dptr, _dptr, _u64, _dptr, _u64,
+                                   _dptr, _u64, *trial_tail),
         }
         for name, arguments in optional.items():
             function = getattr(lib, name, None)
@@ -220,6 +222,17 @@ class NativeCore:
         raw = (batches, interior, ports, *self._view_args(lower), *self._view_args(coupling),
                *self._view_args(retained))
         return self._trial("amhf_schur_from_lower", raw, np.empty_like(retained),
+                           device, allocation_limit, device_reserve)
+
+    def affine_prefix(self, a, b, initial, *, device=None,
+                      allocation_limit=15 * 2**30, device_reserve=2**30):
+        """Return detached states for prescribed time-major FP64 affine transforms."""
+        a = np.ascontiguousarray(_double_array(a))
+        steps, lanes = self._dimensions(a, 2)
+        b = self._real_block(b, a.shape)
+        initial = self._real_block(initial, (lanes,))
+        raw = (steps, lanes, a.ctypes.data_as(_dptr), *self._view_args(b), *self._view_args(initial))
+        return self._trial("amhf_affine_prefix", raw, np.empty_like(a),
                            device, allocation_limit, device_reserve)
 
     def _checked(self, status):

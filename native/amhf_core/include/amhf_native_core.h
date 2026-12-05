@@ -102,6 +102,13 @@ AMHF_NATIVE_API int32_t amhf_schur_from_lower(
     const double *retained, uint64_t retained_count,
     double *reduced, uint64_t reduced_count, int32_t backend, int32_t device,
     uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
+/* Chronological affine scan of prescribed time x lane coefficients, with
+ * explicit carry and full state readback. Identity/reset bits are retained. */
+AMHF_NATIVE_API int32_t amhf_affine_prefix(
+    int32_t steps, int32_t lanes, const double *a, const double *b, uint64_t coefficient_count,
+    const double *initial, uint64_t initial_count, double *states, uint64_t state_count,
+    int32_t backend, int32_t device, uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes,
+    double *elapsed_ms);
 #ifdef __cplusplus
 }
 #endif

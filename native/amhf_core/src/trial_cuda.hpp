@@ -21,4 +21,9 @@ double cuda_schur(const double*, const double*, const double*, double*, std::int
                   std::int32_t, std::int32_t, const TrialDevice&);
 #endif
 
+#ifdef AMHF_NATIVE_HAS_CUB_SCAN
+double cuda_affine_prefix(const double*, const double*, const double*, double*, std::size_t,
+                          std::size_t, const TrialDevice&);
+#endif
+
 }  // namespace amhf

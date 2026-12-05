@@ -160,3 +160,18 @@ def test_native_compensated_signed_work_and_schur_from_lower(core, device):
     lower[0, 1, 1] = -1.
     with pytest.raises(NativeCoreError, match="positive diagonal"):
         core.schur_from_lower(lower, coupling, remaining, device=device)
+
+
+def test_native_affine_prefix_preserves_chronology_and_restart(core, device):
+    a = np.array([[1., 0.], [2., 1.], [3., -2.], [0., 1.], [1., 1.]])
+    b = np.array([[0., -0.], [1., 0.], [4., 1.], [-0., 0.], [-0., 0.]])
+    initial = np.array([-0., 2.])
+    expected = np.array([[-0., -0.], [1., -0.], [7., 1.], [-0., 1.], [-0., 1.]])
+    states, _ = core.affine_prefix(a, b, initial, device=device)
+    np.testing.assert_array_equal(states.view(np.uint64), expected.view(np.uint64))
+    before, _ = core.affine_prefix(a[:2], b[:2], initial, device=device)
+    after, _ = core.affine_prefix(a[2:], b[2:], before[-1], device=device)
+    np.testing.assert_array_equal(after.view(np.uint64), expected[2:].view(np.uint64))
+
+    with pytest.raises(NativeCoreError, match="finite"):
+        core.affine_prefix(np.full((2, 1), 1e308), np.zeros((2, 1)), np.ones(1), device=device)
