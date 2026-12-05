@@ -32,6 +32,20 @@ def csr_to_device(matrix, dtype=torch.float64):
         torch.as_tensor(m.data,dtype=dtype,device='cuda'),size=m.shape,
     )
 
+def csr_matmul(matrix, block, *, layout="row"):
+    """Apply the same CSR operator with a qualified dense block layout.
+
+    Alternative layouts are selected by measured operator/device/width scope.
+    """
+    if layout == "row":
+        return torch.sparse.mm(matrix, block)
+    if layout == "column":
+        return torch.sparse.mm(matrix, block.T.contiguous().T)
+    if layout == "matvec_columns":
+        return torch.stack([matrix @ col.contiguous() for col in block.unbind(dim=1)], dim=1)
+    raise ValueError("Unknown sparse right-hand-side layout")
+
+
 def equilibrate(matrix):
     original = sparse.csr_matrix(matrix,copy=False)
     symmetric = ((original+original.T)*0.5).tocsr()
@@ -60,7 +74,7 @@ def stopping():
 
 def solve(matvec, precondition, rhs, *, initial=None, tolerance=INNER_TARGET,
           max_iterations=8096, check_every=32, replace_every=16384,
-          residual_weights=None, original_target=5e-11):
+          residual_weights=None, original_target=5e-11, resident_optimized=False):
     """Simultaneously solve independent columns with a fixed, SPD preconditioner.
 
     The caller must qualify the original matrix/factor binding and fixed
@@ -102,32 +116,51 @@ def solve(matvec, precondition, rhs, *, initial=None, tolerance=INNER_TARGET,
         active = active & valid
         alpha = torch.where(active,gamma,zero)/torch.where(active,curvature,ones)
         # Clear failed columns before multiply: 0*NaN is still NaN.
-        solution.add_(torch.where(active,p,0.0)*alpha)
-        residual.sub_(torch.where(active,ap,0.0)*alpha)
+        masked_p = torch.where(active, p, 0.0)
+        masked_ap = torch.where(active, ap, 0.0)
+        if resident_optimized:
+            solution.addcmul_(masked_p, alpha)
+            residual.addcmul_(masked_ap, alpha, value=-1)
+        else:
+            solution.add_(masked_p * alpha)
+            residual.sub_(masked_ap * alpha)
         iterations += active.to(iterations.dtype)
 
         if step % check_every == 0 or step == max_iterations:
-            need_check = bool(torch.any(active&converged(residual)).item())
-            replace = step % replace_every == 0 or need_check or step == max_iterations
+            need_check = torch.any(active & converged(residual))
+            forced_replace = step % replace_every == 0 or step == max_iterations
+            has_active = None
+            if resident_optimized and not forced_replace:
+                check_now, has_active = torch.stack((need_check, torch.any(active))).tolist()
+                replace = check_now
+            else:
+                replace = bool(need_check.item()) or forced_replace
             if replace:
                 exact = rhs-matvec(solution)
                 reached = active & converged(exact)
                 code = torch.where(reached,1,code)
                 active = active & ~reached
                 residual = torch.where(active,exact,0.0)
-            if not torch.any(active).item():
+            if has_active is None or replace:
+                has_active = bool(torch.any(active).item())
+            if not has_active:
                 break
             if stopping():
                 code = torch.where(active,3,code)
                 break
             if replace:
                 p = precondition(residual)
+                if resident_optimized:
+                    p = p.clone()
                 gamma = (residual*p).sum(dim=0)
                 continue
         z = precondition(residual)
         next_gamma = (residual*z).sum(dim=0)
         beta = torch.where(active,next_gamma,zero)/torch.where(active,gamma,ones)
-        p = torch.where(active,p,0.0)*beta + torch.where(active,z,0.0)
+        if resident_optimized:
+            p.mul_(beta).add_(z).masked_fill_(~active, 0.0)
+        else:
+            p = torch.where(active, p, 0.0) * beta + torch.where(active, z, 0.0)
         gamma = next_gamma
     rel = torch.linalg.vector_norm(rhs-matvec(solution),dim=0)/norm
     labels = ('iteration_ceiling','target','curvature_or_preconditioner_breakdown','stop_requested')

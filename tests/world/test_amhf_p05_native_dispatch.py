@@ -240,3 +240,75 @@ def test_complete_override_setup_failure_recovers_from_original(tmp_path):
     assert receipt["physical_route"] == "FALLBACK_AFTER_PHYSICAL_REJECTION"
     assert receipt["native_factor_used"] and bound.tally["accepted"] == 1
     assert "cache disappeared" in (tmp_path / "output/REJECTED_TRIAL.json").read_text()
+
+
+def test_dispatch_counts_both_physical_attempts_and_authority_cost(tmp_path, monkeypatch):
+    from itertools import count
+    import native_hook
+
+    ticks = count()
+    monkeypatch.setattr(native_hook, "time", SimpleNamespace(monotonic=lambda: next(ticks) / 100))
+    bound, adopted, fields = setup(tmp_path)
+
+    _, _, record = run(
+        tmp_path, bound, adopted, fields, {1: admitted(tmp_path, bound, 1)},
+        accept=lambda *_: False,
+    )
+
+    timing = record["native_step_timing"]
+    trial = timing["attempts"]["trial"]
+    fallback = timing["attempts"]["authoritative_retry"]
+    assert trial["extra_candidate_admission_s"] > 0
+    assert fallback["extra_candidate_admission_s"] == 0
+    assert timing["end_to_end_s"] >= sum(trial.values()) + sum(fallback.values())
+    assert len(record["linear_calls"]) == 6
+    assert all(call["timing_s"]["authority_s"] > 0 for call in record["linear_calls"][3:])
+    assert all(call["timing_s"]["candidate_s"] > 0 for call in record["linear_calls"][1:3])
+    assert all(call["timing_s"]["residual_check_s"] > 0 for call in record["linear_calls"][1:3])
+    assert record["dispatch_timing"]["elapsed_before_receipt_s"] >= record["dispatch_timing"]["route_choice_s"]
+
+
+def test_p06_profile_binds_scalar_operator_and_device(tmp_path, monkeypatch):
+    with patch.object(sys, "path", [str(_scripts / "amhf_p05"), str(_scripts / "amhf_p04"), *sys.path]):
+        import learned_dispatch_provider as provider
+
+    fake = SimpleNamespace(
+        is_available=lambda: True, get_device_name=lambda: "test CUDA card",
+        get_device_capability=lambda: (12, 0),
+    )
+    monkeypatch.setattr(provider.torch, "cuda", fake)
+    adopted = SimpleNamespace(
+        pin=lambda path, sha: dict(path=str(path), sha256=sha),
+        read=lambda pin: json.loads(Path(pin["path"]).read_bytes()),
+    )
+    scope = dict(
+        status="SCOPED_PASS", scope="P06_GUARDED_NATIVE_PCG_PROFILE", matrix_digest="1" * 64,
+        dt_s=2, rhs_width=1, original_operator_guard=True, action_layout="row", coarse_layout="column",
+        runtime={"torch": str(provider.torch.__version__), "cuda": provider.torch.version.cuda,
+                 "device": "test CUDA card", "capability": [12, 0]},
+    )
+    path = tmp_path / "PCG_PROFILE.json"
+    dispatch.put_receipt(path, scope)
+    lookup = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    profile = provider.bind_pcg_profile(adopted, lookup, "1" * 64, 2)
+    assert profile.action_layout == "row" and profile.coarse_layout == "column"
+    with pytest.raises(ValueError, match="exact scalar native solve"):
+        provider.bind_pcg_profile(adopted, lookup, "2" * 64, 2)
+    fake.get_device_capability = lambda: (8, 0)
+    with pytest.raises(ValueError, match="different CUDA runtime"):
+        provider.bind_pcg_profile(adopted, lookup, "1" * 64, 2)
+
+
+def test_p06_cached_inverse_matches_fixed_spd_coarse_action():
+    torch = pytest.importorskip("torch")
+    with patch.object(sys, "path", [str(_scripts / "amhf_p05"), *sys.path]):
+        from learned_coarse import additive_inverse, checked_gram
+
+    full = sparse.csr_matrix([[8.0, -2.0, 0.0], [-2.0, 3.0, -0.5], [0.0, -0.5, 1.0]])
+    basis = sparse.csr_matrix([[1.0, 0.0], [1.0, 0.5], [0.0, 1.0]])
+    factor = checked_gram(full, basis)
+    block = torch.arange(12.0, dtype=torch.float64).reshape(3, 4)
+    reference = additive_inverse(full, basis, factor, device="cpu")(block)
+    for layout in ("row", "column", "matvec_columns"):
+        measured = additive_inverse(full, basis, factor, device="cpu", cached_inverse_layout=layout)(block)
+        torch.testing.assert_close(measured, reference, rtol=2e-14, atol=1e-14)

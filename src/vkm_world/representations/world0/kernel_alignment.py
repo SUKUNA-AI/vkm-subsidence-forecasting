@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import fsum
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
@@ -282,3 +283,125 @@ def choose_goal_action(current: GoalCandidate, alternatives: Sequence[GoalCandid
         i, _, _ = max(refinements, key=lambda x: ((baseline - x[2]) / x[1].wall_s, -x[0]))
         return GoalDecision("REFINE", i, False)
     return GoalDecision("HOLD", None, False)
+
+
+GOAL_ERROR_COMPONENTS = (
+    "space", "time", "reduction", "memory", "algebraic", "transfer", "precision", "observation",
+)
+_GOAL_ERROR_KINDS = frozenset({
+    "SIGNED_ESTIMATE", "CONSERVATIVE_BOUND", "STATISTICAL_ESTIMATE", "OBSERVED_DISCREPANCY",
+    "UNRESOLVED_REMAINDER",
+})
+
+
+@dataclass(frozen=True)
+class GoalErrorTerm:
+    component: str
+    kind: str
+    values: Sequence[float] | None
+
+
+@dataclass(frozen=True)
+class GoalErrorBudget:
+    scope: str
+    goals: tuple[str, ...]
+    tolerances: np.ndarray
+    components: tuple[GoalErrorTerm, ...]
+    conservative_bound: np.ndarray | None
+    unresolved: tuple[str, ...]
+
+    @property
+    def meets_budget(self) -> bool | None:
+        if self.conservative_bound is None:
+            return None
+        return bool(np.all(self.conservative_bound <= self.tolerances))
+
+
+def assess_goal_error_budget(scope: str, goals: Sequence[str], tolerances,
+                             terms: Sequence[GoalErrorTerm]) -> GoalErrorBudget:
+    """Combine declared per-goal bounds only where all contributions are qualified.
+
+    The caller binds the goal coordinates, units, horizon and independent proof
+    for each supplied bound to scope. Estimates and observed discrepancies remain
+    present in the readback. Triangle aggregation does not assume independence.
+    """
+    names = tuple(goals)
+    count = len(names)
+    budget = _vector(tolerances, count, "goal tolerances")
+    if not scope or any(not name for name in names) or len(set(names)) != count or np.any(budget <= 0):
+        raise ValueError("A scope, distinct goals and positive tolerances are required")
+    components = {}
+    for term in terms:
+        if (term.component not in GOAL_ERROR_COMPONENTS or term.component in components
+                or term.kind not in _GOAL_ERROR_KINDS):
+            raise ValueError("Use one recognised evidence classification per error component")
+        if term.kind == "UNRESOLVED_REMAINDER":
+            if term.values is not None:
+                raise ValueError("Unresolved remainder takes no bound value")
+            values = None
+        else:
+            values = _vector(term.values, count, term.component)
+            if term.kind != "SIGNED_ESTIMATE" and np.any(values < 0):
+                raise ValueError("Unsigned error evidence must be nonnegative")
+        components[term.component] = GoalErrorTerm(term.component, term.kind, values)
+    ordered = tuple(components.get(name, GoalErrorTerm(name, "UNRESOLVED_REMAINDER", None))
+                    for name in GOAL_ERROR_COMPONENTS)
+    unresolved = tuple(term.component for term in ordered if term.kind != "CONSERVATIVE_BOUND")
+    bound = None
+    if not unresolved:
+        # Accurate summation and outward rounding keep roundoff from lowering the bound.
+        bound = np.array([fsum(term.values[i] for term in ordered) for i in range(count)])
+        np.nextafter(bound, np.inf, out=bound, where=bound > 0)
+        if not np.isfinite(bound).all():
+            raise ValueError("Combined goal error bound overflows")
+        bound.setflags(write=False)
+    return GoalErrorBudget(scope, names, budget, ordered, bound, unresolved)
+
+
+@dataclass(frozen=True)
+class GoalActionProfile:
+    action: str
+    budget: GoalErrorBudget
+    wall_s: float
+    ram_bytes: int
+    vram_bytes: int
+    guards_pass: bool
+
+
+def goal_action_front(current: GoalErrorBudget, alternatives: Sequence[GoalActionProfile], *,
+                      ram_limit: int, vram_limit: int) -> tuple[tuple[GoalActionProfile, float | None], ...]:
+    """Return qualified nondominated actions with normalized error reduction per second.
+
+    An unresolved action cannot become a bound-backed route. When the current
+    action is unresolved, eligible choices remain available but have no measured
+    reduction score. The full wall cost is supplied by the existing dispatcher.
+    """
+    if any(type(size) is not int or size < 0 for size in (ram_limit, vram_limit)):
+        raise ValueError("Memory limits must be nonnegative byte counts")
+    admissible = []
+    baseline = current.conservative_bound
+    for option in alternatives:
+        result = option.budget
+        if (result.scope != current.scope or result.goals != current.goals
+                or not np.array_equal(result.tolerances, current.tolerances)):
+            raise ValueError("Goal actions need the same scope, goals and tolerances")
+        if (not np.isfinite(option.wall_s) or option.wall_s <= 0
+                or any(type(size) is not int or size < 0 for size in (option.ram_bytes, option.vram_bytes))):
+            raise ValueError("Goal actions require finite positive elapsed time and valid memory")
+        if (not option.guards_pass or option.ram_bytes > ram_limit or option.vram_bytes > vram_limit
+                or result.conservative_bound is None):
+            continue
+        normalized = result.conservative_bound / current.tolerances
+        objective = tuple(normalized) + (option.wall_s, option.ram_bytes, option.vram_bytes)
+        score = None
+        if baseline is not None:
+            reduced = np.max(baseline / current.tolerances) - np.max(normalized)
+            score = float(reduced / option.wall_s)
+        admissible.append((option, score, objective))
+
+    def dominates(left, right):
+        pairs = tuple(zip(left, right, strict=True))
+        return all(a <= b for a, b in pairs) and any(a < b for a, b in pairs)
+
+    return tuple((option, score) for option, score, objective in admissible
+                 if not any(dominates(other, objective) for _, _, other in admissible))

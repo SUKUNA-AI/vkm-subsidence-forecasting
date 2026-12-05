@@ -1,5 +1,6 @@
 """Bind a frozen coarse CUDA solver to a matched actual B23 state transition."""
 
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 from time import perf_counter
@@ -8,7 +9,9 @@ import numpy as np
 from scipy import sparse
 import torch
 
-from vkm_world.representations.world0.batched_native_pcg import csr_to_device, equilibrate, solve, verify_original
+from vkm_world.representations.world0.batched_native_pcg import (
+    csr_matmul, csr_to_device, equilibrate, solve, verify_original,
+)
 from learned_coarse import additive_inverse, checked_gram
 from native_binding import matrix_digest
 from native_dispatch import Cost, Route, TrialSolution, put_receipt
@@ -18,7 +21,35 @@ from vkm_world.representations.world0.solver_capability import Capability
 KEY = "PHYSICSNEMO_FIXED_COARSE_PCG"
 
 
-def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iteration_limit, attempts):
+@dataclass(frozen=True)
+class NativePcgProfile:
+    action_layout: str
+    coarse_layout: str
+    source: dict
+
+
+def bind_pcg_profile(adopted, reference, digest, dt):
+    """Bind the scalar layout choice to the exact qualified P06 CUDA regime."""
+    pin = adopted.pin(reference["path"], reference["sha256"])
+    receipt = adopted.read(pin)
+    if (receipt.get("status") != "SCOPED_PASS"
+            or receipt.get("scope") != "P06_GUARDED_NATIVE_PCG_PROFILE"
+            or receipt.get("matrix_digest") != digest or receipt.get("dt_s") != dt
+            or receipt.get("rhs_width") != 1 or receipt.get("original_operator_guard") is not True
+            or receipt.get("action_layout") not in {"row", "column", "matvec_columns"}
+            or receipt.get("coarse_layout") not in {"row", "column"}):
+        raise ValueError("P06 PCG profile does not bind this exact scalar native solve")
+    runtime = receipt["runtime"]
+    if (runtime["torch"] != str(torch.__version__) or runtime["cuda"] != torch.version.cuda
+            or not torch.cuda.is_available()
+            or runtime["device"] != torch.cuda.get_device_name()
+            or tuple(runtime["capability"]) != torch.cuda.get_device_capability()):
+        raise ValueError("P06 PCG profile was measured in a different CUDA runtime")
+    return NativePcgProfile(receipt["action_layout"], receipt["coarse_layout"], pin)
+
+
+def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iteration_limit, attempts, *,
+                      pcg_profile=None):
     """Reuse the fixed coarse branch and original FP64 acceptance on one exact operand."""
     staged = {}
 
@@ -38,7 +69,9 @@ def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iterat
             reference = adopted.pin(pin["path"], pin["sha256"])
             z = sparse.load_npz(reference["path"]).tocsr()
             decomposition = checked_gram(working, z)
-            prepared[category] = additive_inverse(working, z, decomposition, device=resident.device)
+            layout = pcg_profile.coarse_layout if pcg_profile is not None else None
+            prepared[category] = additive_inverse(working, z, decomposition, device=resident.device,
+                                                  cached_inverse_layout=layout)
         cache.update(original=original, authority=factor["solve"], resident=resident, scale=scale,
                      preconditioners=prepared)
         return cache
@@ -63,8 +96,10 @@ def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iterat
         mechanism_check_s = perf_counter() - readback_started
         actual_started = perf_counter()
         weights = torch.as_tensor(factor["scale"][:, None], dtype=torch.float64, device="cuda")
-        candidate = solve(lambda block: torch.sparse.mm(factor["resident"], block), learned, scaled,
-                          max_iterations=iteration_limit, residual_weights=weights)
+        layout = pcg_profile.action_layout if pcg_profile is not None else "row"
+        candidate = solve(lambda block: csr_matmul(factor["resident"], block, layout=layout), learned, scaled,
+                          max_iterations=iteration_limit, residual_weights=weights,
+                          resident_optimized=pcg_profile is not None)
         value = candidate.solution.cpu().numpy()[:, 0] / factor["scale"]
         solve_s = perf_counter() - actual_started
 
@@ -76,7 +111,8 @@ def make_native_trial(adopted, bound, dt, digest, basis, protected_goals, iterat
         attempts.append(dict(
             setup_s=setup_s, iterative_s=solve_s, independent_reference_validation_s=auxiliary_s,
             learned_mechanism_readback_s=mechanism_check_s, initial_preconditioner_relative_delta=effect,
-            iterations=candidate.iterations, termination=candidate.reason, **gate))
+            iterations=candidate.iterations, termination=candidate.reason,
+            pcg_profile=None if pcg_profile is None else pcg_profile.source, **gate))
         fallback = None if gate["accepted"][0] else "ORIGINAL_OPERATOR_RESIDUAL_ENERGY_OR_GOAL_GATE"
         if candidate.reason[0] != "target":
             fallback = f"PCG_{candidate.reason[0]}"
@@ -105,7 +141,7 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
 
     routes, capabilities, direct_costs, experiment = {}, {}, {}, {}
     observations = dict(numeric_admission=summary_ref, frozen_model=expected_model, goals=goals_ref,
-                        policy=config["policy"], attempts={}, missing_dt=[])
+                        policy=config["policy"], attempts={}, missing_dt=[], pcg_profiles={})
     for dt, digest in matrix_sha256.items():
         key = str(dt)
         operator = summary["operators"].get(key)
@@ -135,8 +171,13 @@ def bind_native_routes(*, adopted, bound, matrix_sha256, binding, factor_profile
                                 operator["direct_timing_uncertainty_s"], duration_rhs, dt in bound.factors, True)
         capabilities[dt] = Capability(digest, "SPD", "PCG", "G57 exact original factor witness", None)
         observations["attempts"][key] = []
+        reference = config.get("pcg_profiles", {}).get(key)
+        profile = bind_pcg_profile(adopted, reference, digest, dt) if reference is not None else None
+        if profile is not None:
+            observations["pcg_profiles"][key] = profile.source
         trial = make_native_trial(
             adopted, bound, dt, digest, basis, protected_goals, iteration_limit, observations["attempts"][key],
+            pcg_profile=profile,
         )
 
         qual_path = output / f"QUALIFICATION_G58_{dt}.json"

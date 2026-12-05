@@ -166,9 +166,68 @@ class NativeBank:
         return collection
 
 
+class SpectralSupportBank:
+    """Stage already frozen operator-only training and development tasks."""
+
+    def __init__(self, recipe, device):
+        self.recipe = recipe
+        self.device = device
+        self.manifest = json.loads(checked(recipe["spectral_dataset"]).read_bytes())
+        if (set(self.manifest["splits"]) != {"train", "dev"}
+                or self.manifest["rank"] != recipe["rank"]
+                or self.manifest["origin_clock_s"] != recipe["origin_clock_s"]):
+            raise ValueError("Spectral bank must bind training and development only")
+        rows = [item for split in self.manifest["splits"].values() for item in split]
+        identities = [item["operator"] + ":" + item["support_hash"] for item in rows]
+        if len(identities) != len(set(identities)):
+            raise ValueError("Prepared spectral supports overlap across splits")
+        if (self.manifest.get("field_observation_payloads_opened") is not False
+                or self.manifest.get("native_state_payloads_opened") is not False):
+            raise ValueError("Spectral bank allows operator-only and manufactured inputs")
+        sample_ids = [identifier for item in rows for identifier in item["sample_ids"]]
+        if len(sample_ids) != len(set(sample_ids)) or len(sample_ids) != sum(item["count"] for item in rows):
+            raise ValueError("Spectral sample IDs must be disjoint across the frozen splits")
+        for item in rows:
+            kind = item.get("source_kind")
+            epoch = item.get("available_from_s")
+            if kind == "native":
+                if (type(epoch) is not int or epoch >= recipe["origin_clock_s"]
+                        or item["operator"].startswith("B24_")):
+                    raise ValueError("Prepared native training operator is outside the pre-origin scope")
+            elif kind != "manufactured" or epoch is not None:
+                raise ValueError("Spectral source provenance is not declared")
+
+    def samples(self, split, tier):
+        results = []
+        total = 0
+        for item in self.manifest["splits"][split]:
+            with np.load(checked(item["payload"]), allow_pickle=False) as data:
+                indices, indptr, values = (data[key] for key in ("indices", "indptr", "matrix_data"))
+                rows, direction, errors = (data[key] for key in ("native_rows", "directions", "errors"))
+            n = len(rows)
+            if (n < 2 or rows.shape != (n,) or rows.dtype.kind not in "iu" or len(np.unique(rows)) != n
+                    or np.any(rows < 0) or direction.shape != (n, self.recipe["rank"])
+                    or errors.shape != (n, item["count"]) or not item["count"]
+                    or not np.isfinite(direction).all() or not np.isfinite(errors).all()
+                    or not np.isfinite(values).all()):
+                raise ValueError("Prepared spectral support has malformed operators or mode arrays")
+            digest = hashlib.sha256(rows.astype("<i8", copy=False).tobytes()).hexdigest()
+            if digest != item["support_hash"]:
+                raise ValueError("Prepared spectral support differs from its address manifest")
+            matrix = sparse.csr_matrix((values, indices, indptr), shape=(n, n))
+            matrix.check_format(full_check=True)
+            support = Support(matrix, rows, np.zeros((n, 3)), direction)
+            results.append((support, torch.as_tensor(errors, dtype=torch.float32, device=self.device)))
+            total += item["count"]
+        if total != self.recipe["tier_counts"][tier][split]:
+            raise ValueError("Spectral split counts differ from the frozen recipe")
+        return results
+
+
 def model_for(recipe, device):
     return FixedCoarseBasis(rank=recipe["rank"], width=recipe["width"],
-                            processor_size=recipe["processors"]).to(device)
+                            processor_size=recipe["processors"],
+                            protected_prefix=recipe.get("protected_prefix", 0)).to(device)
 
 
 def stop_reason(started, local_seconds):
@@ -247,6 +306,8 @@ def train(args, recipe, bank, wall_start):
         prior_stage = dict(checkpoint=transition["checkpoint"], recipe=transition["recipe"],
                            previous_epoch=start_epoch, previous_best_epoch=prior["best_epoch"],
                            same_architecture=True, optimizer_and_rng_continued=True)
+        if "spectral_dataset" in recipe:
+            prior_stage["empirical_recipe_changed"] = True
 
     train_cases = bank.samples("train", args.tier)
     dev_cases = bank.samples("dev", args.tier)
@@ -311,6 +372,10 @@ def train(args, recipe, bank, wall_start):
                    model=ref(frozen), stop_reason=stop, best_dev=best_loss, best_epoch=best_epoch,
                    split_counts=recipe["tier_counts"][args.tier], fresh_evaluation_opened=False,
                    field_labels_opened=False, prior_stage=prior_stage, trace=trace)
+    if "spectral_dataset" in recipe:
+        payload["spectral_dataset"] = recipe["spectral_dataset"]
+        payload["protected_prefix"] = recipe["protected_prefix"]
+        payload["new_epochs"] = [row for row in trace if prior_stage is None or row["epoch"] > prior_stage["previous_epoch"]]
     if args.device.startswith("cuda"):
         payload["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
         payload["peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
@@ -425,7 +490,10 @@ def main(argv=None):
 
     args.output.mkdir(parents=True, exist_ok=args.resume or args.mode != "train")
     wall_start = time.perf_counter()
-    bank = NativeBank(recipe, args.device)
+    spectral = "spectral_dataset" in recipe
+    if spectral and args.mode != "train":
+        parser.error("Prepared spectral recipe requires separately pinned materialization or evaluation inputs")
+    bank = SpectralSupportBank(recipe, args.device) if spectral else NativeBank(recipe, args.device)
     if args.mode == "train":
         train(args, recipe, bank, wall_start)
     elif args.mode == "materialize":

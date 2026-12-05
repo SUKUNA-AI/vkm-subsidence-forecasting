@@ -176,6 +176,7 @@ def advance_dispatched(adopted, bound, fields, begin, end, output, *,
     if dt <= 0 or dt % 2 or set(routes_by_dt) - {dt, dt // 2}:
         raise ValueError("Routes must bind the full or half interval of this step")
 
+    dispatch_started = perf_counter()
     attempted = []
     decisions = []
     candidates = {}
@@ -231,6 +232,7 @@ def advance_dispatched(adopted, bound, fields, begin, end, output, *,
                     raise ValueError("A complete alternate factor requires an independently pinned deterministic route")
                 selected_overrides[dt_s] = factory
 
+    decision_s = perf_counter() - dispatch_started
     tally_before = dict(bound.tally)
     try:
         hook_arguments = {"factor_overrides": selected_overrides} if selected_overrides else {}
@@ -243,9 +245,14 @@ def advance_dispatched(adopted, bound, fields, begin, end, output, *,
             put_receipt(output / "SOLVER_DISPATCH.json",
                         dict(status="HOLD", error=f"{type(error).__name__}: {error}",
                              decisions=decisions, attempted=attempted,
+                             dispatch_timing=dict(route_choice_s=decision_s,
+                                                  elapsed_before_receipt_s=perf_counter()-dispatch_started),
                              learned_contribution_committed=False))
         raise
 
+    provenance["dispatch_timing"] = dict(
+        route_choice_s=decision_s, elapsed_before_receipt_s=perf_counter()-dispatch_started,
+    )
     try:
         return fields_out, step, _seal_dispatch(output, dt, decisions, attempted, selected_routes, accept, provenance)
     except BaseException:
@@ -278,6 +285,7 @@ def _seal_dispatch(output, dt, decisions, attempted, selected_routes, accept, pr
                    complete_state_guard="APPLIED" if accept is not None else "ORIGINAL_ADOPTED",
                    prior_fields_unchanged=provenance["prior_fields_unchanged"],
                    calendar_write=provenance["calendar_write"],
+                   dispatch_timing=provenance["dispatch_timing"], native_step_timing=provenance.get("timing"),
                    decisions=decisions, attempted=attempted, linear_calls=calls)
     put_receipt(output / "SOLVER_DISPATCH.json", receipt)
     return receipt

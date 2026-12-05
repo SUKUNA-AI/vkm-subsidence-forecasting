@@ -35,12 +35,17 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
         begin = time.monotonic()
         reason = "NO_CANDIDATE"
         relative = None
+        measured = dict(candidate_s=0.0, residual_check_s=0.0, authority_s=0.0)
         if candidate is not None:
             if candidate.expected_matrix_digest != digest:
                 reason = "WRONG_OPERATOR_IDENTITY"
             else:
                 try:
-                    proposal = candidate.action(rhs.copy())
+                    proposed_at = time.monotonic()
+                    try:
+                        proposal = candidate.action(rhs.copy())
+                    finally:
+                        measured["candidate_s"] = time.monotonic() - proposed_at
                     if not isinstance(proposal, np.ndarray) or proposal.shape != rhs.shape:
                         reason = "WRONG_SHAPE"
                     elif proposal.dtype != np.float64:
@@ -48,13 +53,16 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
                     elif not np.isfinite(proposal).all():
                         reason = "NONFINITE"
                     else:
+                        residual_started = time.monotonic()
                         relative = float(np.linalg.norm(matrix @ proposal - rhs)
                                          / max(1., np.linalg.norm(rhs)))
+                        measured["residual_check_s"] = time.monotonic() - residual_started
                         if np.isfinite(relative) and relative <= LINEAR_RTOL:
                             result = proposal.copy()
                             calls.append(dict(dt_s=dt_s, kind="CANDIDATE_ACCEPTED",
                                               solver=candidate.name, relative_residual=relative,
-                                              elapsed_s=time.monotonic()-begin, factor_fallback=False))
+                                              elapsed_s=time.monotonic()-begin, factor_fallback=False,
+                                              timing_s=measured))
                             return result
                         reason = "RESIDUAL_LIMIT"
                 except (ArithmeticError, MemoryError, RuntimeError, TypeError, ValueError):
@@ -64,11 +72,13 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
                         relative_residual=relative if relative is None or np.isfinite(relative) else None)
         if complete_override:
             calls.append({**rejected, "elapsed_s": time.monotonic()-begin,
-                          "factor_fallback": False, "complete_override_rejected": True})
+                          "factor_fallback": False, "complete_override_rejected": True, "timing_s": measured})
             raise FactorOverrideRejected(f"Complete alternate factor failed its trial: {reason}")
+        authority_started = time.monotonic()
         result = authority(rhs)
+        measured["authority_s"] = time.monotonic() - authority_started
         calls.append({**rejected, "elapsed_s": time.monotonic()-begin,
-                      "factor_fallback": candidate is not None})
+                      "factor_fallback": candidate is not None, "timing_s": measured})
         return result
 
     return solve
@@ -109,24 +119,41 @@ def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept
         raise ValueError("A native candidate needs an explicit complete-step admission rule")
     if set(factor_overrides or {}) - set(candidates):
         raise ValueError("A complete factor override needs a jointly admitted candidate")
+    bound_started = time.monotonic()
     initial = bound.engine.fields_sha(fields)
     original_tally = dict(bound.tally)
     calendar = adopted.pin(bound.store / "checkpoint.json")
     output.mkdir(parents=True, exist_ok=False)
     calls = []
+    step_timing = {}
 
     def try_step(tag, chosen, overrides=None):
+        timing = dict(snapshot_and_setup_s=0.0, adopted_step_s=0.0, extra_candidate_admission_s=0.0)
+        step_timing[tag] = timing
+        setup_started = time.monotonic()
         path = output / tag
         path.mkdir()
         clone = trial_bound(bound, chosen, calls, factor_overrides=overrides)
         snapshot = {name: array.copy() for name, array in fields.items()}
-        result, record = clone.step(snapshot, begin, end, path)
+        timing["snapshot_and_setup_s"] = time.monotonic() - setup_started
+        started = time.monotonic()
+        try:
+            result, record = clone.step(snapshot, begin, end, path)
+        finally:
+            # This includes the original solve, physical memory and step guards.
+            timing["adopted_step_s"] = time.monotonic() - started
         return result, record, clone.tally
 
     try:
         result, step, tally = try_step("trial", candidates, factor_overrides)
-        if accept is not None and not accept(result, step):
-            raise ValueError("Additional comparison rejected the full candidate physical step")
+        if accept is not None:
+            admission_started = time.monotonic()
+            try:
+                accepted = accept(result, step)
+            finally:
+                step_timing["trial"]["extra_candidate_admission_s"] = time.monotonic() - admission_started
+            if not accepted:
+                raise ValueError("Additional comparison rejected the full candidate physical step")
         route = "TRIAL_PASSED"
     except (ArithmeticError, AssertionError, RuntimeError, ValueError) as error:
         if not factor_overrides and not any(row["kind"] == "CANDIDATE_ACCEPTED" for row in calls):
@@ -144,7 +171,11 @@ def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept
                     and calendar == adopted.pin(bound.store / "checkpoint.json"),
                     "Detached native step changed accepted prior state, budget or calendar")
     bound.tally = dict(tally)
-    return result, step, dict(route=route, linear_calls=calls, prior_fields_unchanged=True, calendar_write=False)
+    return result, step, dict(
+        route=route, linear_calls=calls, prior_fields_unchanged=True, calendar_write=False,
+        timing=dict(end_to_end_s=time.monotonic()-bound_started, attempts=step_timing,
+                    inner_solve_time_is_subset_of_adopted_step=True),
+    )
 
 
 def compare_states(model, reference, value):

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import eigvalsh
+from scipy.linalg import cho_solve, eigvalsh
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 import torch
 from torch import nn
@@ -13,13 +13,16 @@ from torch import nn
 class FixedCoarseBasis(nn.Module):
     """The candidate basis is generated before any solve RHS is known."""
 
-    def __init__(self, rank=4, width=16, processor_size=1):
+    def __init__(self, rank=4, width=16, processor_size=1, *, protected_prefix=0):
         super().__init__()
         from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
 
         if rank < 2:
             raise ValueError("A coarse block requires at least two directions")
+        if not isinstance(protected_prefix, int) or not 0 <= protected_prefix < rank:
+            raise ValueError("Protected local directions must leave learned capacity")
         self.rank = rank
+        self.protected_prefix = protected_prefix
         self.network = BiStrideMeshGraphNet(
             input_dim_nodes=5 + 2 * rank, input_dim_edges=4, output_dim=rank,
             processor_size=processor_size, num_mesh_levels=1, num_layers_bistride=1,
@@ -34,8 +37,11 @@ class FixedCoarseBasis(nn.Module):
         features = torch.cat((graph.static_features, anchors, global_modes), dim=1)
         update = self.network(features, graph.edge_features, graph.graph,
                               (graph.edges, graph.coarse_edges), (graph.representatives,))
-        # Keep the fixed mode anchors present with an initially small update.
-        return anchors + 0.1 * update
+        proposal = anchors + 0.1 * update
+        if self.protected_prefix:
+            count = self.protected_prefix
+            return torch.cat((anchors[:, :count], proposal[:, count:]), dim=1)
+        return proposal
 
 
 def algebraic_supports(matrix, target_rows):
@@ -171,7 +177,7 @@ def checked_gram(matrix, basis):
                           float(defect), float(residual))
 
 
-def additive_inverse(matrix, basis, factor, *, device):
+def additive_inverse(matrix, basis, factor, *, device, cached_inverse_layout=None):
     """Construct the fixed linear SPD inverse preconditioner on the selected device."""
     diagonal = matrix.diagonal()
     if np.any(diagonal <= 0) or not np.isfinite(diagonal).all():
@@ -185,14 +191,37 @@ def additive_inverse(matrix, basis, factor, *, device):
 
     z = tensor(basis.tocsr())
     zt = tensor(basis.T.tocsr())
-    lower = torch.as_tensor(factor.lower, dtype=torch.float64, device=device)
     inverse_diagonal = torch.as_tensor(1.0 / diagonal, dtype=torch.float64, device=device)[:, None]
+
+    if cached_inverse_layout is None:
+        lower = torch.as_tensor(factor.lower, dtype=torch.float64, device=device)
+
+        def project(block):
+            coarse = torch.sparse.mm(zt, block)
+            projected = torch.cholesky_solve(coarse, lower, upper=False)
+            return torch.sparse.mm(z, projected)
+    else:
+        from vkm_world.representations.world0.batched_native_pcg import csr_matmul
+
+        if cached_inverse_layout not in {"row", "column", "matvec_columns"}:
+            raise ValueError("Unknown qualified layout for the fixed coarse inverse")
+        identity = np.eye(factor.lower.shape[0])
+        inverse = cho_solve((factor.lower, True), identity)
+        inverse = (inverse + inverse.T) * 0.5
+        gram = factor.lower @ factor.lower.T
+        defect = np.linalg.norm(gram @ inverse - identity, ord=np.inf)
+        if not (defect <= 1e-10 and eigvalsh(inverse, subset_by_index=[0, 0])[0] > 0):
+            raise ValueError("Cached inverse failed its FP64 SPD reconstruction")
+        resident_inverse = torch.as_tensor(inverse, dtype=torch.float64, device=device)
+
+        def project(block):
+            coarse = csr_matmul(zt, block, layout=cached_inverse_layout)
+            projected = resident_inverse @ coarse
+            return csr_matmul(z, projected, layout=cached_inverse_layout)
 
     def apply(block):
         if block.ndim != 2 or block.shape[0] != basis.shape[0] or block.dtype != torch.float64:
             raise ValueError("Expected FP64 column block on the fixed equilibrated carrier")
-        coarse = torch.sparse.mm(zt, block)
-        projected = torch.cholesky_solve(coarse, lower, upper=False)
-        return inverse_diagonal * block + torch.sparse.mm(z, projected)
+        return inverse_diagonal * block + project(block)
 
     return apply
