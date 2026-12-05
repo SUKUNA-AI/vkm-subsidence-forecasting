@@ -232,7 +232,7 @@ def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rto
 @dataclass(frozen=True)
 class GoalCandidate:
     action: str
-    errors: Sequence[float]
+    errors: Sequence[float] | None
     wall_s: float
     bytes_required: int
     guards_pass: bool
@@ -247,41 +247,57 @@ class GoalDecision:
 
 def choose_goal_action(current: GoalCandidate, alternatives: Sequence[GoalCandidate], tolerances, *,
                        memory_bytes_limit: int, stable_steps: int, coarsen_dwell_steps: int) -> GoalDecision:
-    """Select an already measured alternative under independently supplied guards."""
+    """Select a measured route under independently supplied physical guards.
+
+    An unknown error budget cannot qualify a representation. Solver switches
+    require lower measured cost, and only coarsening has a dwell period.
+    """
     budget = _array(tolerances, 1, "positive goal tolerances")
     counts = (stable_steps, coarsen_dwell_steps, memory_bytes_limit)
     if np.any(budget <= 0.) or any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in counts) or memory_bytes_limit == 0:
         raise ValueError("positive budgets and nonnegative dwell are required")
 
     def severity(item):
+        if (not np.isfinite(item.wall_s) or item.wall_s <= 0. or type(item.bytes_required) is not int
+                or item.bytes_required < 0):
+            raise ValueError("Nonnegative allocation and positive measured wall cost required")
+        if item.errors is None:
+            return None
         errors = _vector(item.errors, len(budget), "goal indicators")
-        if np.any(errors < 0.) or not np.isfinite(item.wall_s) or item.wall_s <= 0. or not isinstance(item.bytes_required, int) or item.bytes_required < 0:
-            raise ValueError("nonnegative errors and finite measured cost required")
+        if np.any(errors < 0.):
+            raise ValueError("Nonnegative goal bounds required")
         return float(np.max(errors / budget))
 
     baseline = severity(current)
-    if current.action != "CURRENT" or any(x.action not in {"REFINE", "COARSEN", "FALLBACK"} for x in alternatives):
-        raise ValueError("use explicit current, refine, coarsen and fallback options")
+    enrichments = {"REFINE", "ENRICH", "REFINE_TIME"}
+    repairs = enrichments | {"REBUILD", "SWITCH_SOLVER", "FALLBACK"}
+    if current.action != "CURRENT" or any(x.action not in repairs | {"COARSEN"} for x in alternatives):
+        raise ValueError("Use a recognized current, adaptation or solver action")
     scores = [(i, item, severity(item)) for i, item in enumerate(alternatives)]
-    safe = [(i, item, score) for i, item, score in scores if item.guards_pass and item.bytes_required <= memory_bytes_limit]
-    if current.guards_pass and current.bytes_required <= memory_bytes_limit and baseline <= 1:
+    safe = [(i, item, score) for i, item, score in scores
+            if item.guards_pass and item.bytes_required <= memory_bytes_limit and score is not None]
+    if (current.guards_pass and current.bytes_required <= memory_bytes_limit
+            and baseline is not None and baseline <= 1):
+        cheaper_actions = {"SWITCH_SOLVER"}
+        if stable_steps >= coarsen_dwell_steps:
+            cheaper_actions.add("COARSEN")
         candidates = [(i, item, score) for i, item, score in safe
-                      if item.action == "COARSEN" and score <= 1 and item.wall_s < current.wall_s]
-        if stable_steps >= coarsen_dwell_steps and candidates:
-            i, _, _ = min(candidates, key=lambda x: (x[1].wall_s, x[2], x[0]))
-            return GoalDecision("COARSEN", i, True)
+                      if item.action in cheaper_actions and score <= 1 and item.wall_s < current.wall_s]
+        if candidates:
+            i, item, _ = min(candidates, key=lambda x: (x[1].wall_s, x[2], x[0]))
+            return GoalDecision(item.action, i, True)
         return GoalDecision("RETAIN", None, True)
     # An invalid physical candidate has no quantitative basis for comparing goal errors.
-    refinements = [(i, item, score) for i, item, score in safe
-                   if item.action == "REFINE" and (score <= 1 or current.guards_pass and score < baseline)]
-    fallbacks = [(i, item, score) for i, item, score in safe if item.action == "FALLBACK" and score <= 1]
-    accepted = [(i, item, score) for i, item, score in (*refinements, *fallbacks) if score <= 1]
+    accepted = [(i, item, score) for i, item, score in safe if item.action in repairs and score <= 1]
     if accepted:
         i, item, _ = min(accepted, key=lambda x: (x[1].wall_s, x[2], x[0]))
         return GoalDecision(item.action, i, True)
-    if refinements:
-        i, _, _ = max(refinements, key=lambda x: ((baseline - x[2]) / x[1].wall_s, -x[0]))
-        return GoalDecision("REFINE", i, False)
+    if current.guards_pass and baseline is not None:
+        refinements = [(i, item, score) for i, item, score in safe
+                       if item.action in enrichments and score < baseline]
+        if refinements:
+            i, item, _ = max(refinements, key=lambda x: ((baseline - x[2]) / x[1].wall_s, -x[0]))
+            return GoalDecision(item.action, i, False)
     return GoalDecision("HOLD", None, False)
 
 

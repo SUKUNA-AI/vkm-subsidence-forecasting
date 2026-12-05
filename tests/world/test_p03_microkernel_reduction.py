@@ -195,3 +195,20 @@ def test_goal_error_conservative_ownership_and_hysteresis():
     better = GoalCandidate("REFINE", [.3, .3], 5., 90, True)
     decision = pick(needs_work, [smaller, better])
     assert (decision.action, decision.alternative_index, decision.meets_budget) == ("REFINE", 1, False)
+
+
+def test_native_adaptation_requires_qualified_cost_and_error():
+    def pick(current, alternatives):
+        return choose_goal_action(current, alternatives, [.1], memory_bytes_limit=100,
+                                  stable_steps=0, coarsen_dwell_steps=3)
+
+    direct = GoalCandidate("CURRENT", [.03], 2., 80, True)
+    unknown = GoalCandidate("CURRENT", None, 2., 80, True)
+    fast = GoalCandidate("SWITCH_SOLVER", [.04], 1., 70, True)
+    invalid = GoalCandidate("SWITCH_SOLVER", [.01], .1, 50, False)
+    assert pick(direct, [invalid, fast]).alternative_index == 1
+    assert pick(unknown, [GoalCandidate("ENRICH", None, .1, 70, True)]).action == "HOLD"
+    assert pick(unknown, [GoalCandidate("REBUILD", [.02], 8., 95, True)]).action == "REBUILD"
+    time_refinement = GoalCandidate("REFINE_TIME", [.04], 3., 90, True)
+    over_budget = GoalCandidate("CURRENT", [.2], 2., 80, True)
+    assert pick(over_budget, [time_refinement]).action == "REFINE_TIME"
