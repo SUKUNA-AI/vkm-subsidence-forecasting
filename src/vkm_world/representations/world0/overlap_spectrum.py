@@ -52,8 +52,6 @@ def local_overlap_spectrum(neumann, overlap, weights, *, cutoff, null_rtol=1e-12
         raise ValueError("Overlap pencil metric is indefinite")
     finite = b_values > b_tol
     nfinite = int(np.count_nonzero(finite))
-    if nfinite == 0:
-        return LocalOverlapSpectrum(np.empty(0), np.empty((len(a), 0)), np.empty(0), 0, 0)
     active = b_basis[:, finite]
     zero = b_basis[:, ~finite]
     harmonic = active
@@ -73,6 +71,10 @@ def local_overlap_spectrum(neumann, overlap, weights, *, cutoff, null_rtol=1e-12
             raise ValueError("A common-null direction has inconsistent local coupling")
         harmonic = active - zero[:, kernel_positive] @ (
             coupling[kernel_positive] / kernel_values[kernel_positive, None]
+        )
+    if nfinite == 0:
+        return LocalOverlapSpectrum(
+            np.empty(0), np.empty((len(a), 0)), np.empty(0), 0, common_nullity
         )
     whiten = harmonic / np.sqrt(b_values[finite])
     finite_form = whiten.T @ a @ whiten

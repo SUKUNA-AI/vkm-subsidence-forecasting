@@ -33,3 +33,13 @@ def test_coarse_cutoff_is_side_sensitive():
     result = local_overlap_spectrum(a, np.eye(3), np.ones(3), cutoff=.1)
     assert_allclose(result.eigenvalues, [.01])
     assert_allclose(np.abs(result.functions[:, 0]), [1., 0., 0.])
+
+
+def test_empty_overlap_does_not_hide_bad_local_energy_or_common_null():
+    overlap = np.zeros((2, 2))
+    with pytest.raises(ValueError, match="indefinite"):
+        local_overlap_spectrum(np.diag([-1., 1.]), overlap, np.ones(2), cutoff=.6)
+    empty = local_overlap_spectrum(np.diag([0., 1.]), overlap, np.ones(2), cutoff=.6)
+    assert empty.overlap_rank == 0
+    assert empty.common_nullity == 1
+    assert empty.functions.shape == (2, 0)
