@@ -293,6 +293,14 @@ class PackedPhysicalPorts:
             raise ValueError("Paired outward normals must oppose")
         return left_slice, right_slice
 
+    def aligned_incidence_slices(self, left, right):
+        """Validate a tied/contact pair and return its two packed row slices."""
+        self.incidence_slice(left)
+        kind = self.incidences[left].boundary
+        if kind not in {PortBoundary.TIED, PortBoundary.CONTACT}:
+            raise ValueError("Shared incidence slices require a qualified tied or contact pair")
+        return self._paired(left, right, kind)
+
     def tied_jump(self, native_vector, left, right):
         """Only for tied sides. Contact jumps retain their declared contact law."""
         a, b = self._paired(left, right, PortBoundary.TIED)
@@ -307,4 +315,5 @@ class PackedPhysicalPorts:
         a, b = self._paired(left, right, kind)
         f = _vector(force, a.stop - a.start, "Common integrated force")
         return self.trace[a, :].T @ f - self.trace[b, :].T @ f
+
 

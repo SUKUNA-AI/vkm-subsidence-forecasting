@@ -91,3 +91,13 @@ def test_complete_packet_round_trip_keeps_ragged_metadata_and_masks(tmp_path):
         np.testing.assert_array_equal(result.fields[name].valid, packet.fields[name].valid)
     with pytest.raises(FileExistsError):
         write_signed_packet(path, packet)
+
+
+def test_public_pair_slices_validate_orientation_without_applying_the_map():
+    R = sparse.eye(4)
+    port = PackedPhysicalPorts(R, [0, 2, 4], [incidence(1), incidence(-1)], carrier_id="operator")
+    assert port.aligned_incidence_slices(0, 1) == (slice(0, 2), slice(2, 4))
+    with pytest.raises(ValueError, match="oriented"):
+        port.aligned_incidence_slices(1, 0)
+    with pytest.raises(IndexError):
+        port.aligned_incidence_slices(-1, 1)
