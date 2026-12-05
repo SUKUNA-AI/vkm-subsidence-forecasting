@@ -126,6 +126,30 @@ def test_original_fp64_objective_and_actual_global_preserve_bypass(model_case):
         objective(coefficients, r, -teacher, global_seed=seed)
 
 
+def test_independent_comparator_readback_on_separate_smoke_case(monkeypatch, model_case):
+    from pathlib import Path
+
+    from vkm_world.representations.world0.structured_pse import PhysicsStructuredEncoder
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/amhf_p07"))
+    from pse_independent_eval import measure
+    from pse_training_pilot import case_resources
+
+    source = dict(nodes=8, family="serial", carrier="test-smoke", operator_seed=130, case_seeds=[131])
+    _, specs, _, _, _ = case_resources(source, "cpu")
+    model = PhysicsStructuredEncoder(specs, edge_kind_names=("shared_physical_port",), width=16,
+                                     coarse_levels=2, processor_size=1).eval()
+    _, measured = measure(source, {}, model)
+    arms = measured["cases"][0]["arms"]
+    assert set(arms) == {"direct_reuse", "classic_iterative", "global_only", "frozen_local", "frozen_global",
+                         "frozen_with_three_sweeps_original"}
+    for arm in ("global_only", "frozen_local", "frozen_global", "frozen_with_three_sweeps_original"):
+        candidate = arms[arm]
+        assert candidate["raw"]["relative"] > 0.
+        assert candidate["final"]["relative"] <= 1e-10
+        assert (candidate["corrected"] is None) == (candidate["route"] == "EXACT_FALLBACK")
+
+
 def test_improper_oriented_pair_rejected_and_guard_has_original_fallback(model_case):
     from vkm_world.representations.world0.p03_neural import (
         SparseOperatorGraph,

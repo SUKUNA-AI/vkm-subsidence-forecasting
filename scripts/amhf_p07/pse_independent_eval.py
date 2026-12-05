@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from pathlib import Path
+from statistics import median
 from time import perf_counter
 
 import numpy as np
@@ -55,6 +56,7 @@ def measure(source, frozen, model):
         model.eval()
     n = a.shape[0]
     original = SparseOperatorGraph(a, np.zeros((n, 3)))
+    original_view = original.tensors("cpu", torch.float64)
     setup_s = perf_counter() - setup_begin
     direct_begin = perf_counter()
     direct = factorized(a.tocsc())
@@ -80,10 +82,18 @@ def measure(source, frozen, model):
         cold = solve_corrected(original, residual)
         arms = dict(direct_reuse=authority, classic_iterative=dict(seconds=cold.elapsed_s,
                     iterations=cold.iterations, **defects(cold.value)))
+        @torch.no_grad()
+        def old_three_sweeps():
+            old_seed = original_view.global_action(torch.tensor(residual[:, None], dtype=torch.float64), sweeps=3)
+            global_seed = old_seed[:, 0].numpy()
+            local = model(bound, frame, residual, global_seed=global_seed).numpy()
+            return decoder.components(residual, local, global_seed=global_seed)
+
         variants = (
             ("global_only", lambda: decoder.components(residual, np.zeros(decoder.lift.shape[1]),
              global_seed=global_action(residual, operator_sha256=decoder.operator_sha256))),
             ("frozen_local", lambda: model.propose(bound, frame, residual, operator_sha256=decoder.operator_sha256)),
+            ("frozen_with_three_sweeps_original", old_three_sweeps),
             ("frozen_global", lambda: model.propose(bound, frame, residual, operator_sha256=decoder.operator_sha256,
              global_action=global_action)),
         )
@@ -112,7 +122,7 @@ def measure(source, frozen, model):
                              extra_exact_fallback_s=fallback_s, reused_s=feature_s + raw_s + measured.elapsed_s + fallback_s)
         cases.append(dict(seed=seed, feature_s=feature_s, arms=arms))
     routes = {key: Counter(row["arms"][key]["route"] for row in cases)
-              for key in ("global_only", "frozen_local", "frozen_global")}
+              for key in ("global_only", "frozen_local", "frozen_with_three_sweeps_original", "frozen_global")}
     return model, dict(operator_sha256=decoder.operator_sha256, source=source["carrier"], family=source["family"],
                        cases=cases, setup_s=setup_s, direct_factor_setup_s=direct_setup_s, routes=routes)
 
@@ -142,6 +152,23 @@ def main():
         model, results = measure(row, frozen, model)
         evidence["cases"].append(results)
         put(args.out / "D06_EVALUATION.json", evidence)
+    flat = [row["arms"] for source in evidence["cases"] for row in source["cases"]]
+    compare = {}
+    for arm in ("global_only", "frozen_local", "frozen_with_three_sweeps_original", "frozen_global"):
+        candidate = [row[arm] for row in flat]
+        compare[arm] = dict(
+            routes=Counter(row["route"] for row in candidate),
+            raw_median_relative=median(row["raw"]["relative"] for row in candidate),
+            final_max_relative=max(row["final"]["relative"] for row in candidate),
+            goal_max_abs_m=max(max(row["final"]["goals_abs_m"]) for row in candidate),
+            median_reused_s=median(row["reused_s"] for row in candidate),
+            median_iterations=median(row["iterations"] for row in candidate),
+            strict_iteration_wins=sum(row[arm]["iterations"] < row["classic_iterative"]["iterations"] for row in flat),
+            strict_time_wins=sum(row[arm]["reused_s"] < row["classic_iterative"]["seconds"] for row in flat),
+        )
+    evidence["summary"] = dict(cases=len(flat), numerical_operators=len(rows), arms=compare,
+                               classic_median_s=median(row["classic_iterative"]["seconds"] for row in flat),
+                               exact_reuse_median_s=median(row["direct_reuse"]["seconds"] for row in flat))
     evidence["status"] = "SCOPED_PASS"
     put(args.out / "D06_EVALUATION.json", evidence)
 
