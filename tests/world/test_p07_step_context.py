@@ -56,10 +56,12 @@ def test_contextual_candidate_stale_operator_or_step_is_not_called():
     assert [row["kind"] for row in calls] == ["MISSING_STEP_CONTEXT","WRONG_STEP_CONTEXT","WRONG_STEP_CONTEXT"]
 
 
-def test_native_adapter_passes_actual_half1_parent_into_half2(tmp_path):
+def _bound(tmp_path, evaluated=None):
     def field_sha(fields):
         return {key:array_digest(value) for key,value in fields.items()}
     def substep(model, cohorts, fields, dt, factor):
+        if evaluated is not None:
+            evaluated.append(dt)
         u = factor["solve"](fields["U"] + fields["Q"] + dt)
         return {**fields,"U":u,"Q":.5*(fields["Q"]+u)}, {"dt":dt}
     bound = object.__new__(adopted.BoundInterval)
@@ -77,6 +79,12 @@ def test_native_adapter_passes_actual_half1_parent_into_half2(tmp_path):
     digest = hook.matrix_digest(matrix)
     bound.factor = lambda _: {"A":matrix,"solve":lambda rhs:rhs}
     bound.remaining = lambda:None
+    return bound, digest
+
+
+def test_native_adapter_passes_actual_half1_parent_into_half2(tmp_path):
+    bound, digest = _bound(tmp_path)
+    field_sha = bound.engine.fields_sha
     seen = []
     def action(rhs,ctx):
         seen.append((ctx.phase,ctx.parent_sha256,ctx.field_sha256["Q"]))
@@ -93,3 +101,34 @@ def test_native_adapter_passes_actual_half1_parent_into_half2(tmp_path):
     assert field_sha(end) == second["result_field_sha256"]
     assert all(row["kind"] == "CANDIDATE_ACCEPTED" for row in provenance["linear_calls"])
     assert field_sha(orig) == full["parent_field_sha256"]
+
+
+@pytest.mark.parametrize("defect",["stale_parent","full_operator","shifted_clock","equal_matrix_wrong_duration"])
+def test_bad_half2_context_is_rejected_before_solving(tmp_path,defect):
+    evaluated = []
+    bound, identical_digest = _bound(tmp_path,evaluated)
+    initial = _fields()
+    full_digest = identical_digest if defect=="equal_matrix_wrong_duration" else hook.matrix_digest(
+        eye(2,format="csr")*2)
+
+    def prepare(phase,left,right,recipe,cursor,parent,tags):
+        correct = full_digest if phase=="FULL" else identical_digest
+        proposed = correct
+        if phase=="HALF2":
+            if defect=="stale_parent":
+                parent = initial
+            elif defect=="full_operator":
+                proposed = full_digest
+            elif defect=="shifted_clock":
+                left,right = left+1,right+1
+            else:
+                # With a constant tangent (S=0), full and half matrix hashes
+                # deliberately coincide. The longer duration remains invalid.
+                right += (right-left)
+        ctx = StepContext(phase,left,right,recipe,proposed,cursor,parent,tags)
+        return {"step_operator_sha256":correct,"solve":lambda rhs:rhs}, ctx
+
+    decision="stale physical parent" if defect=="stale_parent" else "wrong bound operator, scope or clock"
+    with pytest.raises(ValueError,match=decision):
+        bound.paired_with_context(initial,0,4,prepare)
+    assert evaluated == [4,2]

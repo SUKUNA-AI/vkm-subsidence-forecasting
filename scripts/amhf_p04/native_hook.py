@@ -138,7 +138,7 @@ def trial_bound(bound, candidates, calls, factor_overrides=None):
         dt = right - left
         _, digest, _, _ = prepare(dt)
         context = StepContext(phase, left, right, recipe, digest, cursor, parent, cohorts)
-        return wrapped(dt, context), context
+        return {**wrapped(dt, context), "step_operator_sha256": digest}, context
 
     if needs_context:
         if not hasattr(clone, "paired_with_context"):

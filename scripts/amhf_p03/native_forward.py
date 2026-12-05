@@ -218,10 +218,17 @@ class BoundInterval:
 
         def substep(parent, left, right, phase):
             self.remaining()
+            cursor = self.node['research_cursor']
+            tags = tuple(item['tag'] for item in self.cohorts)
             factors, context = prepare_factor(
-                phase, left, right, self.recipe_sha256, self.node['research_cursor'], parent,
-                tuple(item['tag'] for item in self.cohorts),
+                phase, left, right, self.recipe_sha256, cursor, parent, tags,
             )
+            require((context.phase, context.begin_s, context.end_s) == (phase, left, right)
+                    and context.recipe_sha256 == self.recipe_sha256 and context.event_cursor == cursor
+                    and context.cohort_tags == tags and context.operator_sha256 == factors.get('step_operator_sha256'),
+                    'Native substep context has wrong bound operator, scope or clock')
+            require(dict(context.field_sha256) == engine.fields_sha(parent),
+                    'Native substep context has a stale physical parent')
             updated, summary = engine.substep(self.model, self.cohorts, parent, right-left, factors)
             require(dict(context.field_sha256) == engine.fields_sha(parent),
                     'Native substep modified its physical parent')
