@@ -78,6 +78,14 @@ def test_real_3d_signed_block_action_and_resident_packing(structured, monkeypatc
     np.testing.assert_allclose(blocks.matrix @ v, decoder.lift.T @ (matrix @ (decoder.lift @ v)), rtol=2e-15)
     frame, rhs, target = fixture.sample(177)
     np.testing.assert_allclose(matrix @ target, rhs)
+    raw_u = np.zeros(3 * len(fixture.vertices))
+    raw_u[fixture.free] = target
+    strains = np.einsum("ijk,ik->ij", fixture.B, raw_u[fixture.tet_dofs])
+    elements = fixture.vertices[fixture.tetra]
+    reference = (elements[:, 1:] - elements[:, :1]).transpose(0, 2, 1)
+    volume = np.abs(np.linalg.det(reference)) / 6.
+    integrated = np.einsum("i,ij,ijk,ik->", volume, strains, fixture.C, strains)
+    np.testing.assert_allclose(integrated, target @ rhs, rtol=2e-14)
     base, remaining = blocks.complement_rhs(rhs)
     assert np.linalg.norm(decoder.protected.T @ remaining) / np.linalg.norm(rhs) < 1e-14
     resident = ResidentPSECarrier(structured.schema, fixture.binding, blocks, device="cpu")
@@ -97,6 +105,29 @@ def test_real_3d_signed_block_action_and_resident_packing(structured, monkeypatc
     np.testing.assert_array_equal(zero.value, 0.)
     with pytest.raises(ValueError, match="Original operator"):
         structured.propose(resident, frame, rhs, operator_sha256="0" * 64)
+
+
+def test_same_geometry_with_opposite_signed_memory_produces_different_raw_output(structured, monkeypatch):
+    from vkm_world.representations.world0.step_context import StepContext
+    from vkm_world.representations.world0.structured_pse import ResidentPSECarrier
+
+    fixture = physical_case(monkeypatch, source=8)
+    decoder = fixture.binding.decoder
+    n = decoder.matrix.shape[0]
+    rng = np.random.default_rng(576)
+    u = rng.normal(size=n) * 0.001
+    q = rng.normal(size=n) * 0.001
+    rhs = decoder.matrix @ rng.normal(size=n) * 0.001
+    frames = []
+    for sign in (1., -1.):
+        context = StepContext("FULL", 0, 100, decoder.operator_sha256, decoder.operator_sha256, 0,
+                              {"U": u, "Q": sign * q, "D": np.ones(n)})
+        frames.append(fixture.frame(context, np.zeros(n)))
+    resident = ResidentPSECarrier(structured.schema, fixture.binding, fixture.mechanics, device="cpu")
+    a, b = [structured.propose(resident, frame, rhs, operator_sha256=decoder.operator_sha256) for frame in frames]
+    np.testing.assert_array_equal(frames[0].physical.rows["local_Q"].source.values**2,
+                                  frames[1].physical.rows["local_Q"].source.values**2)
+    assert np.linalg.norm(a.learned_complement - b.learned_complement) > 1e-8
 
 
 def test_original_comparator_routes_and_replayable_vectors(structured, monkeypatch, tmp_path):

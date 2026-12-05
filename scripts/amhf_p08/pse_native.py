@@ -238,8 +238,11 @@ def main(argv=None):
         unchanged = input_hash == bound.engine.fields_sha(initial) and calendar == adopted.pin(bound.store / "checkpoint.json")
         if not changed or not unchanged or step["status"] != "PASS":
             raise ValueError("Detached original authority or current HALF2 memory qualification failed")
+        converged = sum(row["kind"] == "CANDIDATE_ACCEPTED" for row in hook["linear_calls"])
         receipt.update(status="SCOPED_PASS", origin=origin_ref, physical_trial_step_status=step["status"],
                        unchanged_parent_calendar=True, half2_current_memory=True, actual_hook=hook,
+                       accepted_linear_candidates=converged,
+                       detached_accepted_learned_calls=converged if hook["route"] == "TRIAL_PASSED" else 0,
                        final_original_state_comparison=compare_states(bound.model, reference, state))
     except Exception as error:
         receipt.update(status="FAILED", error=f"{type(error).__name__}: {error}")
