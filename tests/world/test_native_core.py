@@ -8,6 +8,9 @@ from scipy import sparse
 from vkm_world.representations.world0.native_core import Backend, Layout, NativeCore, NativeCoreError
 
 
+pytestmark = pytest.mark.native_source
+
+
 @pytest.fixture(scope="module")
 def core():
     path = os.environ.get("AMHF_NATIVE_CORE_LIBRARY")

@@ -44,6 +44,7 @@ def test_nodal_binding_rejects_partially_constrained_native_nodes(tmp_path):
         native_functions(binding, {"exact_matrix": source, "matrix_shape": [3, 3]})
 
 
+@pytest.mark.native_source
 @pytest.mark.skipif("AMHF_HYPRE_BRIDGE" not in os.environ, reason="External hypre bridge not configured")
 def test_real_ij_bridge_qualifies_scaled_manufactured_spd(tmp_path):
     # Native answer and goals are analytical; a nontrivial diagonal congruence is in the stream.
