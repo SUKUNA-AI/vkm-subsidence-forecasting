@@ -5,7 +5,7 @@ from scipy.sparse import csr_matrix
 from vkm_world.representations.world0.correction_contract import assess_correction, guarded_correction
 
 
-@pytest.mark.parametrize("scale", [1.e-300, 1.e-14, 1., 1.e300])
+@pytest.mark.parametrize("scale", [np.nextafter(0., 1.), 1.e-300, 1.e-14, 1., 1.e300])
 def test_original_relative_gate_does_not_turn_nonzero_load_into_noop(scale):
     a = csr_matrix(np.eye(2))
     rhs = np.array([scale, -scale])
@@ -14,6 +14,19 @@ def test_original_relative_gate_does_not_turn_nonzero_load_into_noop(scale):
     assert bad.mixed_residual < 1.e-10 if scale < 1.e-10 else bad.mixed_residual == 1.
     assert not bad.passed
     assert assess_correction(a, rhs, rhs).passed
+    assert assess_correction(a, rhs, rhs, reference=rhs, energy_relative_tolerance=1.e-10).passed
+
+
+@pytest.mark.parametrize("scale", [1.e-200, 1.e200])
+def test_complement_descent_and_energy_are_scale_covariant(scale):
+    a = csr_matrix(np.eye(2))
+    ref = scale * np.ones(2)
+    result = guarded_correction(a, ref, [scale, 0.], [0., 2 * scale], reference=ref,
+                                energy_relative_tolerance=1.e-10)
+    assert result.alpha == .5
+    assert result.selected.route == "SCALED_COMPLEMENT"
+    assert result.raw.assessment.relative_energy_error == pytest.approx(np.sqrt(.5))
+    assert result.selected.assessment.relative_energy_error == 0.
 
 
 def test_zero_rhs_never_calls_candidate_or_factor():
@@ -88,3 +101,12 @@ def test_raw_iterative_residual_solve_and_full_fallback_are_distinct():
     assert cold.selected.route == "COLD_ITERATIVE"
     held = guarded_correction(a, rhs, base, -learned, exact_solve=lambda b: b)
     assert held.selected is None and not held.fallback.assessment.passed
+
+
+@pytest.mark.parametrize("candidate", [[1.], [np.nan, 0.]])
+def test_malformed_proposal_keeps_exact_authority(candidate):
+    rhs = np.ones(2)
+    result = guarded_correction(csr_matrix(np.eye(2)), rhs, np.zeros(2), candidate,
+                                exact_solve=lambda b: b)
+    assert result.raw.error and result.raw.route == "RAW_REJECTED"
+    assert result.selected.route == "FULL_EXACT_FALLBACK"

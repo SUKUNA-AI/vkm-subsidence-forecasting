@@ -1,6 +1,7 @@
 """Numerical correction on the original operator, before any physical commit."""
 
 from dataclasses import dataclass, replace
+from math import frexp, ldexp, sqrt
 from time import perf_counter
 
 import numpy as np
@@ -60,6 +61,74 @@ def _action(matrix, direction):
         return np.asarray(matrix @ direction, dtype=np.float64)
 
 
+def _scale(value):
+    return float(np.max(np.abs(value), initial=0.0))
+
+
+def _product_ratio(numerator, denominator):
+    """Combine finite positive factors before projecting to FP64 range."""
+    fraction, exponent = 1.0, 0
+    for factors, inverse in ((numerator, False), (denominator, True)):
+        for value in factors:
+            mantissa, power = frexp(value)
+            if inverse:
+                fraction /= mantissa
+                exponent -= power
+            else:
+                fraction *= mantissa
+                exponent += power
+    try:
+        return ldexp(fraction, exponent)
+    except OverflowError:
+        return np.inf
+
+
+def _energy_factors(matrix, value):
+    scale = _scale(value)
+    if scale == 0.0:
+        return (0.0,)
+    unit = value / scale
+    action = _action(matrix, unit)
+    action_scale = _scale(action)
+    if not np.isfinite(action_scale) or action_scale == 0.0:
+        return None
+    quadratic = float(unit @ (action / action_scale))
+    if not np.isfinite(quadratic) or quadratic <= 0.0:
+        return None
+    return scale, sqrt(action_scale), sqrt(quadratic)
+
+
+def _energy_ratio(matrix, error, reference):
+    error_norm = _energy_factors(matrix, error)
+    reference_norm = _energy_factors(matrix, reference)
+    if error_norm is None or reference_norm is None:
+        return np.inf
+    if error_norm[0] == 0.0:
+        return 0.0
+    if reference_norm[0] == 0.0:
+        return np.inf
+    return _product_ratio(error_norm, reference_norm)
+
+
+def _complement_step(matrix, rhs, base, complement):
+    scale = _scale(complement)
+    remaining = rhs - _action(matrix, base)
+    remaining_scale = _scale(remaining)
+    if scale == 0.0 or remaining_scale == 0.0 or not np.isfinite(remaining_scale):
+        return None
+    unit = complement / scale
+    action = _action(matrix, unit)
+    action_scale = _scale(action)
+    if not np.isfinite(action_scale) or action_scale == 0.0:
+        return None
+    curvature = float(unit @ (action / action_scale))
+    slope = float(unit @ (remaining / remaining_scale))
+    if not np.isfinite(curvature) or not np.isfinite(slope) or curvature <= 0 or slope <= 0:
+        return None
+    step = _product_ratio((slope, remaining_scale), (curvature, action_scale, scale))
+    return step if np.isfinite(step) and step > 0 else None
+
+
 def _positive_tolerances(*limits):
     for limit in limits:
         if limit is not None and (not np.isfinite(limit) or limit <= 0):
@@ -111,14 +180,7 @@ def assess_correction(matrix, rhs, direction, *, goal_rows=None, reference=None,
         if goal_rows is not None:
             goal = float(np.max(np.abs(_action(goal_rows, error)), initial=0.0))
         if energy_relative_tolerance is not None:
-            error_squared = float(error @ _action(matrix, error))
-            reference_squared = float(ref @ _action(matrix, ref))
-            energy = np.inf
-            if np.isfinite(error_squared) and np.isfinite(reference_squared) and error_squared >= 0:
-                if reference_squared > 0:
-                    energy = float(np.sqrt(error_squared) / np.sqrt(reference_squared))
-                elif not np.any(ref) and not np.any(error):
-                    energy = 0.0
+            energy = _energy_ratio(matrix, error, ref)
     reason = "ORIGINAL_NUMERICAL_GATES_PASSED"
     if not np.isfinite(relative) or relative > relative_tolerance:
         reason = "STRICT_RESIDUAL_LIMIT"
@@ -181,19 +243,20 @@ def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None,
 
     seed = None
     if learned_complement is not None:
-        d_base = finite_vector(base, size, "Deterministic base")
-        v = finite_vector(learned_complement, size, "Learned complement")
-        raw = trial("RAW_PROPOSAL", lambda: d_base + v)
-        if passed(raw):
-            raw = selected = replace(raw, route="RAW_ACCEPTED")
-            return result()
-        raw = replace(raw, route="RAW_REJECTED")
-        curvature = float(v @ _action(matrix, v))
-        slope = float(v @ (r - _action(matrix, d_base)))
-        if np.isfinite(curvature) and np.isfinite(slope) and curvature > 0 and slope > 0:
-            step = slope / curvature
-            if np.isfinite(step) and step > 0:
-                alpha = step
+        begin = perf_counter()
+        try:
+            d_base = finite_vector(base, size, "Deterministic base")
+            v = finite_vector(learned_complement, size, "Learned complement")
+        except (ArithmeticError, RuntimeError, TypeError, ValueError, MemoryError) as error:
+            raw = CorrectionTrial("RAW_REJECTED", None, None, perf_counter() - begin, str(error))
+        else:
+            raw = trial("RAW_PROPOSAL", lambda: d_base + v)
+            if passed(raw):
+                raw = selected = replace(raw, route="RAW_ACCEPTED")
+                return result()
+            raw = replace(raw, route="RAW_REJECTED")
+            alpha = _complement_step(matrix, r, d_base, v)
+            if alpha is not None:
                 safeguarded = trial("SCALED_COMPLEMENT", lambda: d_base + alpha * v)
                 if passed(safeguarded):
                     selected = safeguarded
