@@ -71,3 +71,23 @@ def test_packet_preserves_optional_component_axes_and_rejects_nonphysical_veloci
         ports.sample(np.ones(4), fields={"velocity": PortField.available(np.ones(4), "m/s")}, dt_s=0.)
     with pytest.raises(ValueError, match="units"):
         ports.sample(np.ones(4), fields={"effort": PortField.available(np.ones(4), "Pa")})
+
+
+def test_complete_packet_round_trip_keeps_ragged_metadata_and_masks(tmp_path):
+    from vkm_world.representations.world0.physical_port_io import read_signed_packet, write_signed_packet
+
+    R = sparse.eye(4)
+    ports = PackedPhysicalPorts(R, [0, 2, 4], [incidence(1), incidence(-1)], carrier_id="operator")
+    strain = PortField([2., 3., 4.], [True, False, True], "1",
+                       offsets=[0, 3, 3], row_labels=("xx", "xy", "yy"))
+    packet = ports.sample(np.arange(4), fields={"strain": strain})
+    path = tmp_path / "packet.npz"
+    write_signed_packet(path, packet)
+    result = read_signed_packet(path)
+    assert result.map_id == packet.map_id
+    assert result.ports.incidences == packet.ports.incidences
+    for name in packet.fields:
+        np.testing.assert_array_equal(result.fields[name].values, packet.fields[name].values)
+        np.testing.assert_array_equal(result.fields[name].valid, packet.fields[name].valid)
+    with pytest.raises(FileExistsError):
+        write_signed_packet(path, packet)
