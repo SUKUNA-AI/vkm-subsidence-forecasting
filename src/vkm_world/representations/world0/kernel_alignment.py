@@ -178,6 +178,9 @@ def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rto
     coordinate once, including a separate shared-port ownership where needed.
     The nonnegative sum is conservative in exact arithmetic. The adjoint
     residual is a numerical verification, with no nonlinear/event bound.
+    For a block of independent load cases, RHS and approximations are
+    native-DOF by case and the returned estimates are goal by case. All cases
+    share the same matrix, partition and verified adjoint solve.
     An optional existing transposed-system solver receives the goal columns.
     Its answers pass the same original-system residual check as the default.
     """
@@ -185,8 +188,13 @@ def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rto
     n = k.shape[0]
     if not n or k.shape[1] != n or not np.isfinite(k.data).all() or not 0 < adjoint_rtol < 1:
         raise ValueError("finite square matrix and a positive relative adjoint tolerance required")
-    f = _vector(rhs, n, "right-hand side")
-    trial = _vector(approximation, n, "approximation")
+    dimension = np.ndim(rhs)
+    if dimension not in (1, 2):
+        raise ValueError("right-hand side must be a vector or a block of columns")
+    f = _array(rhs, dimension, "right-hand side")
+    trial = _array(approximation, dimension, "approximation")
+    if f.shape[0] != n or trial.shape != f.shape:
+        raise ValueError("right-hand side and approximation must share native coordinates and columns")
     g = _matrix(goals, "goal rows")
     if g.shape[1] != n or not groups:
         raise ValueError("goals and residual ownership must identify the assembled coordinates")
@@ -211,9 +219,13 @@ def linear_goal_errors(matrix, rhs, approximation, goals, groups, *, adjoint_rto
     relative = float((np.linalg.norm(error, axis=0) / np.maximum(np.linalg.norm(g, axis=1), np.finfo(float).tiny)).max())
     if not np.isfinite(relative) or relative > adjoint_rtol:
         raise ValueError("adjoint residual exceeds the declared linear qualification")
-    weighted = (f - k @ trial)[:, None] * adjoints
-    components = {label: np.abs(weighted[ix]).sum(axis=0) for label, ix in groups_by_index.items()}
-    return LinearGoalErrors(weighted.sum(axis=0), sum(components.values()), components, relative)
+    residual = f - k @ trial
+    abs_residual = np.abs(residual)
+    components = {
+        label: np.abs(adjoints[ix]).T @ abs_residual[ix]
+        for label, ix in groups_by_index.items()
+    }
+    return LinearGoalErrors(adjoints.T @ residual, sum(components.values()), components, relative)
 
 
 @dataclass(frozen=True)

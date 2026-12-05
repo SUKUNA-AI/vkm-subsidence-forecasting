@@ -7,7 +7,73 @@ Use the normal model.reopen for validation and restoration.
 from pathlib import Path
 import hashlib
 import json
+import logging
+import os
+import shutil
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
 import numpy as np
+
+
+def write_bound_checkpoint(path, arrays, binding, *, compressed):
+    """Stage both files before installing the existing grouped checkpoint format.
+
+    Each replacement is atomic. If the second replacement raises, restore the
+    prior payload (or remove the new payload for a previously absent checkpoint).
+    An abruptly killed writer between replacements can leave a binding mismatch.
+    """
+    path = Path(path)
+    binding_path = Path(str(path) + '.binding.json')
+    backup = None
+    keep_backup = False
+    try:
+        with TemporaryDirectory(dir=path.parent, prefix='.' + path.name + '.') as folder:
+            staged = Path(folder)
+            pending_payload = staged / 'payload.npz'
+            pending_binding = staged / 'binding.json'
+            serialize = np.savez_compressed if compressed else np.savez
+            with pending_payload.open('wb') as stream:
+                serialize(stream, **arrays)
+                stream.flush()
+                os.fsync(stream.fileno())
+            with pending_payload.open('rb') as stream:
+                payload_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+            with pending_binding.open('w', encoding='utf-8') as stream:
+                json.dump({**binding, 'sha256': payload_sha}, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            if path.exists():
+                with NamedTemporaryFile(dir=path.parent, prefix='.' + path.name + '.',
+                                        suffix='.previous', delete=False) as previous:
+                    backup = Path(previous.name)
+                    with path.open('rb') as original:
+                        shutil.copyfileobj(original, previous)
+                    previous.flush()
+                    os.fsync(previous.fileno())
+            os.replace(pending_payload, path)
+            try:
+                os.replace(pending_binding, binding_path)
+            except BaseException as error:
+                try:
+                    if backup is None:
+                        path.unlink()
+                    else:
+                        os.replace(backup, path)
+                except OSError as restore_error:
+                    keep_backup = backup is not None
+                    if keep_backup:
+                        error.add_note(f'Checkpoint rollback failed: {restore_error}. Prior payload: {backup}')
+                    else:
+                        error.add_note(f'Unbound checkpoint payload could not be removed: {restore_error}')
+                raise
+    finally:
+        if backup is not None and not keep_backup:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning('Could not remove prior checkpoint payload %s', backup)
+
 
 def write_raw_checkpoint(model, path, state, *, accepted=True):
     if type(accepted) is not bool:
@@ -30,6 +96,5 @@ def write_raw_checkpoint(model, path, state, *, accepted=True):
         arrays.update(pressure_increment_pa=state.water.pressure_pa, dilation_increment_m3=state.water.dilation_m3)
         metadata['water_topology_id'] = state.water.topology_id
     arrays['metadata_json'] = json.dumps(metadata, sort_keys=True)
-    np.savez(path, **arrays)
-    sidecar = dict(schema='vkm.grouped-history-binding/1', identity=model.identity, accepted=accepted, sha256=hashlib.sha256(path.read_bytes()).hexdigest(), dependencies=model.identity_payload)
-    Path(str(path) + '.binding.json').write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding='utf-8')
+    sidecar = dict(schema='vkm.grouped-history-binding/1', identity=model.identity, accepted=accepted, sha256=None, dependencies=model.identity_payload)
+    write_bound_checkpoint(path, arrays, sidecar, compressed=False)

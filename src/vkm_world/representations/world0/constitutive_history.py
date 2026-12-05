@@ -21,6 +21,7 @@ from .multiseam import _quadrature, quadrature_data
 from .constitutive import (ConstitutiveState, DeviatoricMaxwell, strain_to_mandel,
     stress_to_engineering, tangent_to_engineering)
 from .hydromechanics import WaterState
+from .checkpoint_storage import write_bound_checkpoint
 
 
 def digest(value):
@@ -597,12 +598,11 @@ class ConstitutiveHistory:
             arrays.update(pressure_increment_pa=state.water.pressure_pa,dilation_increment_m3=state.water.dilation_m3)
             metadata['water_topology_id']=state.water.topology_id
         arrays['metadata_json']=json.dumps(metadata,sort_keys=True)
-        np.savez_compressed(path,**arrays)
         sidecar=dict(schema='vkm.grouped-history-binding/1',identity=self.identity,accepted=accepted,
-            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),dependencies=self.identity_payload)
+            sha256=None,dependencies=self.identity_payload)
         if self.quasistatic_actuator is not None:
             sidecar.update(physical_admission=False, scenario_contract=self.quasistatic_actuator)
-        Path(str(path)+'.binding.json').write_text(json.dumps(sidecar,ensure_ascii=False,indent=2),encoding='utf-8')
+        write_bound_checkpoint(path, arrays, sidecar, compressed=True)
 
     def reopen(self,path):
         path=Path(path)
@@ -612,23 +612,27 @@ class ConstitutiveHistory:
         if self.quasistatic_actuator is not None and (
                 side.get('physical_admission') is not False or side.get('scenario_contract') != self.quasistatic_actuator):
             raise ValueError('checkpoint actuator scope mismatch')
-        if side['identity']!=self.identity or side['sha256']!=hashlib.sha256(path.read_bytes()).hexdigest():
+        if side['identity'] != self.identity:
             raise ValueError('checkpoint hash/dependency mismatch')
-        with np.load(path,allow_pickle=False) as d:
-            meta=json.loads(str(d['metadata_json']))
-            if str(d['identity'])!=self.identity or meta['identity']!=self.identity:
-                raise ValueError('checkpoint identity mismatch')
-            materials=[]
-            for i,m in enumerate(meta['materials']):
-                materials.append(ConstitutiveState(float(d['time_s']),d[f'm{i}_strain'],d[f'm{i}_stress'],
-                    {k:d[f'm{i}_memory_{k}'] for k in m['keys']},m['signature']))
-            cohorts=[]
-            for i,c in enumerate(meta['cohorts']):
-                cohorts.append(Cohort(c['identifier'],c['birth_s'],*(d[f'c{i}_{k}'] for k in
-                    ('cells','reference_strain','stiffness_pa','mass_kg','capacity_reference_fraction'))))
-            water=None if self.water is None else WaterState(d['pressure_increment_pa'],d['dilation_increment_m3'],meta['water_topology_id'])
-            result=HistoryState(float(d['time_s']),d['displacement_m'],tuple(materials),d['support'],tuple(cohorts),
-                                int(d['event_cursor']),water,self.identity)
+        with path.open('rb') as stream:
+            if side['sha256'] != hashlib.file_digest(stream, 'sha256').hexdigest():
+                raise ValueError('checkpoint hash/dependency mismatch')
+            stream.seek(0)
+            with np.load(stream, allow_pickle=False) as d:
+                meta=json.loads(str(d['metadata_json']))
+                if str(d['identity'])!=self.identity or meta['identity']!=self.identity:
+                    raise ValueError('checkpoint identity mismatch')
+                materials=[]
+                for i,m in enumerate(meta['materials']):
+                    materials.append(ConstitutiveState(float(d['time_s']),d[f'm{i}_strain'],d[f'm{i}_stress'],
+                        {k:d[f'm{i}_memory_{k}'] for k in m['keys']},m['signature']))
+                cohorts=[]
+                for i,c in enumerate(meta['cohorts']):
+                    cohorts.append(Cohort(c['identifier'],c['birth_s'],*(d[f'c{i}_{k}'] for k in
+                        ('cells','reference_strain','stiffness_pa','mass_kg','capacity_reference_fraction'))))
+                water=None if self.water is None else WaterState(d['pressure_increment_pa'],d['dilation_increment_m3'],meta['water_topology_id'])
+                result=HistoryState(float(d['time_s']),d['displacement_m'],tuple(materials),d['support'],tuple(cohorts),
+                                    int(d['event_cursor']),water,self.identity)
         self._check_state(result)
         return result
 

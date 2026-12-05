@@ -1,6 +1,7 @@
 """Read back exact B23 mechanical port maps separately from the ALGB graph."""
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -63,6 +64,134 @@ def physical_bridge(p, graph, free_raw):
     if (trace != expected).nnz:
         raise ValueError("Physical retained-DOF trace differs from the native prolongation")
     return dict(graph_id=expected_digest, trace=trace, ports=port, raw=raw, interior=inner)
+
+
+@dataclass(frozen=True)
+class ScopedKernelGraph:
+    """A proposal view of the existing D05 kernel and physical trace support."""
+
+    graph: object
+    lift: sparse.csr_matrix
+    packed_ports: object
+
+    def restrict_effort(self, native_vector):
+        native_vector = np.asarray(native_vector, dtype=np.float64)
+        if native_vector.shape != (self.lift.shape[0],) or not np.isfinite(native_vector).all():
+            raise ValueError("Physical feature is outside the original constrained coordinate support")
+        return self.lift.T @ native_vector
+
+    def propose(self, model, residual, *, installed_load, history_load, prior_displacement, prior_memory):
+        fields = dict(
+            installed_load=self.restrict_effort(installed_load),
+            history_load=self.restrict_effort(history_load),
+            port_displacement=self.packed_ports.rms(self.packed_ports.gather(prior_displacement)),
+            port_memory=self.packed_ports.rms(self.packed_ports.gather(prior_memory)),
+            port_width=self.packed_ports.widths,
+        )
+        correction = model.propose(self.graph, self.restrict_effort(residual), fields=fields)
+        return self.lift @ correction
+
+
+def kernel_graph(p, graph, free_raw, original, contact_rows, *, coarse_levels=2):
+    """Bind the physical ownership, exact port incidences and a sparse trial subspace."""
+    from vkm_world.representations.world0.p03_neural import PackedPortMap, SparseOperatorGraph
+
+    bridge = physical_bridge(p, graph, free_raw)
+    blocks = graph["graphs"]["blocks"]
+    size = len(free_raw)
+    if original.shape != (size, size) or p.shape[1] != size:
+        raise ValueError("Original operator and native trace carrier differ")
+    contact_rows = np.asarray(contact_rows)
+    if contact_rows.ndim != 1 or contact_rows.dtype.kind not in "iu" or np.any(contact_rows < 0) or np.any(contact_rows >= size):
+        raise ValueError("Invalid constrained contact addresses")
+    contact = np.zeros(size, dtype=bool)
+    contact[contact_rows] = True
+    exterior = np.setdiff1d(np.arange(size), bridge["interior"])
+
+    # Ownership and every port incidence are checked on the current original matrix,
+    # including a separately bound half-step operator if supplied by the caller.
+    inner_owner = np.repeat(np.arange(len(blocks)), [len(row["interior_free"]) for row in blocks])
+    inside = original[bridge["interior"], :][:, bridge["interior"]].tocoo()
+    if np.any(inside.data[inner_owner[inside.row] != inner_owner[inside.col]] != 0):
+        raise ValueError("Original matrix joins supposedly independent D05 interiors")
+    port_groups = []
+    raw_port_groups = []
+    proposal_supports = []
+    for block in blocks:
+        inner = np.asarray(block["interior_free"], dtype=np.int64)
+        cross = original[inner, :][:, exterior].tocsr()
+        cross.eliminate_zeros()
+        ports = np.asarray(block["retained_coupling_ports_free"], dtype=np.int64)
+        if not len(ports) or not np.array_equal(exterior[np.unique(cross.indices)], ports):
+            raise ValueError("Physical port incidences differ from the current native tangent")
+        port_groups.append(ports)
+        raw_port_groups.append(np.asarray(block["retained_coupling_ports_raw"], dtype=np.int64))
+        proposal_supports.append(np.concatenate((inner, ports)))
+
+    offsets = np.concatenate(([0], np.cumsum([len(group) for group in port_groups])))
+    raw_ports = np.concatenate(raw_port_groups)
+    packed = PackedPortMap(p[raw_ports, :], offsets)
+    if packed.trace.shape[0] != graph["n_port_incidences"]:
+        raise ValueError("Physical port incidence count differs from the native graph pin")
+
+    # One deterministic numerical proposal direction per physical kernel.
+    # Complete authoritative fields and all original couplings remain in the corrector.
+    dofs = np.concatenate(proposal_supports)
+    nodes = np.repeat(np.arange(len(blocks)), [len(group) for group in proposal_supports])
+    diagonal = original.diagonal()
+    if np.any(diagonal <= 0.) or not np.isfinite(diagonal).all():
+        raise ValueError("Invalid native diagonal for the trial subspace")
+    incidence = np.bincount(dofs, minlength=size)
+    weights = 1. / np.sqrt(diagonal[dofs]) / incidence[dofs]
+    lift = sparse.csr_matrix((weights, (dofs, nodes)), shape=(size, len(blocks)))
+    reduced = (lift.T @ original @ lift).tocsr()
+    reduced.eliminate_zeros()
+
+    pairs = {}
+    for node, ports in enumerate(port_groups):
+        for port in ports:
+            pairs.setdefault(int(port), []).append(node)
+    expected_edges = {}
+    for port, members in pairs.items():
+        for i, source in enumerate(members):
+            for dest in members[i + 1:]:
+                expected_edges.setdefault((source, dest), set()).add(port)
+    declared_edges = {
+        (row["source"], row["target"]): set(row["shared_free"]) for row in graph["graphs"]["edges"]
+    }
+    if (expected_edges != declared_edges or len(declared_edges) != len(graph["graphs"]["edges"])
+            or len(declared_edges) != graph["n_prism_pairs_with_shared_coupling"]):
+        raise ValueError("D05 message edges differ from the repeated native port addresses")
+
+    def edge_mask(edges):
+        endpoints = np.asarray(list(edges), dtype=np.int64).reshape(-1, 2)
+        rows, cols = np.concatenate((endpoints, endpoints[:, ::-1])).T
+        return sparse.csr_matrix((np.ones(rows.size, dtype=bool), (rows, cols)), shape=reduced.shape)
+
+    induced = reduced != 0.
+    induced = induced.maximum(induced.T)
+    shared = edge_mask(expected_edges)
+    active_contact = edge_mask(edge for edge, ports in expected_edges.items() if contact[list(ports)].any())
+    position = np.asarray([block["parent_centroid_m"] for block in blocks], dtype=np.float64)
+    material = np.asarray([block["material_card_index_0"] for block in blocks], dtype=np.int64)
+    free_mask = np.zeros(p.shape[0], dtype=bool)
+    free_mask[free_raw] = True
+    traces = [np.asarray(block["original_layout_trace_raw"], dtype=np.int64) for block in blocks]
+    if any(np.any(rows < 0) or np.any(rows >= p.shape[0]) for rows in traces):
+        raise ValueError("Declared physical trace is outside the native coordinates")
+    row_masks = {f"material_card_{card}": material == card for card in np.unique(material)}
+    row_masks.update(
+        hereditary=np.asarray([block["has_hereditary_storage"] for block in blocks], dtype=bool),
+        retained_contact=np.asarray([contact[rows].any() for rows in port_groups]),
+        constrained_trace=np.asarray([(~free_mask[rows]).any() for rows in traces]),
+    )
+    view = SparseOperatorGraph(
+        reduced, position, native_dofs=np.asarray([block["prism_0"] for block in blocks], dtype=np.int64),
+        coarse_levels=coarse_levels, row_masks=row_masks,
+        message_support=shared.maximum(induced),
+        edge_kinds=dict(shared_physical_port=shared, operator_induced=induced, contact_trace=active_contact),
+    )
+    return ScopedKernelGraph(view, lift, packed)
 
 
 def verify_port_bridge(p, trace, raw, original, working, seed):

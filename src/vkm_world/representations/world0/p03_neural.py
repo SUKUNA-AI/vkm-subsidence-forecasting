@@ -21,11 +21,12 @@ def _vector(values, size, name):
     return vector
 
 
-def _partition(matrix):
+def _partition(matrix, native_dofs=None):
     """Match adjacent unassigned operator rows deterministically."""
     labels = np.full(matrix.shape[0], -1, dtype=np.int64)
     members = []
-    for row in range(len(labels)):
+    ordering = range(len(labels)) if native_dofs is None else np.argsort(native_dofs)
+    for row in ordering:
         if labels[row] >= 0:
             continue
         label = len(members)
@@ -34,7 +35,8 @@ def _partition(matrix):
         columns = matrix.indices[matrix.indptr[row]:matrix.indptr[row + 1]]
         choices = columns[labels[columns] == -1]
         if choices.size:
-            labels[choices[0]] = label
+            match = choices[0] if native_dofs is None else choices[np.argmin(native_dofs[choices])]
+            labels[match] = label
     return labels, np.asarray(members, dtype=np.int64)
 
 
@@ -53,6 +55,45 @@ def _torch_sparse(matrix, *, device, dtype):
 
 
 @dataclass(frozen=True)
+class CoarseLevel:
+    prolongation: sparse.csr_matrix
+    system: sparse.csr_matrix
+    representatives: np.ndarray
+
+    @property
+    def restriction(self):
+        return self.prolongation.T
+
+
+class PackedPortMap:
+    """Ragged physical traces in explicit incidence order, with a work dual."""
+
+    def __init__(self, trace, offsets):
+        self.trace = sparse.csr_matrix(trace, dtype=np.float64, copy=True)
+        self.trace.sum_duplicates()
+        self.trace.eliminate_zeros()
+        self.trace.sort_indices()
+        offsets = np.asarray(offsets)
+        if (offsets.ndim != 1 or offsets.dtype.kind not in "iu" or offsets.size < 2
+                or offsets[0] != 0 or offsets[-1] != self.trace.shape[0]
+                or np.any(offsets[1:] <= offsets[:-1])
+                or np.any(np.diff(self.trace.indptr) == 0) or not np.isfinite(self.trace.data).all()):
+            raise ValueError("Packed port offsets and nonempty finite traces must share the incidence carrier")
+        self.offsets = offsets.copy()
+        self.widths = np.diff(self.offsets)
+
+    def gather(self, native_vector):
+        return self.trace @ _vector(native_vector, self.trace.shape[1], "Port primal input")
+
+    def scatter_dual(self, port_effort):
+        return self.trace.T @ _vector(port_effort, self.trace.shape[0], "Port effort")
+
+    def rms(self, packed):
+        packed = _vector(packed, self.trace.shape[0], "Packed port feature")
+        return np.sqrt(np.add.reduceat(packed * packed, self.offsets[:-1]) / self.widths)
+
+
+@dataclass(frozen=True)
 class TensorGraph:
     graph: object
     edges: torch.Tensor
@@ -67,6 +108,10 @@ class TensorGraph:
     prolongation: torch.Tensor
     restriction: torch.Tensor
     damping: float
+    mesh_edges: tuple[torch.Tensor, ...]
+    mesh_ids: tuple[torch.Tensor, ...]
+    row_mask_names: tuple[str, ...]
+    edge_kind_names: tuple[str, ...]
 
     def global_action(self, rhs, sweeps=3):
         coarse_rhs = torch.sparse.mm(self.restriction, rhs)
@@ -81,7 +126,8 @@ class SparseOperatorGraph:
     """An already-constrained operator and an explicit map to native coordinates."""
 
     def __init__(self, matrix, positions, *, native_dofs=None, native_size=None,
-                 partition=None):
+                 partition=None, coarse_levels=None, row_masks=None, edge_kinds=None,
+                 message_support=None):
         system = sparse.csr_matrix(matrix, dtype=np.float64, copy=True)
         system.sum_duplicates()
         system.eliminate_zeros()
@@ -105,15 +151,20 @@ class SparseOperatorGraph:
             native_size = int(dofs.max()) + 1
         if not isinstance(native_size, (int, np.integer)) or np.any(dofs < 0) or np.any(dofs >= native_size):
             raise ValueError("Native addresses outside native support")
+        # The default uses the original one-level ordering for pinned P03/P05 weights.
+        if coarse_levels is not None and (not isinstance(coarse_levels, int) or not 1 <= coarse_levels <= 5):
+            raise ValueError("One to five coarse levels required")
         if partition is None:
-            partition, representatives = _partition(system)
+            partition, representatives = _partition(system, dofs if coarse_levels is not None else None)
             prolongation = restriction(partition, 1)
         else:
             prolongation = restriction(partition, 1)
             if prolongation.shape[0] != size:
                 raise ValueError("Partition and operator support differ")
-            representatives = np.full(prolongation.shape[1], size, dtype=np.int64)
-            np.minimum.at(representatives, prolongation.indices, np.arange(size))
+            order = np.arange(size) if coarse_levels is None else np.argsort(dofs)
+            first = np.full(prolongation.shape[1], size, dtype=np.int64)
+            np.minimum.at(first, prolongation.indices[order], np.arange(size))
+            representatives = order[first]
         self.system = system
         self.diagonal = diagonal
         self.positions = positions.copy()
@@ -123,12 +174,50 @@ class SparseOperatorGraph:
         self.coarse_system = (prolongation.T @ system @ prolongation).tocsr()
         self.coarse_system.eliminate_zeros()
         self.representatives = representatives
+        self.levels = [CoarseLevel(prolongation, self.coarse_system, representatives)]
+        coarse_addresses = dofs[representatives]
+        for _ in range(1, coarse_levels or 1):
+            previous = self.levels[-1].system
+            coarse_partition, coarse_representatives = _partition(previous, coarse_addresses)
+            coarse_map = restriction(coarse_partition, 1)
+            coarse_matrix = (coarse_map.T @ previous @ coarse_map).tocsr()
+            coarse_matrix.eliminate_zeros()
+            self.levels.append(CoarseLevel(coarse_map, coarse_matrix, coarse_representatives))
+            coarse_addresses = coarse_addresses[coarse_representatives]
+        if coarse_levels is not None and any(level.prolongation.shape[1] >= level.prolongation.shape[0]
+                                             for level in self.levels):
+            raise ValueError("Requested hierarchy cannot coarsen this operator support")
+        self.levels = tuple(self.levels)
+        self.message_support = None
+        if message_support is not None:
+            support = sparse.csr_matrix(message_support, dtype=bool, copy=True)
+            support.eliminate_zeros()
+            if support.shape != system.shape or (support != support.T).nnz or np.any(~support.diagonal()):
+                raise ValueError("Physical message support must be symmetric with explicit self edges")
+            self.message_support = support
+        self.row_masks = {}
+        for name, mask in sorted((row_masks or {}).items()):
+            mask = np.asarray(mask)
+            if mask.shape != (size,) or mask.dtype.kind != "b":
+                raise ValueError(f"{name}: Boolean row mask on original support required")
+            self.row_masks[name] = mask.copy()
+        self.edge_kinds = {}
+        allowed = self.system if self.message_support is None else self.message_support
+        for name, support in sorted((edge_kinds or {}).items()):
+            mask = sparse.csr_matrix(support, dtype=bool, copy=True)
+            mask.eliminate_zeros()
+            if mask.shape != system.shape or (mask != mask.multiply(allowed != 0)).nnz:
+                raise ValueError(f"{name}: edge types must use the declared message support")
+            self.edge_kinds[name] = mask
         self._tensor_cache = {}
 
     def to_native(self, correction):
         native = np.zeros(self.native_size)
         native[self.native_dofs] = _vector(correction, len(self.diagonal), "Correction")
         return native
+
+    def from_native(self, native):
+        return _vector(native, self.native_size, "Native vector")[self.native_dofs]
 
     def tensors(self, device="cpu", dtype=torch.float32):
         from torch_geometric.data import Data
@@ -138,6 +227,9 @@ class SparseOperatorGraph:
             return self._tensor_cache[key]
         tensor = lambda values: torch.as_tensor(values, dtype=dtype, device=device)
         edges, stiffness = _edges(self.system)
+        if self.message_support is not None:
+            edges, _ = _edges(self.message_support)
+            stiffness = np.asarray(self.system[edges[0], edges[1]]).ravel()
         coarse_edges, _ = _edges(self.coarse_system)
         source, destination = edges
         centered = self.positions - self.positions.mean(axis=0)
@@ -146,15 +238,25 @@ class SparseOperatorGraph:
         normalized_stiffness = (stiffness / np.sqrt(self.diagonal[source])
                                 / np.sqrt(self.diagonal[destination]))
         edge_features = np.column_stack((normalized_stiffness, differences))
-        degree = np.diff(self.system.indptr)
+        if self.edge_kinds:
+            typed = [np.asarray(mask[source, destination]).ravel() for mask in self.edge_kinds.values()]
+            edge_features = np.column_stack((edge_features, *typed))
+        graph_support = self.system if self.message_support is None else self.message_support
+        degree = np.diff(graph_support.indptr)
         static_features = np.column_stack(
             (np.log(self.diagonal / np.median(self.diagonal)), np.log(degree), positions))
+        if self.row_masks:
+            static_features = np.column_stack((static_features, *self.row_masks.values()))
         coarse_diagonal = self.coarse_system.diagonal()
         if np.any(coarse_diagonal <= 0):
             raise ValueError("Coarse operator must have positive diagonal")
         row_bound = np.asarray(abs(self.coarse_system).sum(axis=1)).ravel() / coarse_diagonal
         damping = float(0.9 / row_bound.max())
         edge_tensor = torch.as_tensor(edges, device=device)
+        mesh_edges = (edge_tensor, torch.as_tensor(coarse_edges, device=device),
+                      *(torch.as_tensor(_edges(level.system)[0], device=device)
+                        for level in self.levels[1:]))
+        mesh_ids = tuple(torch.as_tensor(level.representatives, device=device) for level in self.levels)
         view = TensorGraph(
             Data(edge_index=edge_tensor, pos=tensor(positions), num_nodes=len(degree)),
             edge_tensor, torch.as_tensor(coarse_edges, device=device),
@@ -165,7 +267,7 @@ class SparseOperatorGraph:
             tensor(coarse_diagonal[:, None]),
             _torch_sparse(self.prolongation, device=device, dtype=dtype),
             _torch_sparse(self.prolongation.T, device=device, dtype=dtype),
-            damping,
+            damping, mesh_edges, mesh_ids, tuple(self.row_masks), tuple(self.edge_kinds),
         )
         self._tensor_cache[key] = view
         return view
@@ -174,19 +276,30 @@ class SparseOperatorGraph:
 class OperatorCorrection(nn.Module):
     """One MLP-encoded BiStride model on the residual of a physical operator."""
 
-    def __init__(self, width=32, processor_size=2, *, global_action=True):
+    def __init__(self, width=32, processor_size=2, *, global_action=True, coarse_levels=1,
+                 row_mask_names=(), edge_kind_names=(), field_names=()):
         super().__init__()
         from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
 
         self.global_action = global_action
+        self.coarse_levels = coarse_levels
+        self.row_mask_names = tuple(row_mask_names)
+        self.edge_kind_names = tuple(edge_kind_names)
+        self.field_names = tuple(field_names)
+        if len(set(self.field_names)) != len(self.field_names):
+            raise ValueError("Each physical input field needs a distinct name")
         self.network = BiStrideMeshGraphNet(
-            input_dim_nodes=7, input_dim_edges=4, output_dim=1,
-            processor_size=processor_size, num_mesh_levels=1, num_layers_bistride=1,
+            input_dim_nodes=7 + len(self.row_mask_names) + len(self.field_names),
+            input_dim_edges=4 + len(self.edge_kind_names),
+            output_dim=1, processor_size=processor_size, num_mesh_levels=coarse_levels, num_layers_bistride=1,
             hidden_dim_processor=width, hidden_dim_node_encoder=width,
             hidden_dim_edge_encoder=width, hidden_dim_node_decoder=width,
         )
 
-    def forward(self, graph: TensorGraph, residual):
+    def forward(self, graph: TensorGraph, residual, fields=None):
+        if (len(graph.mesh_ids) != self.coarse_levels or graph.row_mask_names != self.row_mask_names
+                or graph.edge_kind_names != self.edge_kind_names):
+            raise ValueError("PhysicsNeMo candidate does not match the bound graph schema")
         residual = residual.reshape(-1, 1)
         seed = graph.global_action(residual) if self.global_action else torch.zeros_like(residual)
         local_update = residual / graph.diagonal
@@ -194,16 +307,28 @@ class OperatorCorrection(nn.Module):
         denominator = scale.clamp_min(torch.finfo(local_update.dtype).tiny)
         features = torch.cat((local_update / denominator, seed / denominator,
                               graph.static_features), dim=1)
-        delta = self.network(features, graph.edge_features, graph.graph,
-                             (graph.edges, graph.coarse_edges), (graph.representatives,))
+        if self.field_names:
+            if fields is None or fields.shape != (residual.shape[0], len(self.field_names)):
+                raise ValueError("Physical field bundle must match the candidate input carrier")
+            field_scale = fields.abs().amax(dim=0).clamp_min(torch.finfo(fields.dtype).tiny)
+            features = torch.cat((features, fields / field_scale), dim=1)
+        elif fields is not None:
+            raise ValueError("Candidate has no physical field channels")
+        delta = self.network(features, graph.edge_features, graph.graph, graph.mesh_edges, graph.mesh_ids)
         return (seed + scale * delta).flatten()
 
     @torch.no_grad()
-    def propose(self, graph: SparseOperatorGraph, residual):
+    def propose(self, graph: SparseOperatorGraph, residual, *, fields=None):
         weight = next(self.parameters())
         view = graph.tensors(weight.device, weight.dtype)
         residual = torch.as_tensor(residual, device=weight.device, dtype=weight.dtype)
-        return self(view, residual).detach().cpu().double().numpy()
+        field_tensor = None
+        if fields is not None:
+            if not isinstance(fields, dict) or set(fields) != set(self.field_names):
+                raise ValueError("Physical field names differ from the candidate input contract")
+            packed = np.column_stack([_vector(fields[name], len(graph.diagonal), name) for name in self.field_names])
+            field_tensor = torch.as_tensor(packed, device=weight.device, dtype=weight.dtype)
+        return self(view, residual, field_tensor).detach().cpu().double().numpy()
 
 
 @dataclass(frozen=True)

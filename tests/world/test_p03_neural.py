@@ -67,6 +67,45 @@ def test_physicsnemo_bistride_sparse_backward_and_deterministic_support(ml):
     np.testing.assert_array_equal(case.graph.representatives, repeated_case.graph.representatives)
 
 
+
+def test_typed_graph_preserves_work_and_rejects_mismatched_feature_schema(ml):
+    import torch
+
+    neural, _ = ml
+    torch.manual_seed(17)
+    dofs = np.arange(32)
+    matrix = sparse.diags((-np.ones(31), 3 * np.ones(32), -np.ones(31)), [-1, 0, 1], format="csr")
+    graph = neural.SparseOperatorGraph(
+        matrix, np.column_stack((dofs, np.zeros((32, 2)))),
+        native_dofs=dofs + 3, coarse_levels=2,
+        row_masks={"contact": dofs < 2}, edge_kinds={"spring": matrix < 0},
+    )
+    prior = graph.system
+    for level in graph.levels:
+        displacement = level.prolongation @ np.ones(level.system.shape[0])
+        effort = np.arange(level.prolongation.shape[0], dtype=float)
+        np.testing.assert_allclose(effort @ displacement, (level.restriction @ effort).sum())
+        np.testing.assert_allclose(
+            displacement @ (prior @ displacement), level.system.sum(),
+        )
+        prior = level.system
+
+    ports = neural.PackedPortMap([[1., -1., 0.], [0., 1., -1.], [0., 0., 1.]], [0, 1, 3])
+    displacement = np.array([3., 1., 0.])
+    effort = np.array([2., 4., 5.])
+    np.testing.assert_allclose(ports.gather(displacement) @ effort, displacement @ ports.scatter_dual(effort))
+    np.testing.assert_array_equal(ports.widths, [1, 2])
+
+    model = neural.OperatorCorrection(
+        width=8, processor_size=1, coarse_levels=2,
+        row_mask_names=("contact",), edge_kind_names=("spring",), field_names=("prior_memory",),
+    )
+    kwargs = {"fields": {"prior_memory": np.linspace(0.1, 0.9, 32)}}
+    np.testing.assert_array_equal(model.propose(graph, np.zeros(32), **kwargs), np.zeros(32))
+    with pytest.raises(ValueError, match="Physical field names"):
+        model.propose(graph, np.ones(32), fields={"unbound": np.zeros(32)})
+
+
 def test_train_development_evaluation_families_independent(ml):
     _, training = ml
     groups = [training._records(training.case_set(split, 4, 17)) for split in
