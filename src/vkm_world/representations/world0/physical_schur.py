@@ -300,4 +300,3 @@ def audit_owned_energy(kernel_id, work, terms, *, parent_state_id, child_state_i
         scale = np.finfo(float).eps * gross
     return KernelEnergyAudit(kernel_id, native_guard_ref, parent_state_id, child_state_id, start_s, end_s,
                              port, terms, result, gross, scale)
-

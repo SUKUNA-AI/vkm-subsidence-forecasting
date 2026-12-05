@@ -315,5 +315,3 @@ class PackedPhysicalPorts:
         a, b = self._paired(left, right, kind)
         f = _vector(force, a.stop - a.start, "Common integrated force")
         return self.trace[a, :].T @ f - self.trace[b, :].T @ f
-
-
