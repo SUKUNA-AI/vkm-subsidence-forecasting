@@ -363,3 +363,123 @@ class NativeCsrPlan:
             self.upload(rhs)
             self.execute()
             return self.download()
+
+
+_resident_library = None
+_resident_lock = RLock()
+
+
+def load_resident_ops(library):
+    """Load the opt-in ATen core and register fake and dense-RHS gradient rules."""
+    import torch
+
+    global _resident_library
+    path = Path(library).resolve(strict=True)
+    with _resident_lock:
+        if _resident_library is not None:
+            if _resident_library != path:
+                raise RuntimeError("The AMHF Torch ABI is already bound to another library")
+            return
+        torch.ops.load_library(str(path))
+
+        @torch.library.register_fake("amhf_native::csr_apply")
+        def fake_csr(crow, column, values, rhs, adjoint_crow=None, adjoint_column=None, adjoint_values=None):
+            return rhs.new_empty((crow.shape[0] - 1, *rhs.shape[1:]))
+
+        @torch.library.register_fake("amhf_native::be_trial")
+        def fake_be(old, drive, ratios):
+            return old.new_empty(old.shape)
+
+        @torch.library.register_fake("amhf_native::maxwell_work")
+        def fake_maxwell_work(elastic, stiffness, u0, u1, q0, q1, ratios):
+            return q0.new_empty((q0.shape[0], 3))
+
+        @torch.library.register_fake("amhf_native::schur_affine")
+        def fake_schur_affine(lower, coupling, retained, interior_rhs, port_rhs):
+            return retained.new_empty(retained.shape), port_rhs.new_empty(port_rhs.shape)
+
+        def setup_csr(ctx, inputs, output):
+            crow, column, values, rhs, adjoint_crow, adjoint_column, adjoint_values = inputs
+            if rhs.requires_grad:
+                if adjoint_crow is None:
+                    raise RuntimeError("AMHF dense-RHS autograd requires the prepared CSR adjoint")
+                ctx.save_for_backward(adjoint_crow, adjoint_column, adjoint_values, crow, column, values)
+
+        def backward_csr(ctx, gradient):
+            adjoint_crow, adjoint_column, adjoint_values, crow, column, values = ctx.saved_tensors
+            rhs_gradient = torch.ops.amhf_native.csr_apply.default(
+                adjoint_crow, adjoint_column, adjoint_values, gradient.contiguous(), crow, column, values
+            )
+            return None, None, None, rhs_gradient, None, None, None
+
+        torch.library.register_autograd("amhf_native::csr_apply", backward_csr, setup_context=setup_csr)
+        _resident_library = path
+
+
+class ResidentCSR:
+    """Immutable preprocessed CSR and its signed adjoint on one Torch device.
+
+    Use :meth:`from_scipy` to validate and upload a fixed operator once. The raw
+    registered operation expects CSR indices from this admission step. A new
+    support, geometry or matrix requires a new plan. Resident tensors may be
+    read concurrently. The caller must order any preceding writes to its RHS
+    before submitting work on the current stream.
+    """
+
+    def __init__(self, direct, adjoint, shape, ready):
+        self._direct = direct
+        self._adjoint = adjoint
+        self._shape = shape
+        self._ready = ready
+        self._versions = tuple(buffer._version for buffer in (*direct, *adjoint))
+
+    @classmethod
+    def from_scipy(cls, operator, *, device):
+        """Freeze a SciPy CSR-compatible operator and its adjoint in FP64."""
+        import torch
+        from scipy import sparse
+
+        if _resident_library is None:
+            raise RuntimeError("Load the optional AMHF resident library first")
+        if not sparse.issparse(operator):
+            raise TypeError("AMHF resident plan requires a SciPy sparse operator")
+        csr = operator.tocsr(copy=True)
+        for dimension in csr.shape:
+            _integer(dimension, "CSR dimension", _int32_max, minimum=1)
+        csr.check_format(full_check=True)
+        _double_array(csr.data)
+        csr.sum_duplicates()
+        csr.sort_indices()
+        transpose = csr.transpose().tocsr(copy=True)
+
+        def upload(matrix):
+            indices = (_index_array(matrix.indptr), _index_array(matrix.indices))
+            values = _double_array(matrix.data)
+            return tuple(torch.tensor(array, device=device) for array in (*indices, values))
+
+        with torch.inference_mode(False):
+            direct = upload(csr)
+            adjoint = upload(transpose)
+            ready = None
+            if direct[0].is_cuda:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(direct[0].device))
+        return cls(direct, adjoint, csr.shape, ready)
+
+    def _multiply(self, rhs, direction, adjoint, input_size):
+        import torch
+
+        if rhs.ndim not in (1, 2) or rhs.shape[0] != input_size:
+            raise ValueError("AMHF resident RHS shape does not match the admitted operator")
+        versions = tuple(buffer._version for buffer in (*self._direct, *self._adjoint))
+        if versions != self._versions:
+            raise RuntimeError("AMHF resident operator was modified after admission")
+        if self._ready is not None:
+            torch.cuda.current_stream(direction[0].device).wait_event(self._ready)
+        return torch.ops.amhf_native.csr_apply.default(*direction, rhs, *adjoint)
+
+    def apply(self, rhs):
+        return self._multiply(rhs, self._direct, self._adjoint, self._shape[1])
+
+    def transpose(self, rhs):
+        return self._multiply(rhs, self._adjoint, self._direct, self._shape[0])

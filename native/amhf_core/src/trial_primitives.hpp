@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 
 #ifdef __CUDACC__
 #define AMHF_TRIAL_HD __host__ __device__
@@ -66,6 +67,29 @@ struct WorkInput {
     std::size_t groups;
     std::size_t coordinates;
 };
+
+AMHF_TRIAL_HD inline bool valid_resident_work(const WorkInput& a, std::size_t batch) {
+    for (std::size_t group = 0; group < a.groups; ++group) {
+        const auto row = batch * a.groups + group;
+        const double ratio = a.ratios[row];
+#ifdef __CUDA_ARCH__
+        if (!isfinite(ratio) || ratio < 0.) {
+#else
+        if (!std::isfinite(ratio) || ratio < 0.) {
+#endif
+            return false;
+        }
+        if (ratio == 0.) {
+            for (std::size_t i = 0; i < a.coordinates; ++i) {
+                const auto k = row * a.coordinates + i;
+                if (a.q0[k] != a.q1[k]) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 
 AMHF_TRIAL_HD inline void maxwell_work_one(const WorkInput& a, std::size_t batch, double* ledger) {
     const std::size_t n = a.coordinates;
