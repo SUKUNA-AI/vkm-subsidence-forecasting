@@ -15,7 +15,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 import numpy as np
 
 
-def write_bound_checkpoint(path, arrays, binding, *, compressed):
+def write_bound_checkpoint(path, arrays, binding, *, compressed, on_phase=None):
     """Stage both files before installing the existing grouped checkpoint format.
 
     Each replacement is atomic. If the second replacement raises, restore the
@@ -34,14 +34,20 @@ def write_bound_checkpoint(path, arrays, binding, *, compressed):
             serialize = np.savez_compressed if compressed else np.savez
             with pending_payload.open('wb') as stream:
                 serialize(stream, **arrays)
+                if on_phase is not None:
+                    on_phase('payload_staged')
                 stream.flush()
                 os.fsync(stream.fileno())
+                if on_phase is not None:
+                    on_phase('payload_flushed')
             with pending_payload.open('rb') as stream:
                 payload_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
             with pending_binding.open('w', encoding='utf-8') as stream:
                 json.dump({**binding, 'sha256': payload_sha}, stream, ensure_ascii=False, indent=2)
                 stream.flush()
                 os.fsync(stream.fileno())
+                if on_phase is not None:
+                    on_phase('binding_flushed')
 
             if path.exists():
                 with NamedTemporaryFile(dir=path.parent, prefix='.' + path.name + '.',
@@ -75,7 +81,7 @@ def write_bound_checkpoint(path, arrays, binding, *, compressed):
                 logging.getLogger(__name__).warning('Could not remove prior checkpoint payload %s', backup)
 
 
-def write_raw_checkpoint(model, path, state, *, accepted=True):
+def write_raw_checkpoint(model, path, state, *, accepted=True, on_phase=None):
     if type(accepted) is not bool:
         raise ValueError('accepted must be bool')
     model._check_state(state)
@@ -97,4 +103,7 @@ def write_raw_checkpoint(model, path, state, *, accepted=True):
         metadata['water_topology_id'] = state.water.topology_id
     arrays['metadata_json'] = json.dumps(metadata, sort_keys=True)
     sidecar = dict(schema='vkm.grouped-history-binding/1', identity=model.identity, accepted=accepted, sha256=None, dependencies=model.identity_payload)
-    write_bound_checkpoint(path, arrays, sidecar, compressed=False)
+    if on_phase is None:
+        write_bound_checkpoint(path, arrays, sidecar, compressed=False)
+    else:
+        write_bound_checkpoint(path, arrays, sidecar, compressed=False, on_phase=on_phase)
