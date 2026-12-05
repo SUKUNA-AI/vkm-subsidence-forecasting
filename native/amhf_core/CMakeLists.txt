@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.25)
+project(amhf_native_core LANGUAGES CXX)
+
+option(AMHF_NATIVE_CUDA "Build the cuSPARSE backend and the CUDA capability probe" OFF)
+
+add_library(amhf_native_core SHARED src/core.cpp)
+target_compile_features(amhf_native_core PRIVATE cxx_std_20)
+set_target_properties(amhf_native_core PROPERTIES CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN YES)
+target_include_directories(amhf_native_core PUBLIC include)
+target_compile_definitions(amhf_native_core PRIVATE AMHF_NATIVE_BUILD)
+
+if(AMHF_NATIVE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_sources(amhf_native_core PRIVATE src/cuda_backend.cpp src/cuda_probe.cu)
+    target_link_libraries(amhf_native_core PRIVATE CUDA::cudart CUDA::cusparse)
+    target_compile_definitions(amhf_native_core PRIVATE AMHF_NATIVE_HAS_CUDA)
+    set_target_properties(amhf_native_core PROPERTIES CUDA_ARCHITECTURES "120-real"
+        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO CUDA_RUNTIME_LIBRARY Shared)
+endif()
+
+if(MSVC)
+    target_compile_options(amhf_native_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/fp:precise>)
+else()
+    target_compile_options(amhf_native_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-ffp-contract=off>)
+endif()
