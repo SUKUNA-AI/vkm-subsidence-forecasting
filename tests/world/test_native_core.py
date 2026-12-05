@@ -96,3 +96,64 @@ def test_cuda_native_sm120_and_original_buffers(core, csr, backend, layout):
     with pytest.raises(NativeCoreError, match="allocation limit") as caught:
         core.csr_plan(csr, 2, backend=backend, layout=layout, allocation_limit=1)
     assert caught.value.status == 2
+
+@pytest.fixture(params=[None, 0], ids=["cpu", "cuda"])
+def device(request):
+    if request.param == 0 and os.environ.get("AMHF_NATIVE_GPU_TESTS") != "1":
+        pytest.skip("CUDA execution must be enabled within the shared device lease")
+    return request.param
+
+
+def test_native_maxwell_trial_and_energy_match_fixed_support_reference(core, device):
+    from vkm_world.representations.world0.maxwell_coefficients import MaxwellGroup, update, work_terms
+
+    old = np.array([[[-0., 1.], [1., -2.]], [[1., 1.], [.5, 1.5]]])
+    drive = np.array([[.25, 2.], [1., -1.]])
+    previous = np.array([[1., 2.], [.25, -.25]])
+    ratios = np.array([[0., 0.], [1e-14, 1e4]])
+    original_old = old.copy()
+    expected = np.stack([update(q, u, r) for q, u, r in zip(old, drive, ratios, strict=True)])
+    actual, _ = core.maxwell_be_trial(old, drive, ratios, device=device)
+    np.testing.assert_array_equal(actual[0].view(np.uint64), old[0].view(np.uint64))
+    np.testing.assert_allclose(actual, expected, rtol=2e-15, atol=2e-16)
+    np.testing.assert_array_equal(old.view(np.uint64), original_old.view(np.uint64))
+    elastic = np.array([[3., .25], [.25, 4.]])
+    groups = np.array([[[1., -.25], [-.25, .75]], [[.5, 0.], [0., .9]]])
+    packed_groups = [MaxwellGroup(1., sparse.csr_matrix(s)) for s in groups]
+    expected_work = np.array([
+        work_terms(sparse.csr_matrix(elastic), packed_groups, h, u0, u1, q0, q1)
+        for h, u0, u1, q0, q1 in zip(ratios, previous, drive, old, expected, strict=True)
+    ])
+    ledger, _ = core.maxwell_work_dense(elastic, groups, previous, drive, old, actual, ratios, device=device)
+    np.testing.assert_allclose(ledger, expected_work, rtol=1e-12, atol=1e-14)
+    invalid = actual.copy()
+    invalid[0, 0, 0] = 2.
+    with pytest.raises(NativeCoreError, match="zero ratio"):
+        core.maxwell_work_dense(elastic, groups, previous, drive, old, invalid, ratios, device=device)
+    ratios[0, 0] = -1.
+    with pytest.raises(NativeCoreError, match="nonnegative Maxwell"):
+        core.maxwell_be_trial(old, drive, ratios, device=device)
+
+
+def test_native_compensated_signed_work_and_schur_from_lower(core, device):
+    from scipy.linalg import solve_triangular
+
+    offsets = np.array([0, 1, 4, 4, 6], dtype=np.int64)
+    force = np.array([3., 1e17, 1., -1e17, -2., 4.])
+    trace = np.ones(6)
+    weight = np.array([.5, 1., 1., 1., 2., .25])
+    out, _ = core.segment_work(offsets, force, trace, weight, device=device)
+    np.testing.assert_array_equal(out, np.array([1.5, 1., 0., -3.]))
+    offsets[2] = 7
+    with pytest.raises(NativeCoreError, match="offset"):
+        core.segment_work(offsets, force, trace, weight, device=device)
+    lower = np.array([[[2., 0.], [.25, 1.]], [[1.5, 0.], [-.75, 4.]]])
+    coupling = np.array([[[.1, -.2], [.4, .5]], [[.125, .3], [-.4, .8]]])
+    remaining = np.array([[[5., 2.], [2., 4.]], [[7., 2.], [2., 4.]]])
+    transforms = [solve_triangular(l, g, lower=True) for l, g in zip(lower, coupling, strict=True)]
+    expected = np.stack([r-t.T @ t for r, t in zip(remaining, transforms, strict=True)])
+    reduced, _ = core.schur_from_lower(lower, coupling, remaining, device=device)
+    np.testing.assert_allclose(reduced, expected, rtol=2e-15, atol=2e-15)
+    lower[0, 1, 1] = -1.
+    with pytest.raises(NativeCoreError, match="positive diagonal"):
+        core.schur_from_lower(lower, coupling, remaining, device=device)

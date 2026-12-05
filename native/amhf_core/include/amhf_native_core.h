@@ -66,6 +66,42 @@ AMHF_NATIVE_API int32_t amhf_csr_execute(amhf_csr_plan *plan, int32_t repetition
 AMHF_NATIVE_API int32_t amhf_csr_download(amhf_csr_plan *plan, double *result, uint64_t count);
 AMHF_NATIVE_API int32_t amhf_csr_resident_bytes(amhf_csr_plan *plan, uint64_t *bytes);
 
+/* One detached fixed-support material trial. Buffers are contiguous FP64 in
+ * batch, group, coordinate order. No change to old memory is committed. */
+AMHF_NATIVE_API int32_t amhf_maxwell_be_trial(
+    int32_t batches, int32_t groups, int32_t coordinates,
+    const double *old_memory, uint64_t old_count,
+    const double *drive, uint64_t drive_count,
+    const double *ratios, uint64_t ratio_count,
+    double *trial, uint64_t trial_count, int32_t backend, int32_t device,
+    uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
+
+AMHF_NATIVE_API int32_t amhf_segment_work(
+    const int64_t *offsets, uint64_t offset_count,
+    const double *effort, const double *trace, const double *weights, uint64_t component_count,
+    double *work, uint64_t work_count, int32_t backend, int32_t device,
+    uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
+
+/* The fixed-support quadratic ledger returns stored change, physical loss
+ * and endpoint excess for each detached step. Operators use dense row order. */
+AMHF_NATIVE_API int32_t amhf_maxwell_work_dense(
+    int32_t batches, int32_t groups, int32_t coordinates,
+    const double *elastic, uint64_t elastic_count,
+    const double *stiffness, uint64_t stiffness_count,
+    const double *u0, const double *u1, uint64_t drive_count,
+    const double *q0, const double *q1, uint64_t memory_count,
+    const double *ratios, uint64_t ratio_count,
+    double *ledger, uint64_t ledger_count, int32_t backend, int32_t device,
+    uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
+/* Detached dense local Schur block B - (L^-1 G)^T (L^-1 G), with prequalified
+ * lower-triangular interior factors, and row-major batch buffers. */
+AMHF_NATIVE_API int32_t amhf_schur_from_lower(
+    int32_t batches, int32_t interior, int32_t ports,
+    const double *lower, uint64_t lower_count,
+    const double *coupling, uint64_t coupling_count,
+    const double *retained, uint64_t retained_count,
+    double *reduced, uint64_t reduced_count, int32_t backend, int32_t device,
+    uint64_t allocation_limit_bytes, uint64_t device_reserve_bytes, double *elapsed_ms);
 #ifdef __cplusplus
 }
 #endif
