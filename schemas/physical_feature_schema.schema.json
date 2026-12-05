@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AMHF physical feature registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "fields", "edge_types", "node_masks", "coordinate_scale_m", "packing", "basis_mapping", "coordinate_residual_scaling", "learned_working_dtype", "physical_dtype"],
+  "properties": {
+    "version": {"const": "amhf.physical-feature-schema/1.0.0"},
+    "fields": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}},
+    "edge_types": {"$ref": "#/$defs/labels"},
+    "node_masks": {"$ref": "#/$defs/labels"},
+    "coordinate_scale_m": {"type": "number", "exclusiveMinimum": 0},
+    "packing": {"$ref": "#/$defs/label"},
+    "basis_mapping": {"$ref": "#/$defs/label"},
+    "coordinate_residual_scaling": {"$ref": "#/$defs/label"},
+    "learned_working_dtype": {"const": "float32"},
+    "physical_dtype": {"const": "float64"}
+  },
+  "$defs": {
+    "label": {"type": "string", "minLength": 1},
+    "labels": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}},
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "components", "frame", "source", "clock", "sign", "mask"],
+      "properties": {
+        "field": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "carrier", "group", "unit", "scale"],
+          "properties": {
+            "name": {"$ref": "#/$defs/label"},
+            "carrier": {"enum": ["kernel", "mechanical", "memory", "port"]},
+            "group": {"enum": ["kinematic", "operator", "hereditary", "port", "energy", "goal"]},
+            "unit": {"$ref": "#/$defs/label"},
+            "scale": {"type": "number", "exclusiveMinimum": 0}
+          }
+        },
+        "components": {"$ref": "#/$defs/label"},
+        "frame": {"$ref": "#/$defs/label"},
+        "source": {"$ref": "#/$defs/label"},
+        "clock": {"const": "IMMUTABLE_CURRENT_SUBSTEP_PARENT"},
+        "sign": {"enum": ["PRESERVE_SIGN", "NONNEGATIVE"]},
+        "mask": {"const": "FINITE_AVAILABLE_OR_UNKNOWN_OR_STRUCTURAL_ABSENT"}
+      }
+    }
+  }
+}

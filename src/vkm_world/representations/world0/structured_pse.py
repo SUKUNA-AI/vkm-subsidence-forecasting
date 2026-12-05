@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
@@ -12,6 +13,7 @@ from torch import nn
 from .p03_neural import _torch_sparse
 from .pse_decoder import finite_vector
 from .pse_features import readonly, slots
+from .pse_schema import model_signature, physical_pse_schema
 
 
 TRACE_CHANNELS = ("displacement", "increment", "velocity", "effort", "memory_trace")
@@ -208,3 +210,165 @@ class PhysicsStructuredEncoder(nn.Module):
                                      len(r), "Array from the whole-operator global action")
         learned = self(binding, features, r, global_seed=seed).detach().cpu().double().numpy()
         return binding.decoder.components(r, learned, global_seed=seed)
+
+
+@dataclass(frozen=True)
+class ResidentFrames:
+    fields: tuple
+    effort: torch.Tensor
+
+    def select(self, rows):
+        return ResidentFrames(tuple(field.index_select(0, rows) for field in self.fields),
+                              self.effort.index_select(0, rows))
+
+
+class ResidentPSECarrier:
+    """Prepare tensors once for compatible RHS batches on one immutable physical carrier."""
+
+    def __init__(self, schema, binding, blocks, *, device, dtype=torch.float32):
+        if blocks.decoder is not binding.decoder:
+            raise ValueError("Signed block features must bind the original decoder")
+        self.binding, self.blocks, self.schema = binding, blocks, schema
+        self.device, self.dtype = torch.device(device), dtype
+        self.view = binding.graph.tensors(self.device, dtype)
+        view = self.view
+        if view.row_mask_names != schema.node_masks or view.edge_kind_names != schema.edge_types:
+            raise ValueError("Stable typed graph schema required on every carrier")
+        self.port_map, self.left, self.right, self.edge_id, self.port_tags = binding.port_tensors(self.device, dtype)
+        left, right = view.edges.detach().cpu().numpy()
+        self.block_edges = self.tensor(blocks.summary(left, right))
+        self.action = _torch_sparse(blocks.unit_matrix, device=self.device, dtype=dtype)
+        self.coefficient_owner = torch.tensor(binding.coefficient_owners, device=self.device)
+        self.slots = self.tensor(binding.coefficient_slots[:, None])
+        self.level_sizes = (view.graph.num_nodes, *(len(ids) for ids in view.mesh_ids))
+        self._hierarchies = {}
+        self._owners = None
+
+    def tensor(self, values):
+        return torch.tensor(values, device=self.device, dtype=self.dtype)
+
+    def pack(self, frames, complement_rhs):
+        frames = tuple(frames)
+        if not frames or len(frames) != len(complement_rhs):
+            raise ValueError("Every residual requires exactly one current physical parent")
+        packed = [[] for _ in self.schema.specs]
+        for frame in frames:
+            if frame.schema_sha256 != self.schema.digest or frame.physical.specs != self.schema.specs:
+                raise ValueError("Frame has a different feature schema")
+            self.binding.validate(frame.physical)
+            for entries, spec in zip(packed, self.schema.specs, strict=True):
+                row = frame.physical.rows[spec.name]
+                missing = frame.structural_absent[spec.name].astype(np.float32)
+                entries.append(np.column_stack((row.model_inputs(), missing)))
+        if self._owners is None:
+            self._owners = tuple(torch.tensor(frames[0].physical.rows[s.name].owners, device=self.device)
+                                 for s in self.schema.specs)
+        r_c = np.asarray(complement_rhs, dtype=np.float64)
+        decoder = self.binding.decoder
+        if r_c.shape != (len(frames), decoder.matrix.shape[0]) or not np.isfinite(r_c).all():
+            raise ValueError("Remaining RHS must cover the original correction coordinates")
+        effort = (decoder.lift.T @ r_c.T).T / (self.blocks.diagonal * self.schema.coordinate_scale_m)
+        result = self.tensor(effort)
+        if not torch.isfinite(result).all():
+            raise ValueError("Physical residual scale is outside model precision")
+        return ResidentFrames(tuple(self.tensor(np.stack(group)) for group in packed), result)
+
+    def hierarchy(self, batch):
+        from torch_geometric.data import Data
+
+        if batch not in self._hierarchies:
+            view = self.view
+            shifts = torch.arange(batch, device=self.device)
+            edges = tuple((edge[None, :, :] + (size * shifts)[:, None, None]).transpose(0, 1).reshape(2, -1)
+                          for edge, size in zip(view.mesh_edges, self.level_sizes, strict=True))
+            ids = tuple((idx[None, :] + (size * shifts)[:, None]).reshape(-1)
+                        for idx, size in zip(view.mesh_ids, self.level_sizes[:-1], strict=True))
+            data = Data(edge_index=edges[0], pos=view.graph.pos.repeat((batch, 1)),
+                        num_nodes=batch * self.level_sizes[0])
+            self._hierarchies[batch] = data, edges, ids
+        return self._hierarchies[batch]
+
+
+def pooled_rows(values, owner, active, groups):
+    weight = active.to(values.dtype)
+    mean = values.new_zeros((values.shape[0], groups, values.shape[-1]))
+    count = weight.new_zeros((weight.shape[0], groups))
+    mean.index_add_(1, owner, values * weight[:, :, None])
+    count.index_add_(1, owner, weight)
+    return mean / count[:, :, None].clamp_min(1.)
+
+
+class UnifiedPhysicsPSE(nn.Module):
+    """Same versioned physical ABI and BiStride model on native and manufactured carriers."""
+
+    def __init__(self, *, width=16, levels=2, processor_size=1):
+        super().__init__()
+        from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
+
+        self.schema = physical_pse_schema()
+        self.signature = model_signature(self.schema, width=width, levels=levels, processor_size=processor_size)
+        self.fields = nn.ModuleList(mlp(4, width, width) for _ in self.schema.specs)
+        self.kernels = mlp(width * len(self.fields) + 5 + len(self.schema.node_masks), width, width)
+        self.edge_port = mlp(7 * len(TRACE_CHANNELS) + 3, width, width)
+        self.network = BiStrideMeshGraphNet(
+            input_dim_nodes=width, input_dim_edges=7 + len(self.schema.edge_types) + width, output_dim=width,
+            processor_size=processor_size, num_mesh_levels=levels, num_layers_bistride=1,
+            hidden_dim_processor=width, hidden_dim_node_encoder=width, hidden_dim_edge_encoder=width,
+            hidden_dim_node_decoder=width,
+        )
+        self.decode = mlp(width + 6 + 3 * len(TRACE_CHANNELS), width, 1)
+
+    def forward(self, carrier, prepared):
+        if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
+            raise ValueError("Resident graph schema differs from the frozen model")
+        view = carrier.view
+        batch, width_d = prepared.effort.shape
+        data, edges, ids = carrier.hierarchy(batch)
+        nodes = carrier.level_sizes[0]
+        channels = {spec.name: rows for spec, rows in zip(self.schema.specs, prepared.fields, strict=True)}
+        latent = []
+        for encode, rows, owner in zip(self.fields, prepared.fields, carrier._owners, strict=True):
+            known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
+            latent.append(pooled_rows(encode(rows), owner, known_or_absent, nodes))
+        static = view.static_features[None].expand(batch, -1, -1)
+        kernels = self.kernels(torch.cat((static, *latent), dim=2)).flatten(0, 1)
+        aligned = []
+        for name in TRACE_CHANNELS:
+            rows = channels[name][:, :, (0, 1, 3)]
+            left, right = rows[:, carrier.left], rows[:, carrier.right]
+            jump = (left[..., :1] - right[..., :1]) * left[..., 1:2] * right[..., 1:2]
+            aligned.extend((left, right, jump))
+        tags = carrier.port_tags[None].expand(batch, -1, -1)
+        pairs = self.edge_port(torch.cat((*aligned, tags), dim=2))
+        known = torch.stack([channels[name][:, carrier.left, 1] + channels[name][:, carrier.right, 1] > 0.
+                             for name in TRACE_CHANNELS]).any(dim=0)
+        edge_count = view.edges.shape[1]
+        pair_features = pooled_rows(pairs, carrier.edge_id, known, edge_count)
+        edge_static = torch.cat((view.edge_features, carrier.block_edges), dim=1)[None].expand(batch, -1, -1)
+        message = self.network(kernels, torch.cat((edge_static, pair_features), dim=2).flatten(0, 1), data, edges, ids)
+        coord_latent = message.reshape(batch, nodes, -1)[:, carrier.coefficient_owner]
+        signed_block_action = torch.sparse.mm(carrier.action, prepared.effort.T).T
+        physical_port = []
+        for name in TRACE_CHANNELS:
+            values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1], batch * 3)
+            projected = torch.sparse.mm(carrier.port_map, values)
+            physical_port.append(projected.reshape(width_d, batch, 3).permute(1, 0, 2))
+        u = channels["local_U"][:, :, (0, 1, 3)]
+        inputs = torch.cat((coord_latent, prepared.effort[:, :, None], signed_block_action[:, :, None],
+                            carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
+        return self.decode(inputs).squeeze(-1) * self.schema.coordinate_scale_m
+
+    @torch.no_grad()
+    def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None):
+        decoder = carrier.binding.decoder
+        if operator_sha256 != decoder.operator_sha256 or (global_action is not None
+                and global_action.operator_sha256 != operator_sha256):
+            raise ValueError("Original operator, feature carrier and global action must match")
+        r = finite_vector(residual, decoder.matrix.shape[0], "Original residual")
+        if not np.any(r):
+            return decoder.components(r, np.zeros(decoder.lift.shape[1]))
+        seed = global_action(r, operator_sha256=operator_sha256) if global_action is not None else None
+        _, r_c = carrier.blocks.complement_rhs(r, seed)
+        prepared = carrier.pack((frame,), r_c[None, :])
+        w = self(carrier, prepared)[0].cpu().double().numpy()
+        return decoder.components(r, w, global_seed=seed)
