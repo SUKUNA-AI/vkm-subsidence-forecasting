@@ -240,6 +240,10 @@ def main():
             and cfg["step_s"] == 3524220 and 1 <= cfg["threads"] <= 2,
             "P08 resident run must bind the current grant and fixed B23 outputs/clock")
     imports(cfg["threads"])
+    if "site_fallback" in cfg:
+        # An existing isolated Torch runtime may need the host PyArrow wheel
+        # for the native source reader. The isolated packages stay first.
+        sys.path.append(str(Path(cfg["site_fallback"]).resolve(strict=True)))
     if args.phase != "run":
         worker(args.phase, program, output, cfg, paths)
         return
