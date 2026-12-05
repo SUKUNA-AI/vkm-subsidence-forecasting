@@ -12,6 +12,8 @@ from pathlib import Path
 import sys
 import time
 
+import numpy as np
+
 from vkm_world.representations.world0.event_state_io import array_digest, load_native_fields
 
 
@@ -208,17 +210,52 @@ class BoundInterval:
             self.factor_refs[str(dt)]=ref
         return self.factors[dt]
 
+    def paired_with_context(self, fields, begin, end, prepare_factor):
+        """Bind each actual native substep before evaluating its original guards."""
+        middle = begin + (end-begin)//2
+        engine = self.engine
+        trace = []
+
+        def substep(parent, left, right, phase):
+            self.remaining()
+            factors, context = prepare_factor(
+                phase, left, right, self.recipe_sha256, self.node['research_cursor'], parent,
+                tuple(item['tag'] for item in self.cohorts),
+            )
+            updated, summary = engine.substep(self.model, self.cohorts, parent, right-left, factors)
+            require(dict(context.field_sha256) == engine.fields_sha(parent),
+                    'Native substep modified its physical parent')
+            trace.append({**context.provenance(),
+                          'parent_field_sha256': dict(context.field_sha256),
+                          'result_field_sha256': engine.fields_sha(updated)})
+            return updated, summary
+
+        full, a = substep(fields, begin, end, 'FULL')
+        half1, b = substep(fields, begin, middle, 'HALF1')
+        half2, c = substep(half1, middle, end, 'HALF2')
+        difference = np.abs(self.model['raw_goals'].T@((full['U']-half2['U'])/self.model['D']))
+        require(difference.shape == (2,) and np.isfinite(difference).all(),
+                'Late temporal target readback is invalid')
+        return half2, difference, (a, b, c), trace
+
     def step(self,fields,begin,end,out):
         self.remaining()
         dt=end-begin
         require(self.node['clock_s']<=begin<end<self.window.finish_s and dt%2==0 and dt<=self.engine.DT,
                 'This fixed-operator step crosses a calendar event or exceeds the proven grid')
         engine=self.engine
-        native,error,evidence=engine.paired(self.model,self.cohorts,fields,dt,self.factor,self.remaining)
+        prepare_factor = getattr(self, 'prepare_context_factor', None)
+        trace = None
+        if prepare_factor is None:
+            native,error,evidence=engine.paired(self.model,self.cohorts,fields,dt,self.factor,self.remaining)
+        else:
+            native,error,evidence,trace=self.paired_with_context(fields,begin,end,prepare_factor)
         candidate_tally={**self.tally,'time':self.tally['time']+float(error[0])}
         decision,why=engine.adjudicate(evidence,error,candidate_tally)
         row={'from_s':begin,'through_s':end,'status':decision,'errors':why,'time_pair_difference_m':error.tolist(),
              'full_step':evidence[0],'half_steps':evidence[1:],'calendar_write':False}
+        if trace is not None:
+            row['substep_contexts'] = trace
         put(out/f'STEP_{end}.json',row)
         require(decision=='PASS',f'Unchanged native guard rejected step: {why}')
         self.tally=candidate_tally

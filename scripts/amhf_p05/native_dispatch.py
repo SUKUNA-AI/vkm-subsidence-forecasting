@@ -1,6 +1,6 @@
 """Cost-aware solver selection inside the adopted native physical step."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -14,6 +14,7 @@ import numpy as np
 
 from native_binding import matrix_digest
 from native_hook import LinearCandidate, advance_bound
+from vkm_world.representations.world0.step_context import StepContext
 
 
 DIRECT = "AUTHORITATIVE_DIRECT"
@@ -56,7 +57,12 @@ class Route:
     qualification_path: Path
     qualification_sha256: str
     cost: Cost
-    action: Callable[[np.ndarray], TrialSolution]
+    action: Callable[[np.ndarray], TrialSolution] | None = None
+    context_action: Callable[[np.ndarray, StepContext], TrialSolution] | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        if (self.action is None) == (self.context_action is None):
+            raise ValueError("declare exactly one route action")
 
 
 def _pinned(value):
@@ -186,11 +192,15 @@ def advance_dispatched(adopted, bound, fields, begin, end, output, *,
     factor_overrides = factor_overrides or {}
 
     def callback(route):
-        def attempt(rhs):
+        def attempt(rhs, context=None):
             start = perf_counter()
             report = dict(dt_s=route.dt_s, key=route.key, kind=route.kind)
             try:
-                trial = route.action(rhs)
+                if route.context_action is None:
+                    trial = route.action(rhs)
+                else:
+                    report["step_context"] = context.provenance()
+                    trial = route.context_action(rhs, context)
                 if not isinstance(trial, TrialSolution):
                     raise TypeError("Candidate needs explicit provenance")
                 report.update(applied=trial.applied, steps=trial.steps,
@@ -225,7 +235,10 @@ def advance_dispatched(adopted, bound, fields, begin, end, output, *,
         decisions.append(choice)
         if route is not None:
             selected_routes[dt_s, route.key] = route.kind
-            candidates[dt_s] = LinearCandidate(route.key, digest, callback(route))
+            if route.context_action is None:
+                candidates[dt_s] = LinearCandidate(route.key, digest, callback(route))
+            else:
+                candidates[dt_s] = LinearCandidate(route.key, digest, context_action=callback(route))
             factory = factor_overrides.get((dt_s, route.key))
             if factory is not None:
                 if route.kind != "DETERMINISTIC" or dt_s not in pinned_matrix_sha256:

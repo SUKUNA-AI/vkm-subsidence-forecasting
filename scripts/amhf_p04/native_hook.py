@@ -3,13 +3,14 @@
 import copy
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
 from native_binding import DT_S, bind_origin, matrix_digest, parser
+from vkm_world.representations.world0.step_context import StepContext
 
 
 LINEAR_RTOL = 1.0e-10
@@ -22,15 +23,22 @@ class LinearCandidate:
 
     name: str
     expected_matrix_digest: str
-    action: Callable[[np.ndarray], np.ndarray]
+    action: Callable[[np.ndarray], np.ndarray] | None = None
+    context_action: Callable[[np.ndarray, StepContext], np.ndarray] | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        if (self.action is None) == (self.context_action is None):
+            raise ValueError("declare exactly one linear candidate action")
 
 
 class FactorOverrideRejected(RuntimeError):
     """Retry with the complete original factor after an alternate route failed."""
 
 
-def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complete_override=False):
+def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complete_override=False, context=None):
     """Reject malformed or inaccurate candidates and reuse the original factor."""
+    context_evidence = {} if context is None else dict(step_context=context.provenance())
+
     def solve(rhs):
         begin = time.monotonic()
         reason = "NO_CANDIDATE"
@@ -39,11 +47,18 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
         if candidate is not None:
             if candidate.expected_matrix_digest != digest:
                 reason = "WRONG_OPERATOR_IDENTITY"
+            elif candidate.context_action is not None and context is None:
+                reason = "MISSING_STEP_CONTEXT"
+            elif context is not None and (context.operator_sha256 != digest or context.dt_s != dt_s):
+                reason = "WRONG_STEP_CONTEXT"
             else:
                 try:
                     proposed_at = time.monotonic()
                     try:
-                        proposal = candidate.action(rhs.copy())
+                        if candidate.context_action is None:
+                            proposal = candidate.action(rhs.copy())
+                        else:
+                            proposal = candidate.context_action(rhs.copy(), context)
                     finally:
                         measured["candidate_s"] = time.monotonic() - proposed_at
                     if not isinstance(proposal, np.ndarray) or proposal.shape != rhs.shape:
@@ -62,14 +77,15 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
                             calls.append(dict(dt_s=dt_s, kind="CANDIDATE_ACCEPTED",
                                               solver=candidate.name, relative_residual=relative,
                                               elapsed_s=time.monotonic()-begin, factor_fallback=False,
-                                              timing_s=measured))
+                                              timing_s=measured, **context_evidence))
                             return result
                         reason = "RESIDUAL_LIMIT"
                 except (ArithmeticError, MemoryError, RuntimeError, TypeError, ValueError):
                     reason = "CANDIDATE_ERROR"
         rejected = dict(dt_s=dt_s, kind=reason,
                         solver=candidate.name if candidate is not None else "adopted_Cholesky",
-                        relative_residual=relative if relative is None or np.isfinite(relative) else None)
+                        relative_residual=relative if relative is None or np.isfinite(relative) else None,
+                        **context_evidence)
         if complete_override:
             calls.append({**rejected, "elapsed_s": time.monotonic()-begin,
                           "factor_fallback": False, "complete_override_rejected": True, "timing_s": measured})
@@ -89,9 +105,11 @@ def trial_bound(bound, candidates, calls, factor_overrides=None):
     clone = copy.copy(bound)
     clone.tally = dict(bound.tally)
     factor_cache = {}
+    solver_cache = {}
     overrides = factor_overrides or {}
+    needs_context = any(candidate.context_action is not None for candidate in candidates.values())
 
-    def for_dt(dt):
+    def prepare(dt):
         if dt not in factor_cache:
             overridden = dt in overrides
             if overridden:
@@ -102,12 +120,30 @@ def trial_bound(bound, candidates, calls, factor_overrides=None):
             else:
                 factor = bound.factor(dt)
             candidate = candidates.get(dt)
-            digest = matrix_digest(factor["A"]) if candidate is not None else None
-            solver = guarded_solver(factor["A"], digest, dt, factor["solve"], candidate, calls,
-                                    complete_override=overridden)
-            factor_cache[dt] = {**factor, "solve": solver}
+            digest = matrix_digest(factor["A"]) if candidate is not None or needs_context else None
+            factor_cache[dt] = factor, digest, candidate, overridden
         return factor_cache[dt]
 
+    def wrapped(dt, context=None):
+        factor, digest, candidate, overridden = prepare(dt)
+        return {**factor, "solve": guarded_solver(factor["A"], digest, dt, factor["solve"], candidate, calls,
+                                                  complete_override=overridden, context=context)}
+
+    def for_dt(dt):
+        if dt not in solver_cache:
+            solver_cache[dt] = wrapped(dt)
+        return solver_cache[dt]
+
+    def for_substep(phase, left, right, recipe, cursor, parent, cohorts):
+        dt = right - left
+        _, digest, _, _ = prepare(dt)
+        context = StepContext(phase, left, right, recipe, digest, cursor, parent, cohorts)
+        return wrapped(dt, context), context
+
+    if needs_context:
+        if not hasattr(clone, "paired_with_context"):
+            raise ValueError("native adapter cannot bind current substep context")
+        clone.prepare_context_factor = for_substep
     clone.factor = for_dt
     return clone
 
