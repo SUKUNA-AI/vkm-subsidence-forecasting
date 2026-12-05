@@ -97,6 +97,35 @@ def test_equal_rms_opposite_sign_affects_complete_decoder_and_finite_backward(mo
     assert any(value.grad is not None and value.grad.square().sum() > 0 for value in model.field_encoders.parameters())
 
 
+def test_original_fp64_objective_and_actual_global_preserve_bypass(model_case):
+    import torch
+
+    from vkm_world.representations.world0.global_mechanics import GlobalAction
+    from vkm_world.representations.world0.pse_training import OriginalMechanicalObjective
+    from vkm_world.representations.world0.solver_capability import classify
+
+    model, bound, frame = model_case
+    decoder = bound.decoder
+    matrix = decoder.matrix
+    n = matrix.shape[0]
+    r = np.linspace(-1., 1., n)
+    action = GlobalAction(matrix, classify(matrix), decoder.protected)
+    seed = action(r, operator_sha256=decoder.operator_sha256)
+    teacher = sparse.linalg.spsolve(matrix, r)
+    coefficients = model(bound, frame, r, global_seed=seed)
+    objective = OriginalMechanicalObjective(decoder, np.eye(n, dtype=float)[:2], device="cpu",
+                                           residual_floor=1e-12, energy_floor=1e-12, goal_scale=0.1)
+    loss = objective(coefficients, r, teacher, global_seed=seed)
+    expected = decoder.components(r, coefficients.detach().numpy(), global_seed=seed)
+    np.testing.assert_allclose(loss.value.detach().numpy(), expected.value, atol=1e-14, rtol=0.)
+    assert loss.value.dtype == torch.float64 and loss.total >= 0.
+    loss.total.backward()
+    assert any(p.grad is not None and p.grad.isfinite().all() and p.grad.abs().max() > 0
+               for p in model.coordinate_decoder.parameters())
+    with pytest.raises(ValueError, match="Teacher failed"):
+        objective(coefficients, r, -teacher, global_seed=seed)
+
+
 def test_improper_oriented_pair_rejected_and_guard_has_original_fallback(model_case):
     from vkm_world.representations.world0.p03_neural import (
         SparseOperatorGraph,

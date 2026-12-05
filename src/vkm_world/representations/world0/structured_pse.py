@@ -66,12 +66,8 @@ class PhysicalGraphBinding:
                     continue
                 first, second = (first, second) if a.side == 1 else (second, first)
                 plus, minus = self.ports.incidences[first], self.ports.incidences[second]
-                first_slice = self.ports.incidence_slice(first)
-                second_slice = self.ports.incidence_slice(second)
+                first_slice, second_slice = self.ports.aligned_incidence_slices(first, second)
                 count = first_slice.stop - first_slice.start
-                # This delegates orientation, labels, opposing sides and frame checks
-                # to the same B-layer operation that proves the force pullback.
-                self.ports.pullback_common_effort(np.zeros(count), first, second)
                 left = np.arange(first_slice.start, first_slice.stop)
                 right = np.arange(second_slice.start, second_slice.stop)
                 oriented = slots(np.array([0, count]))

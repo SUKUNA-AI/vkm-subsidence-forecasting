@@ -97,11 +97,19 @@ class PhysicalDecoder:
         self.lower = readonly(cholesky(symmetric, lower=True))
 
     def _check_local_rank(self):
+        columns = self.lift.tocsc()
         for start, stop in zip(self.layout.d_ptr[:-1], self.layout.d_ptr[1:], strict=True):
-            if stop == start:
+            width = stop - start
+            if not width:
                 continue
-            block = self.lift[:, start:stop]
-            gram = (block.T @ block).toarray()
+            rows = np.unique(columns.indices[columns.indptr[start]:columns.indptr[stop]])
+            if len(rows) < width:
+                raise ValueError("A represented local mechanical fiber loses rank in its lift")
+            local = np.zeros((len(rows), width))
+            for mode in range(width):
+                begin, end = columns.indptr[start + mode:start + mode + 2]
+                local[np.searchsorted(rows, columns.indices[begin:end]), mode] = columns.data[begin:end]
+            gram = local.T @ local
             eigenvalues = np.linalg.eigvalsh(gram)
             if eigenvalues[0] <= 1e-12 * eigenvalues[-1] or eigenvalues[0] <= 0.:
                 raise ValueError("A represented local mechanical fiber loses rank in its lift")

@@ -96,7 +96,7 @@ def build_scope(matrix, fingerprint, graph_record, packet, p, free_rows, contact
     return bound, model, specs, fields, scope
 
 
-def graph_action(model, binding, features_at, exact, original_packet, events, mode):
+def graph_action(model, binding, features_at, exact, original_packet, events, mode, global_action=None):
     from vkm_world.representations.world0.pse_context import audit_original_correction
     from vkm_world.representations.world0.event_state_io import array_digest
 
@@ -118,7 +118,15 @@ def graph_action(model, binding, features_at, exact, original_packet, events, mo
                 entry[f"{field}_changes_from_origin_max_abs"] > 1e-13 for field in ("displacement", "memory_trace")
             ):
                 raise ValueError("Initial substep context does not match the B23 signed source packet")
-            return model.propose(binding, now, residual, operator_sha256=context.operator_sha256)
+            raw_value = model.propose(binding, now, residual, operator_sha256=context.operator_sha256,
+                                      global_action=global_action)
+            if global_action is not None:
+                original_A = binding.decoder.matrix
+                entry["whole_global_seed_relative_residual"] = float(
+                    np.linalg.norm(residual - original_A @ raw_value.global_seed) /
+                    max(1., np.linalg.norm(residual))
+                )
+            return raw_value
 
         result = audit_original_correction(binding.decoder, rhs, raw, exact)
         entry.update(route=result.route, raw_relative_residual=result.raw_relative_residual,
@@ -133,6 +141,44 @@ def graph_action(model, binding, features_at, exact, original_packet, events, mo
         return result.value
 
     return solve
+
+
+def bound_global_action(adopted, matrix, operator, recipe, dt, config):
+    from vkm_world.representations.world0.global_mechanics import GlobalAction
+    from vkm_world.representations.world0.solver_capability import Capability, matrix_fingerprint
+
+    def pinned(ref):
+        return adopted.pin(ref["path"], ref["sha256"])
+
+    manifest_ref, program_ref = pinned(config["manifest"]), pinned(config["program"])
+    manifest, program = adopted.read(manifest_ref), adopted.read(program_ref)
+    if (manifest["status"] != "BASIS_NUMERICALLY_QUALIFIED"
+            or manifest["operator"] != program["operator"] or manifest["operator"] != f"B23_D01_DT_{dt}"
+            or manifest["matrix_sha256"] != operator or manifest["recipe_sha256"] != recipe
+            or manifest["shape"] != list(matrix.shape) or manifest["factor_action_defect"] > 1e-10):
+        raise ValueError("E03 Galerkin basis does not bind this exact B23 tangent")
+    bank = adopted.read(pinned(program["pack"]))
+    source, = [row for row in bank["operators"] if row["id"] == manifest["operator"]]
+    if source["exact_matrix"]["matrix_digest"] != operator:
+        raise ValueError("E03 SPD factor source differs from the original operator")
+    factor_ref = pinned(source["original_factor"])
+    basis_ref = adopted.pin(manifest["basis"], manifest["basis_sha256"])
+    with np.load(basis_ref["path"], allow_pickle=False) as data:
+        basis = data["global_protected_basis"]
+    if basis.shape != (matrix.shape[0], manifest["rank"]):
+        raise ValueError("E03 basis dimensions changed")
+    work = float(abs(matrix).sum(axis=1).max())
+    asymmetry = float(abs(matrix - matrix.T).sum(axis=1).max() / work)
+    if not np.isfinite(asymmetry) or asymmetry > 32. * np.finfo(float).eps:
+        raise ValueError("Original operator symmetry exceeds the native factor qualification")
+    capability = Capability(matrix_fingerprint(matrix), "SPD", "PCG",
+                            "Pinned E03 original Cholesky and factor-action witness", None,
+                            symmetric_part_defect=asymmetry)
+    action = GlobalAction(matrix, capability, basis)
+    if action.operator_sha256 != operator:
+        raise ValueError("GlobalAction must use the exact original correction operator")
+    return action, dict(basis=basis_ref, manifest=manifest_ref, program=program_ref, exact_factor=factor_ref,
+                        rank=action.rank, gram_condition=action.gram_condition)
 
 
 def run(args, program):
@@ -186,6 +232,9 @@ def run(args, program):
         from vkm_world.representations.world0.pse_context import CausalFeatureBinding
 
         case_models = {}
+        globals_by_dt = program.get("e03_globals", {})
+        if globals_by_dt and set(globals_by_dt) != {str(DT_S), str(DT_S // 2)}:
+            raise ValueError("A matched E-bound diagnostic requires both exact B23 tangent actions")
         for dt, operand in ((DT_S, "A_NATIVE_CSR"), (DT_S // 2, "A_HALF_NATIVE_CSR")):
             mark = perf_counter()
             factor = bound.factor(dt)
@@ -202,12 +251,17 @@ def run(args, program):
             case_models[dt] = loaded
             current = CausalFeatureBinding(graph_binding, specs, free, recipe_sha256=bound.recipe_sha256,
                                            dt_s=dt, local_fields=local_fields, port_memory=exact_memory_trace)
+            global_action = None
+            if globals_by_dt:
+                global_action, global_proof = bound_global_action(adopted, original, fingerprint, bound.recipe_sha256,
+                                                                  dt, globals_by_dt[str(dt)])
+                scope["global_action"] = global_proof
             scope.update(operator_sha256=fingerprint, setup_s=perf_counter() - mark)
             receipt["graph_bindings"][str(dt)] = scope
             candidates[dt] = LinearCandidate(
                 "UNTRAINED_PSE_ORIGINAL_CORRECTOR_DIAGNOSTIC", fingerprint,
                 context_action=graph_action(loaded, graph_binding, current, factor["solve"], packet,
-                                            receipt["events"], operand),
+                                            receipt["events"], operand, global_action),
             )
         reference, original_step, _ = advance_bound(adopted, bound, fields, begin, end,
                                                      args.output / "original", {})
