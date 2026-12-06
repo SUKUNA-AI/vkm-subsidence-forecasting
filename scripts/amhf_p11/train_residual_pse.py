@@ -47,7 +47,7 @@ def put(path, data):
     pending.replace(path)
 
 
-def register(scale, *, independent_round=0):
+def register(scale, *, independent_round=0, architecture="v3"):
     profiles = {
         "smoke": (1, 1, 1, 8),
         "development": (8, 3, 3, 32),
@@ -67,14 +67,20 @@ def register(scale, *, independent_round=0):
                                   contrast=CONTRASTS[(i + 2 * family_index + role_index) % len(CONTRASTS)],
                                   seed=seed, samples=list(range(seed + 1, seed + 1 + counts[-1]))))
         split[role] = group
+    model = MODEL if architecture == "v3" else {
+        "width": MODEL["width"], "levels": MODEL["levels"], "processor_size": MODEL["processor_size"],
+        "residual_scaled": True,
+    }
     result = dict(schema="amhf.p11.training/1", scope="CONSTRAINED_3D_MANUFACTURED_TET_ELASTIC_MAXWELL",
-                scale=scale, seed=261211, dt_s=DT_S, sources=split, model=MODEL,
+                scale=scale, seed=261211, dt_s=DT_S, sources=split, model=model,
                 normalization="FP64 remaining RHS, stiffness-whitened graph direction, per-RHS amplitudes",
                 loss=dict(weighted_residual=.35, residual=.35, energy=.18, motion=.07, surface=.025, ports=.025),
                 split_rule="Entire independently generated topology families are disjoint, including teacher, "
                            "operator and seed identities. No observations, native applied forecast or field truth.")
     if independent_round:
         result["independent_round"] = independent_round
+    if architecture != "v3":
+        result["architecture"] = architecture
     return result
 
 
@@ -236,6 +242,7 @@ class PhysicalBatch:
         self.interface_weight = tensor(np.asarray(trace.power(2).sum(axis=0)).ravel())
         self.jacobi = self.base + tensor((remaining @ lift / fixture.mechanics.diagonal) @ projector.T)
         self.cofactor = cholesky if not train else None
+        self.equilibration = equilibration
         self.scope["prepare_s"] = perf_counter() - started
 
     def prepared(self, model):
@@ -288,15 +295,38 @@ class PhysicalBatch:
         return self.base + factor[:, None] * update
 
     def baseline(self, *, timed):
-        started = perf_counter()
+        started = sync_time(self.device)
         pcg4, _ = fixed_pcg(self.a, self.rhs, self.base, self.invdiag, 4)
         metrics = {"coarse_protected": self.metrics(self.base), "projected_jacobi": self.metrics(self.jacobi),
                    "pcg4": self.metrics(pcg4)}
         if timed:
             elapsed = sync_time(self.device) - started
             metrics["direct"] = self.metrics(self.target)
-            return metrics, elapsed
-        return metrics, 0.
+            rhs_cpu = self.rhs.cpu().numpy() * self.equilibration
+            start = perf_counter()
+            computed = linalg.cho_solve(self.cofactor, rhs_cpu.T, check_finite=False).T * self.equilibration
+            ready = perf_counter() - start
+            check = np.linalg.norm((self.fixture.binding.decoder.matrix @ computed.T).T
+                                   - self.rhs.cpu().numpy(), axis=1) / np.linalg.norm(self.rhs.cpu().numpy(), axis=1)
+            return metrics, dict(pcg4_and_assessment_wall_s=elapsed, ready_direct_cpu_wall_s=ready,
+                                 ready_direct_cpu_max_original_residual=float(np.max(check)))
+        return metrics, {}
+
+    def structure(self, model):
+        first, second = self.remaining[:2]
+        scale = -7.5
+        residuals = np.stack((first, -first, scale*first, second, first+second, np.zeros_like(first)))
+        carrier, _ = self.prepared(model)
+        frame = replace(self.frames[0], schema_sha256=model.schema.digest)
+        if model.schema.residual_conditioned:
+            data = carrier.pack((frame,)*len(residuals), residuals, time_step_s=self.scope["dt_s"])
+        else:
+            data = carrier.pack((frame,)*len(residuals), residuals)
+        a, neg, scaled, b, joint, zero = model(carrier, data).double() @ self.projector.T
+        positive = a.norm().clamp_min(1e-100)
+        return dict(zero_abs=float(zero.norm().item()), odd_relative=float(((a+neg).norm()/positive).item()),
+                    homogeneity_relative=float(((scaled-scale*a).norm()/(abs(scale)*positive)).item()),
+                    superposition_relative=float(((joint-a-b).norm()/(positive+b.norm())).item()))
 
 
 def sync_time(device):
@@ -317,33 +347,37 @@ def summarize(per_operator):
 
 
 @torch.no_grad()
-def evaluate(batches, model, batch_size, *, solve_iterations=False, legacy=None):
+def evaluate(batches, model, batch_size, *, solve_iterations=False, comparisons=None):
     results, timings, qualification = [], [], []
     model.eval()
     for batch in batches:
         all_ids = torch.arange(batch.n, device=batch.device)
+        prepared_at = sync_time(batch.device)
+        batch.prepared(model)
+        context_s = sync_time(batch.device) - prepared_at
         started = sync_time(batch.device)
         candidate = torch.cat([batch.result(model, ids) for ids in all_ids.split(batch_size)])
         raw_s = sync_time(batch.device) - started
         accepted = batch.safeguarded(candidate)
-        baselines, baseline_s = batch.baseline(timed=solve_iterations)
+        baselines, baseline_runtime = batch.baseline(timed=solve_iterations)
         row = dict(baselines, learned_raw=batch.metrics(candidate), learned_guarded=batch.metrics(accepted))
-        if legacy is not None:
-            legacy.eval()
-            legacy_value = torch.cat([batch.result(legacy, ids) for ids in all_ids.split(batch_size)])
-            row["legacy_checkpoint_raw"] = batch.metrics(legacy_value)
+        for label, comparison in (comparisons or {}).items():
+            comparison.eval()
+            value = torch.cat([batch.result(comparison, ids) for ids in all_ids.split(batch_size)])
+            row[label] = batch.metrics(value)
         report = dict(carrier=batch.scope["carrier"], scope=batch.scope, graph_sliding_wall_s=raw_s,
-                      baseline_batch_wall_s=baseline_s, rhs_count=batch.n)
+                      feature_context_prepare_wall_s=context_s, rhs_count=batch.n, **baseline_runtime)
         if solve_iterations:
             started = sync_time(batch.device)
-            cold, cold_it = fixed_pcg(batch.a, batch.rhs, batch.base, batch.invdiag, 256, 1e-10)
+            cold, cold_it = fixed_pcg(batch.a, batch.rhs, batch.base, batch.invdiag, 512, 1e-10)
             cold_s = sync_time(batch.device) - started
             started = sync_time(batch.device)
-            warm, warm_it = fixed_pcg(batch.a, batch.rhs, accepted, batch.invdiag, 256, 1e-10)
+            warm, warm_it = fixed_pcg(batch.a, batch.rhs, accepted, batch.invdiag, 512, 1e-10)
             warm_s = sync_time(batch.device) - started
             row.update(pcg_original=batch.metrics(cold), learned_warm_pcg_original=batch.metrics(warm))
             report.update(pcg_wall_s=cold_s, warm_pcg_wall_s=warm_s,
                           learned_and_warm_pcg_wall_s=raw_s+warm_s,
+                          total_feature_learned_and_warm_pcg_s=context_s+raw_s+warm_s,
                           pcg_iterations=stats([cold_it.cpu().numpy()]),
                           warm_iterations=stats([warm_it.cpu().numpy()]))
             cold_ok = row["pcg_original"]["residual"] <= 1e-10
@@ -351,7 +385,8 @@ def evaluate(batches, model, batch_size, *, solve_iterations=False, legacy=None)
             report.update(strict_cold=int(cold_ok.sum()), strict_warm=int(warm_ok.sum()),
                           same_qualified_count=int(np.sum(cold_ok & warm_ok)),
                           useful_both_count=int(np.sum(cold_ok & warm_ok &
-                                                     (warm_it.cpu().numpy() < cold_it.cpu().numpy()))))
+                                                     (warm_it.cpu().numpy() < cold_it.cpu().numpy()))),
+                          structural_response=batch.structure(model))
         results.append(row)
         timings.append(report)
         qualification.append({method: {name: stats([values[name]]) for name in METRICS}
@@ -512,20 +547,29 @@ def assess(args, plan, model, device):
     known = {row["operator_sha256"] for group in train_report["scopes"].values() for row in group}
     if known.intersection(batch.scope["operator_sha256"] for batch in batches):
         raise ValueError("An independent operator occurs in training or development")
-    legacy = None
-    if args.legacy:
-        old = torch.load(args.legacy, map_location=device, weights_only=True)
+    comparisons = {}
+    comparison_hashes = {}
+    for label, path in (("P08_frozen_checkpoint_raw", args.legacy),
+                        ("P10_V2_matched_training_raw", args.compare_v2),
+                        ("P11_V3_manufactured_checkpoint_raw", args.compare_v3)):
+        if path is None:
+            continue
+        old = torch.load(path, map_location=device, weights_only=True)
         signature = old["signature"]
+        architecture = signature["architecture"]
         legacy = UnifiedPhysicsPSE(width=signature["width"], levels=signature["levels"],
-                                   processor_size=signature["processor_size"]).to(device)
+            processor_size=signature["processor_size"], residual_scaled=architecture.endswith("_v2"),
+            residual_conditioned=architecture.endswith("_v3")).to(device)
         if legacy.signature != signature or legacy.schema.manifest() != old["schema"]:
             raise ValueError("Frozen comparison checkpoint must be compatible")
         legacy.load_state_dict(old["model"])
-    results, runtime, by_operator = evaluate(batches, model, args.batch_size, solve_iterations=True, legacy=legacy)
+        comparisons[label], comparison_hashes[label] = legacy, digest(path)
+    results, runtime, by_operator = evaluate(batches, model, args.batch_size, solve_iterations=True,
+                                            comparisons=comparisons)
     print(json.dumps({arm: row["residual"]["p50"] for arm, row in results.items()}), flush=True)
     put(args.output / "INDEPENDENT.json", dict(status="INDEPENDENT_NUMERICAL_ASSESSMENT", plan_sha256=digest(args.plan),
         checkpoint_sha256=digest(args.checkpoint), scope=plan["scope"], model=model.signature,
-        checkpoint_epoch=checkpoint["epoch"], independent_solver_admission=False,
+        checkpoint_epoch=checkpoint["epoch"], independent_solver_admission=False, comparison_checkpoints=comparison_hashes,
         metrics=results, timings=runtime, by_operator=by_operator, elapsed_s=monotonic()-started,
         gpu_peak=peaks(device)))
 
@@ -537,6 +581,7 @@ def cli():
     register_args.add_argument("plan", type=Path)
     register_args.add_argument("--scale", choices=("smoke", "development", "full"), default="full")
     register_args.add_argument("--independent-round", type=int, choices=(0, 1, 2), default=0)
+    register_args.add_argument("--architecture", choices=("v2", "v3"), default="v3")
     for action in ("train", "assess"):
         command = commands.add_parser(action)
         command.add_argument("plan", type=Path)
@@ -553,14 +598,17 @@ def cli():
     commands.choices["assess"].add_argument("--checkpoint", type=Path, required=True)
     commands.choices["assess"].add_argument("--training-receipt", type=Path, required=True)
     commands.choices["assess"].add_argument("--legacy", type=Path)
+    commands.choices["assess"].add_argument("--compare-v2", type=Path)
+    commands.choices["assess"].add_argument("--compare-v3", type=Path)
     args = parser.parse_args()
     if args.action == "register":
         if args.plan.exists():
             raise FileExistsError(args.plan)
-        put(args.plan, register(args.scale, independent_round=args.independent_round))
+        put(args.plan, register(args.scale, independent_round=args.independent_round, architecture=args.architecture))
         return
     plan = json.loads(args.plan.read_bytes())
-    if plan != json.loads(json.dumps(register(plan["scale"], independent_round=plan.get("independent_round",0)))):
+    if plan != json.loads(json.dumps(register(plan["scale"], independent_round=plan.get("independent_round",0),
+                                              architecture=plan.get("architecture","v3")))):
         raise ValueError("P11 manufactured split and loss are frozen")
     torch.set_num_threads(2)
     torch.manual_seed(plan["seed"])
