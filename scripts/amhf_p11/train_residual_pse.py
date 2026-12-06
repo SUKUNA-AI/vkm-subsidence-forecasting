@@ -18,10 +18,11 @@ from scipy import linalg, sparse
 import torch
 
 _SCRIPTS = Path(__file__).resolve().parent
-sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12")]
+sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12"),
+                str(_SCRIPTS.parent / "amhf_p04")]
 from pse_elastic_fixture import DT_S, make_elastic_case
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
-                          capture_rng, epoch_schedule, restore_rng, write_checkpoint)
+                          capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 
 from vkm_world.representations.world0.global_mechanics import GlobalAction
 from vkm_world.representations.world0.solver_capability import CholeskyBinding, classify, matrix_fingerprint
@@ -548,6 +549,8 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
     if plan["model"].get("full_domain"):
         if native_sources:
             raise ValueError("Full-domain weights need the P12 whole-domain bank, separate from principal teachers")
+        from native_hook import PROTECTED_GOAL_TOLERANCE_M
+
         cache = ResidentCache(args.cache_bytes)
         groups = {}
         for name in roles:
@@ -559,7 +562,8 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
             groups[name] = [
                 NativeSparseBatch(family, model, device, plan, cache, partition_size=(
                     min(args.partition_size, max(1, family.matrix.shape[0] // 8))
-                    if getattr(family, "manufactured", False) else args.partition_size))
+                    if getattr(family, "manufactured", False) else args.partition_size),
+                    goal_floor_m=PROTECTED_GOAL_TOLERANCE_M)
                 for family in exact
             ]
     else:
@@ -641,6 +645,8 @@ def train(args, plan, model, device):
                       device=str(device), sparse=args.sparse, partition_size=args.partition_size,
                       evaluation_cap=args.eval_per_operator, schedule_steps=args.schedule_steps,
                       validate_every=args.validate_every, bank_sha256=bank_sha)
+    if plan["model"].get("full_domain"):
+        run_config["objective_revision"] = "PHYSICAL_GOAL_RESOLUTION_FP64_GRADIENT_NORM"
     result_path = out / "TRAINING.json"
     last_path = out / "last.pt"
     selected_path = out / "selected.pt"
@@ -781,9 +787,12 @@ def train(args, plan, model, device):
                         raise NonfiniteTraining("Physical loss became nonfinite")
                     (loss / len(update)).backward()
                     losses.append(loss.item())
-                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
-                if not torch.isfinite(norm).item():
-                    raise NonfiniteTraining("Physical gradient norm became nonfinite")
+                if plan["model"].get("full_domain"):
+                    gradient_norm = clip_fp64_gradients(model)
+                else:
+                    gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.).item()
+                    if not np.isfinite(gradient_norm):
+                        raise NonfiniteTraining("Physical gradient norm became nonfinite")
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -801,7 +810,7 @@ def train(args, plan, model, device):
                 if selected or cursor["completed_steps"] % args.checkpoint_every == 0:
                     save_boundary()
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
-                                  "loss": sum(losses) / len(losses)}), flush=True)
+                                  "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm}), flush=True)
             if stop_requested():
                 save_boundary()
                 finish("PARTIAL_TIMEBOX")

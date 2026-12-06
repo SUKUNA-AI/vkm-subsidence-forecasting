@@ -78,7 +78,7 @@ class SparseObjective:
     """Project and measure on the original constrained system in FP64."""
 
     def __init__(self, decoder, *, device, goals=None, ports=None, goal_indices=None,
-                 port_weights=None, weights=None):
+                 port_weights=None, weights=None, goal_floor_m=None):
         self.operator = CSRAction(decoder.matrix, device)
         self.lift_action = CSRAction(decoder.lift, device)
         self.protected = CSRAction(decoder.protected, device)
@@ -94,6 +94,9 @@ class SparseObjective:
         self.goal_indices = None if goal_indices is None else torch.as_tensor(goal_indices, device=device)
         self.port_weights = None if port_weights is None else torch.as_tensor(port_weights, device=device)
         self.weights = {} if weights is None else dict(weights)
+        if goal_floor_m is not None and (not np.isfinite(goal_floor_m) or goal_floor_m <= 0.):
+            raise ValueError("Training goal resolution must be a positive distance in metres")
+        self.goal_floor_m = goal_floor_m
 
     def correction(self, coefficients):
         return self.complement(self.lift_action(coefficients))
@@ -112,7 +115,7 @@ class SparseObjective:
         valid = denominator > 0.
         return numerator / torch.where(valid, denominator, 1.)
 
-    def errors(self, value, rhs, target):
+    def errors(self, value, rhs, target, *, training=False):
         error = value - target
         residual = self.operator(value) - rhs
         norm2 = lambda x: x.square().sum(1)
@@ -121,7 +124,11 @@ class SparseObjective:
         zeros = torch.zeros_like(rhs2)
         surface = zeros
         if self.goals is not None:
-            surface = self._ratio(norm2(self.goals(error)), norm2(self.goals(target)))
+            goal_error = self.goals(error)
+            goal_target2 = norm2(self.goals(target))
+            if training and self.goal_floor_m is not None:
+                goal_target2 = goal_target2.clamp_min(goal_error.shape[1] * self.goal_floor_m**2)
+            surface = self._ratio(norm2(goal_error), goal_target2)
         elif self.goal_indices is not None:
             surface = self._ratio(error[:, self.goal_indices].square().mean(1), target.square().mean(1))
         ports = zeros
@@ -140,7 +147,7 @@ class SparseObjective:
         )
 
     def loss(self, value, rhs, target):
-        errors = self.errors(value, rhs, target)
+        errors = self.errors(value, rhs, target, training=True)
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
 
@@ -181,11 +188,12 @@ class ResidentCache:
 class NativeSparseBatch:
     """Recreate only the requested teacher rows on a certified whole-domain carrier."""
 
-    def __init__(self, family, model, device, plan, cache, *, partition_size):
+    def __init__(self, family, model, device, plan, cache, *, partition_size, goal_floor_m):
         from vkm_world.representations.world0.solver_capability import matrix_fingerprint
 
         self.family, self.device, self.cache = family, device, cache
         self.partition_size = partition_size
+        self.goal_floor_m = goal_floor_m
         self.n = family.task_count
         digest = matrix_fingerprint(family.matrix)
         if family.capability.matrix_sha256 != digest or family.capability.system_class != "SPD" or self.n < 1:
@@ -198,6 +206,7 @@ class NativeSparseBatch:
                           operator_sha256=digest, nnz=family.matrix.nnz, dt_s=family.dt_s,
                           data_source="MANUFACTURED" if getattr(family, "manufactured", False) else "NATIVE_DERIVED",
                           full_domain=True, lazy_physical_samples=True, reference_operator="ORIGINAL_CSR",
+                          train_goal_floor_m=goal_floor_m,
                           metrics_supported={"surface": getattr(family, "goals", None) is not None, "ports": False})
         if not self.scope["metrics_supported"]["surface"]:
             self.weights.pop("surface", None)
@@ -222,7 +231,8 @@ class NativeSparseBatch:
             goals = getattr(case, "goals", None)
             if goals is not None and goals.shape[1] != case.matrix.shape[0] and goals.shape[0] == case.matrix.shape[0]:
                 goals = goals.T
-            objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights)
+            objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
+                                        goal_floor_m=self.goal_floor_m)
             return resident, frame, objective
 
         key = self.scope["operator_sha256"], id(self.family), model.schema.digest
@@ -245,6 +255,26 @@ class NativeSparseBatch:
         carrier, prepared, target, rhs, base, _, physics = self.prepare(model, indices)
         value = base + physics.correction(model(carrier, prepared).double())
         return physics.loss(value, rhs, target)
+
+
+def clip_fp64_gradients(model, max_norm=1.):
+    """Apply one global clip with original FP32 values and FP64 norm accumulation."""
+    named_gradients = [(name, parameter.grad) for name, parameter in model.named_parameters()
+                       if parameter.grad is not None]
+    if not named_gradients:
+        raise NonfiniteTraining("Physical objective did not produce any model gradients")
+    gradients = [gradient.detach() for _, gradient in named_gradients]
+    component_norms = torch.stack([torch.linalg.vector_norm(gradient, dtype=torch.float64)
+                                   for gradient in gradients])
+    norm = torch.linalg.vector_norm(component_norms)
+    norm_value = norm.item()
+    if not np.isfinite(norm_value):
+        bad = (~torch.isfinite(component_norms)).cpu().tolist()
+        bad_names = [name for (name, _), failed in zip(named_gradients, bad, strict=True) if failed]
+        raise NonfiniteTraining(f"Nonfinite parameter gradients: {', '.join(bad_names[:8])}")
+    if norm_value > max_norm:
+        torch._foreach_mul_(gradients, max_norm / norm_value)
+    return norm_value
 
 
 def capture_rng(device):
