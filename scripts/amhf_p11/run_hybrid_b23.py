@@ -1,6 +1,7 @@
 """Compare the P11 PhysicsNeMo candidate with the same original native B23 executor."""
 
 import argparse
+from collections import Counter
 import copy
 from datetime import datetime
 import hashlib
@@ -211,12 +212,16 @@ def _run(args):
         if cold.admission["fields"] != result.frontier.admission["fields"]:
             raise ValueError("Cold readback differs")
         routes = [_read(path) for path in sorted(root.glob("*_*/ROUTES.json"))]
+        correction_stages = Counter(
+            (phase["selected"] or {}).get("route", "NO_CORRECTION_ADMITTED")
+            for step in routes for phase in step["correction_phases"])
         outputs[str(mode)] = dict(clock_s=cold.clock_s, generation=cold.generation,
                                   manifest_sha256=cold.manifest_sha256, field_count=len(cold.fields),
                                   status="PASS" if result.stop_reason is None else "HOLD",
                                   stop_reason=result.stop_reason, attempts=result.attempts,
                                   elapsed_s=perf_counter()-begin, learned_pairs=sum(x["learned_accepted"] for x in routes),
                                   native_routes=[x["actual_route"] for x in routes],
+                                  attempted_selection_stages=dict(correction_stages),
                                   learned_linear=sum(sum(p["learned_linear"] for p in x["correction_phases"])
                                                      for x in routes))
     hybrid = outputs["HYBRID"]
