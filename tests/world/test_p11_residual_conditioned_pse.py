@@ -124,6 +124,50 @@ def test_v3_coarse_channel_carries_remote_direction_and_reads_current_time(monke
            "coarse_changed_response_m": (response - no_coarse).abs().item()})
 
 
+@pytest.mark.gpu
+def test_v3_reuses_canonical_work_conjugation_and_binds_current_carrier(monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("physicsnemo")
+    from scipy import sparse
+
+    from vkm_world.representations.world0.pse_decoder import PhysicalDecoder, canonical_lift
+    from vkm_world.representations.world0.structured_pse import PhysicalGraphBinding, UnifiedPhysicsPSE
+
+    case = physical_case(monkeypatch, source=87)
+    original, r1, _ = case.sample(632)
+    _, r2, _ = case.sample(633)
+    decoder = case.binding.decoder
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261206)
+        model = UnifiedPhysicsPSE(residual_conditioned=True).eval()
+    proof = classify(decoder.matrix)
+    carrier, frame = _carrier(model, case, original, proof)
+    rotations = tuple(np.linalg.qr(np.random.default_rng(i).normal(size=(n, n)))[0]
+                      for i, n in enumerate(decoder.layout.d_i))
+    changed_lift = decoder.lift @ sparse.block_diag([sparse.coo_matrix(x) for x in rotations], format="csr")
+    remapped = PhysicalDecoder(decoder.matrix, decoder.operator_sha256, decoder.layout,
+                               canonical_lift(changed_lift, decoder.layout, rotations), decoder.protected)
+    moved = PhysicalGraphBinding(case.binding.graph, remapped, case.binding.ports,
+                                 effort_scale=case.binding.effort_scale,
+                                 coefficient_scale=case.binding.coefficient_scale)
+    new_carrier, new_frame = _carrier(model, case, original, proof, moved)
+    _, complement = carrier.blocks.complement_rhs(r1)
+    bundle = carrier.pack([frame], [complement], time_step_s=3_524_220)
+    with pytest.raises(ValueError, match="bind the current carrier"):
+        model(new_carrier, bundle)
+    args = {"operator_sha256": decoder.operator_sha256, "time_step_s": 3_524_220}
+    old = model.propose(carrier, frame, r1, **args)
+    same = model.propose(new_carrier, new_frame, r1, **args)
+    np.testing.assert_allclose(same.learned_complement, old.learned_complement, rtol=2e-5, atol=1e-14)
+    other = model.propose(carrier, frame, r2, **args)
+    combined = model.propose(carrier, frame, r1 + r2, **args)
+    total = old.learned_complement + other.learned_complement
+    defect = np.linalg.norm(combined.learned_complement - total) / np.linalg.norm(total)
+    assert np.isfinite(defect)
+    print({"basis_covariance_defect_m": np.linalg.norm(same.learned_complement - old.learned_complement),
+           "relative_raw_complement_superposition_defect": defect})
+
+
 def test_v3_schema_binds_early_residual_and_remains_distinct():
     import json
 
