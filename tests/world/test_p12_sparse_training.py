@@ -12,7 +12,8 @@ from scipy import sparse
 torch = pytest.importorskip("torch")
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS / "amhf_p12"))
-from sparse_train import CSRAction, ResidentCache, SparseObjective, capture_rng, epoch_schedule, restore_rng
+from sparse_train import (CSRAction, NonfiniteTraining, ResidentCache, SparseObjective, capture_rng,
+                          clip_fp64_gradients, epoch_schedule, restore_rng)
 
 
 def test_rectangular_csr_forward_and_exact_adjoint():
@@ -102,3 +103,33 @@ def test_cache_rejects_workset_above_budget_before_building():
     with pytest.raises(MemoryError):
         cache.get("unsafe", 121, build)
     assert len(calls) == 2
+
+
+def test_near_null_goal_is_trained_in_metres_with_unmodified_relative_reporting():
+    from types import SimpleNamespace
+
+    identity = sparse.eye(2, format="csr")
+    decoder = SimpleNamespace(matrix=identity, lift=identity, protected=identity, lower=np.eye(2))
+    objective = SparseObjective(decoder, device=torch.device("cpu"), goals=identity[:1],
+                                weights={"surface": 1.}, goal_floor_m=1e-8)
+    target = torch.tensor([[2e-28, 1.]], dtype=torch.float64)
+    estimate = torch.tensor([[3e-8, 1.]], dtype=torch.float32, requires_grad=True)
+    physical = estimate.double()
+    metric = objective.errors(physical, target, target)["surface"]
+    loss = objective.loss(physical, target, target)
+    loss.backward()
+    assert metric.item() > 1e40
+    assert loss.item() == pytest.approx(9., rel=1e-6)
+    assert torch.isfinite(estimate.grad).all()
+    assert estimate.grad[0, 0].item() == pytest.approx(6e8, rel=1e-6)
+
+
+def test_fp64_global_clip_retains_large_finite_gradient_and_names_nonfinite_gradient():
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.weight.grad = torch.tensor([[2e38, -1e38]])
+    expected_norm = model.weight.grad.double().norm().item()
+    assert clip_fp64_gradients(model) == pytest.approx(expected_norm, rel=1e-12)
+    torch.testing.assert_close(model.weight.grad.double().norm(), torch.ones((), dtype=torch.float64))
+    model.weight.grad[0, 0] = float("inf")
+    with pytest.raises(NonfiniteTraining, match="weight"):
+        clip_fp64_gradients(model)

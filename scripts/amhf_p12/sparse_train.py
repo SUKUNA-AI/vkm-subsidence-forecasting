@@ -273,7 +273,13 @@ def clip_fp64_gradients(model, max_norm=1.):
         bad_names = [name for (name, _), failed in zip(named_gradients, bad, strict=True) if failed]
         raise NonfiniteTraining(f"Nonfinite parameter gradients: {', '.join(bad_names[:8])}")
     if norm_value > max_norm:
-        torch._foreach_mul_(gradients, max_norm / norm_value)
+        # Two normal FP32 factors retain direction even when the combined
+        # scalar would otherwise be subnormal on a CUDA execution path.
+        factor = max_norm / norm_value
+        if factor < np.finfo(np.float32).tiny:
+            factor = factor**0.5
+            torch._foreach_mul_(gradients, factor)
+        torch._foreach_mul_(gradients, factor)
     return norm_value
 
 

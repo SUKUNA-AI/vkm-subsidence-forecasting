@@ -18,7 +18,7 @@ from scipy import linalg, sparse
 import torch
 
 _SCRIPTS = Path(__file__).resolve().parent
-sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12"),
+sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parents[1]), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12"),
                 str(_SCRIPTS.parent / "amhf_p04")]
 from pse_elastic_fixture import DT_S, make_elastic_case
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
@@ -619,6 +619,32 @@ def check_bank(args):
     return bank_sha
 
 
+def migrate_selection_metric(checkpoint, requested, checkpoint_sha):
+    previous = checkpoint["run_config"]
+    prior_contract = {key: value for key, value in requested.items() if key != "selection_metric"}
+    if requested.get("selection_metric") != "residual" or previous != prior_contract:
+        raise ValueError("Exact restart requires identical optimizer, data and graph configuration")
+    report = checkpoint["report"]
+    incumbent_step = report.get("selected_optimizer_step")
+    incumbent_sha = report.get("selected_checkpoint_sha256")
+    from_best = checkpoint["best"]
+    if incumbent_sha is None and incumbent_step is None and from_best == float("inf"):
+        new_best = float("inf")
+    else:
+        rows = [row for row in report.get("development_steps", ()) if row["step"] == incumbent_step and row["best"]]
+        if not incumbent_sha or len(rows) != 1 or not 0 < incumbent_step <= checkpoint["cursor"]["completed_steps"]:
+            raise ValueError("Prior selected development score is not uniquely bound to the saved optimizer step")
+        previous_metrics = rows[0]["development"]["learned_raw"]
+        new_best = previous_metrics["residual"]["p50"]
+        if not np.isfinite(new_best) or previous_metrics["weighted_residual"]["p50"] != from_best:
+            raise ValueError("The selected incumbent's original residual or weighted provenance is invalid")
+    return new_best, dict(from_metric="learned_raw.weighted_residual.p50", to_metric="learned_raw.residual.p50",
+                          checkpoint_sha256=checkpoint_sha, step=checkpoint["cursor"]["completed_steps"],
+                          incumbent_step=incumbent_step, incumbent_sha256=incumbent_sha,
+                          prior_best=None if not np.isfinite(from_best) else from_best,
+                          migrated_best=None if not np.isfinite(new_best) else new_best)
+
+
 def train(args, plan, model, device):
     started = monotonic()
     out = args.output
@@ -645,7 +671,9 @@ def train(args, plan, model, device):
                       device=str(device), sparse=args.sparse, partition_size=args.partition_size,
                       evaluation_cap=args.eval_per_operator, schedule_steps=args.schedule_steps,
                       validate_every=args.validate_every, bank_sha256=bank_sha)
+    selection_metric = "residual" if plan["model"].get("full_domain") else "weighted_residual"
     if plan["model"].get("full_domain"):
+        run_config["selection_metric"] = selection_metric
         run_config["objective_revision"] = "PHYSICAL_GOAL_RESOLUTION_FP64_GRADIENT_NORM"
     result_path = out / "TRAINING.json"
     last_path = out / "last.pt"
@@ -662,6 +690,7 @@ def train(args, plan, model, device):
 
     cursor = cursor_at(1, 0)
     legacy_resume = False
+    selection_migration = None
     if args.resume:
         if args.resume.resolve() != last_path.resolve():
             raise ValueError("Continue from last.pt in its existing run directory")
@@ -673,11 +702,11 @@ def train(args, plan, model, device):
         if legacy_resume and (args.bank or plan["model"].get("full_domain") or args.sparse or args.schedule_steps
                               or args.validate_every):
             raise ValueError("Legacy epoch checkpoints can only continue the original dense training configuration")
-        if not legacy_resume and checkpoint["run_config"] != run_config:
-            raise ValueError("Exact restart requires identical optimizer, data and graph configuration")
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
+        if not legacy_resume and checkpoint["run_config"] != run_config:
+            best, selection_migration = migrate_selection_metric(checkpoint, run_config, digest(args.resume))
         if legacy_resume:
             report = json.loads(result_path.read_bytes())
             if not report["epochs"] or report["epochs"][-1]["epoch"] != completed_epoch:
@@ -695,6 +724,8 @@ def train(args, plan, model, device):
             if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
                 raise ValueError("Checkpoint optimizer cursor is outside the sampler")
             report = checkpoint["report"]
+            if selection_migration is not None:
+                report.update(run_config=run_config, selection_migration=selection_migration)
             restore_rng(checkpoint["rng"], device)
     else:
         if args.initial_checkpoint:
@@ -741,7 +772,7 @@ def train(args, plan, model, device):
     def validate_candidate():
         nonlocal best
         dev_metrics, _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
-        quality = dev_metrics["learned_raw"]["weighted_residual"]["p50"]
+        quality = dev_metrics["learned_raw"][selection_metric]["p50"]
         improved = quality < best
         best = min(best, quality)
         report["development_steps"].append(dict(step=cursor["completed_steps"], epoch=cursor["epoch"],
@@ -758,6 +789,8 @@ def train(args, plan, model, device):
     else:
         finish_selection()
         report.update(status="RUNNING", requested_epochs=args.epochs)
+        if selection_migration is not None:
+            save_boundary()
     put(result_path, report)
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
@@ -824,7 +857,8 @@ def train(args, plan, model, device):
             if improved:
                 stage_selection()
             save_boundary()
-            print(json.dumps({"epoch": completed_epoch, "raw_weighted_dev": quality, "improved": improved,
+            print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
+                              "raw_dev_selection_score": quality, "improved": improved,
                               "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
         finish("TRAINED")
     except NonfiniteTraining as error:
