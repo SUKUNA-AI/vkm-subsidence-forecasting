@@ -1,0 +1,521 @@
+"""Train and independently assess the resident residual-conditioned physical operator."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import sys
+from time import monotonic, perf_counter
+
+import numpy as np
+from scipy import linalg
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "amhf_p08"))
+from pse_elastic_fixture import DT_S, make_elastic_case
+
+from vkm_world.representations.world0.global_mechanics import GlobalAction
+from vkm_world.representations.world0.solver_capability import classify
+from vkm_world.representations.world0.structured_pse import ResidentPSECarrier, UnifiedPhysicsPSE
+
+
+MODEL = dict(width=24, levels=2, processor_size=2, residual_conditioned=True)
+ARMS = {
+    "train": ("laminated", "skew", "staggered", "slope"),
+    "dev": ("twist", "pinched"),
+    "independent": ("arch", "offset"),
+}
+SHAPES = ((2, 2, 2), (3, 2, 2), (3, 3, 2), (3, 3, 3), (4, 3, 3), (4, 4, 3))
+CONTRASTS = (1., 3., 12., 50., 200., 1000., 5000., 50000.)
+AMPLITUDES = (1e-10, 1e-7, 1e-4, .01, 1., 10., 100., 1000.)
+METRICS = ("residual", "weighted_residual", "motion", "energy", "surface", "ports", "protected")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def put(path, data):
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+def register(scale):
+    profiles = {
+        "smoke": (1, 1, 1, 8),
+        "development": (8, 3, 3, 32),
+        "full": (16, 6, 6, 64),
+    }
+    counts = profiles[scale]
+    split = {}
+    for role_index, (role, families) in enumerate(ARMS.items()):
+        group = []
+        for family_index, family in enumerate(families):
+            for i in range(counts[role_index]):
+                seed = 261211000 + role_index * 1000000 + family_index * 100000 + i * 1000
+                group.append(dict(carrier=f"p11:{role}:{family}:{i}", family=family,
+                                  shape=SHAPES[(i * 3 + family_index + i // 2 + role_index) % len(SHAPES)],
+                                  contrast=CONTRASTS[(i + 2 * family_index + role_index) % len(CONTRASTS)],
+                                  seed=seed, samples=list(range(seed + 1, seed + 1 + counts[-1]))))
+        split[role] = group
+    return dict(schema="amhf.p11.training/1", scope="CONSTRAINED_3D_MANUFACTURED_TET_ELASTIC_MAXWELL",
+                scale=scale, seed=261211, dt_s=DT_S, sources=split, model=MODEL,
+                normalization="FP64 remaining RHS, stiffness-whitened graph direction, per-RHS amplitudes",
+                loss=dict(weighted_residual=.35, residual=.35, energy=.18, motion=.07, surface=.025, ports=.025),
+                split_rule="Entire independently generated topology families are disjoint, including teacher, "
+                           "operator and seed identities. No observations, native applied forecast or field truth.")
+
+
+def source_sample(fixture, seed, index):
+    frame, rhs, state_solution = fixture.sample(seed)
+    if index % 4:
+        rng = np.random.default_rng(seed)
+        positions = fixture.vertices[fixture.free // 3]
+        if index % 4 == 1:
+            axis = rng.normal(size=3)
+            direction = rng.normal(size=3)[fixture.free % 3]
+            phase = np.pi * positions @ axis / (1. + np.linalg.norm(axis))
+            forcing = np.cos(phase) * direction
+        elif index % 4 == 2:
+            center = positions[rng.integers(len(positions))]
+            radius = np.linalg.norm(positions - center, axis=1)
+            forcing = np.exp(-2. * radius**2) * rng.normal(size=3)[fixture.free % 3]
+        else:
+            forcing = rng.choice((-1., 1.), size=len(positions))
+        # Comparable force magnitudes, with a compatible mixture of inherited
+        # and independently applied signed loading on the same operator.
+        forcing *= np.linalg.norm(rhs) / np.linalg.norm(forcing)
+        rhs = 0.35 * rhs + forcing
+    return frame, rhs, state_solution
+
+
+def fixed_pcg(a, rhs, start, invdiag, steps, rtol=0.):
+    """Matched batched diagonal CG with a frozen initial vector per system."""
+    x = start.clone()
+    residual = rhs - x @ a
+    p = residual * invdiag
+    inner = (residual * p).sum(dim=1)
+    iterations = torch.zeros(rhs.shape[0], dtype=torch.int64, device=rhs.device)
+    limit = (rhs.square().sum(dim=1) * rtol**2) if rtol else None
+    for iteration in range(steps):
+        active = inner > 0.
+        if limit is not None:
+            active = active & (residual.square().sum(dim=1) > limit)
+            if not active.any().item():
+                break
+        action = p @ a
+        curvature = (p * action).sum(dim=1)
+        active = active & (curvature > 0.)
+        alpha = torch.where(active, inner / torch.where(active, curvature, 1.), 0.)
+        x = x + alpha[:, None] * p
+        residual = residual - alpha[:, None] * action
+        iterations += active.to(iterations.dtype)
+        projected = residual * invdiag
+        next_inner = (residual * projected).sum(dim=1)
+        beta = torch.where(active, next_inner / torch.where(active, inner, 1.), 0.)
+        p = projected + beta[:, None] * p
+        inner = torch.where(active, next_inner, 0.)
+        if limit is not None and (iteration + 1) % 25 == 0:
+            # Original residual, not the recursively accumulated estimate,
+            # determines reported convergence on an ill-conditioned carrier.
+            residual = rhs - x @ a
+            p = residual * invdiag
+            inner = (residual * p).sum(dim=1)
+    return x, iterations
+
+
+class PhysicalBatch:
+    def __init__(self, source, model, device, plan, *, train):
+        started = perf_counter()
+        fixture = make_elastic_case(source)
+        decoder = fixture.binding.decoder
+        matrix = decoder.matrix.toarray()
+        if matrix.shape[0] > 576:
+            raise ValueError("Dense reference is confined to bounded manufactured fixture matrices")
+        eig, modes = linalg.eigh(matrix, subset_by_index=[0, 3], check_finite=False)
+        max_eig = linalg.eigvalsh(matrix, subset_by_index=[len(matrix)-1, len(matrix)-1], check_finite=False)[0]
+        capability = classify(decoder.matrix)
+        if capability.system_class != "SPD" or eig[0] <= 0. or max_eig / eig[0] >= 1e12:
+            raise ValueError("The manufactured original operator must qualify as SPD")
+        strategy = GlobalAction(decoder.matrix, capability, modes)
+        frames, right, _ = zip(*(source_sample(fixture, seed, i)
+                                 for i, seed in enumerate(source["samples"])), strict=True)
+        amplitudes = np.resize(AMPLITUDES, len(right))
+        rhs = np.stack(right) * amplitudes[:, None]
+        factored_at = perf_counter()
+        equilibration = 1. / np.sqrt(matrix.diagonal())
+        equilibrated = matrix * (equilibration[:, None] * equilibration[None, :])
+        cholesky = linalg.cho_factor(equilibrated, lower=True, check_finite=False)
+        factor_s = perf_counter() - factored_at
+        def direct(load):
+            return linalg.cho_solve(cholesky, (load * equilibration).T, check_finite=False).T * equilibration
+
+        target = direct(rhs)
+        teacher_error = np.full(len(rhs), np.inf)
+        best = target.copy()
+        magnitude = np.linalg.norm(rhs, axis=1)
+        for _ in range(5):
+            residual = rhs - (decoder.matrix @ target.T).T
+            current = np.linalg.norm(residual, axis=1) / magnitude
+            improved = current < teacher_error
+            best[improved] = target[improved]
+            teacher_error[improved] = current[improved]
+            target += direct(residual)
+        target = best
+        if np.max(teacher_error) >= 1e-9:
+            raise ValueError(f"{source['carrier']}: teacher relative residual {max(teacher_error):.3g} "
+                             "failed the independent FP64 operator check")
+        seeds = [strategy(r, operator_sha256=decoder.operator_sha256) for r in rhs]
+        base, remaining = map(np.stack, zip(*(fixture.mechanics.complement_rhs(r, g)
+                                             for r, g in zip(rhs, seeds, strict=True)), strict=True))
+        lift, protected = decoder.lift.toarray(), decoder.protected.toarray()
+        projector = lift - protected @ linalg.cho_solve(
+            (decoder.lower, True), protected.T @ matrix @ lift, check_finite=False
+        )
+        self.started = started
+        self.scope = dict(carrier=source["carrier"], family=source["family"], shape=source["shape"],
+                          operator_sha256=decoder.operator_sha256, n=len(rhs), dofs=len(matrix),
+                          tetrahedra=len(fixture.tetra), ports=len(fixture.binding.ports.incidences),
+                          dt_s=plan["dt_s"], condition=float(max_eig/eig[0]), factor_s=factor_s,
+                          max_teacher_residual=float(np.max(teacher_error)))
+        self.capability, self.fixture, self.strategy = capability, fixture, strategy
+        self.frames = tuple(replace(frame, schema_sha256=model.schema.digest) for frame in frames)
+        self.remaining = remaining
+        self.carriers = {}
+        self.n = len(rhs)
+        self.device = device
+        tensor = lambda value: torch.as_tensor(np.array(value, copy=True), dtype=torch.float64, device=device)
+        self.a, self.base, self.rhs, self.target, self.protected, self.projector = map(
+            tensor, (matrix, base, rhs, target, protected, projector))
+        self.invdiag = tensor(1. / np.diag(matrix))
+        self.inv_root = self.invdiag.sqrt()
+        self.objective = plan["loss"]
+        xyz = fixture.vertices[fixture.free // 3]
+        self.goals = torch.as_tensor(np.flatnonzero((fixture.free % 3 == 2) &
+                                      (xyz[:, 2] >= np.quantile(xyz[:, 2], .80))), device=device)
+        trace = fixture.binding.ports.trace
+        self.interface_weight = tensor(np.asarray(trace.power(2).sum(axis=0)).ravel())
+        self.jacobi = self.base + tensor((remaining @ lift / fixture.mechanics.diagonal) @ projector.T)
+        self.cofactor = cholesky if not train else None
+        self.scope["prepare_s"] = perf_counter() - started
+
+    def prepared(self, model):
+        key = model.schema.digest
+        if key not in self.carriers:
+            carrier = ResidentPSECarrier(model.schema, self.fixture.binding, self.fixture.mechanics,
+                                         device=self.device, capability=self.capability)
+            frames = tuple(replace(frame, schema_sha256=key) for frame in self.frames)
+            if model.schema.residual_conditioned:
+                context = carrier.pack(frames, self.remaining, time_step_s=self.scope["dt_s"])
+            else:
+                context = carrier.pack(frames, self.remaining)
+            self.carriers[key] = carrier, context
+        return self.carriers[key]
+
+    def result(self, model, indices):
+        carrier, context = self.prepared(model)
+        coords = model(carrier, context.select(indices)).double()
+        return self.base[indices] + coords @ self.projector.T
+
+    def errors(self, value, indices):
+        r, t = self.rhs[indices], self.target[indices]
+        error = value - t
+        residual = value @ self.a - r
+        return dict(
+            residual=residual.square().sum(1) / r.square().sum(1),
+            weighted_residual=(residual * self.inv_root).square().sum(1) / (r * self.inv_root).square().sum(1),
+            motion=error.square().sum(1) / t.square().sum(1),
+            energy=(error @ self.a * error).sum(1).clamp_min(0.) / (t @ self.a * t).sum(1),
+            surface=error[:, self.goals].square().mean(1) / t.square().mean(1),
+            ports=(error.square() * self.interface_weight).sum(1) / (t.square() * self.interface_weight).sum(1),
+            protected=(residual @ self.protected).square().sum(1) /
+                      (r.square().sum(1) * self.protected.square().sum()),
+        )
+
+    def loss(self, model, indices):
+        errors = self.errors(self.result(model, indices), indices)
+        return sum(weight * errors[name] for name, weight in self.objective.items()).mean()
+
+    def metrics(self, value):
+        indices = torch.arange(self.n, device=self.device)
+        return {key: array.sqrt().detach().cpu().numpy() for key, array in self.errors(value, indices).items()}
+
+    def safeguarded(self, value):
+        update = value - self.base
+        magnitude = ((update @ self.a) * update).sum(1)
+        work = (update * (self.rhs - self.base @ self.a)).sum(1)
+        useful = (work > 0.) & (magnitude > 0.)
+        factor = torch.where(useful, work / torch.where(useful, magnitude, 1.), 0.)
+        return self.base + factor[:, None] * update
+
+    def baseline(self, *, timed):
+        started = perf_counter()
+        pcg4, _ = fixed_pcg(self.a, self.rhs, self.base, self.invdiag, 4)
+        metrics = {"coarse_protected": self.metrics(self.base), "projected_jacobi": self.metrics(self.jacobi),
+                   "pcg4": self.metrics(pcg4)}
+        if timed:
+            elapsed = sync_time(self.device) - started
+            metrics["direct"] = self.metrics(self.target)
+            return metrics, elapsed
+        return metrics, 0.
+
+
+def sync_time(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return perf_counter()
+
+
+def stats(values):
+    x = np.concatenate(values)
+    return dict(mean=float(np.mean(x)), p50=float(np.quantile(x,.5)), p90=float(np.quantile(x,.90)),
+                p95=float(np.quantile(x,.95)), max=float(np.max(x)))
+
+
+def summarize(per_operator):
+    return {method: {name: stats([row[method][name] for row in per_operator]) for name in METRICS}
+            for method in per_operator[0]}
+
+
+@torch.no_grad()
+def evaluate(batches, model, batch_size, *, solve_iterations=False, legacy=None):
+    results, timings, qualification = [], [], []
+    model.eval()
+    for batch in batches:
+        all_ids = torch.arange(batch.n, device=batch.device)
+        started = sync_time(batch.device)
+        candidate = torch.cat([batch.result(model, ids) for ids in all_ids.split(batch_size)])
+        raw_s = sync_time(batch.device) - started
+        accepted = batch.safeguarded(candidate)
+        baselines, baseline_s = batch.baseline(timed=solve_iterations)
+        row = dict(baselines, learned_raw=batch.metrics(candidate), learned_guarded=batch.metrics(accepted))
+        if legacy is not None:
+            legacy.eval()
+            legacy_value = torch.cat([batch.result(legacy, ids) for ids in all_ids.split(batch_size)])
+            row["legacy_checkpoint_raw"] = batch.metrics(legacy_value)
+        report = dict(carrier=batch.scope["carrier"], scope=batch.scope, graph_sliding_wall_s=raw_s,
+                      baseline_batch_wall_s=baseline_s, rhs_count=batch.n)
+        if solve_iterations:
+            started = sync_time(batch.device)
+            cold, cold_it = fixed_pcg(batch.a, batch.rhs, batch.base, batch.invdiag, 256, 1e-10)
+            cold_s = sync_time(batch.device) - started
+            started = sync_time(batch.device)
+            warm, warm_it = fixed_pcg(batch.a, batch.rhs, accepted, batch.invdiag, 256, 1e-10)
+            warm_s = sync_time(batch.device) - started
+            row.update(pcg_original=batch.metrics(cold), learned_warm_pcg_original=batch.metrics(warm))
+            report.update(pcg_wall_s=cold_s, warm_pcg_wall_s=warm_s,
+                          learned_and_warm_pcg_wall_s=raw_s+warm_s,
+                          pcg_iterations=stats([cold_it.cpu().numpy()]),
+                          warm_iterations=stats([warm_it.cpu().numpy()]))
+            cold_ok = row["pcg_original"]["residual"] <= 1e-10
+            warm_ok = row["learned_warm_pcg_original"]["residual"] <= 1e-10
+            report.update(strict_cold=int(cold_ok.sum()), strict_warm=int(warm_ok.sum()),
+                          same_qualified_count=int(np.sum(cold_ok & warm_ok)),
+                          useful_both_count=int(np.sum(cold_ok & warm_ok &
+                                                     (warm_it.cpu().numpy() < cold_it.cpu().numpy()))))
+        results.append(row)
+        timings.append(report)
+        qualification.append({method: {name: stats([values[name]]) for name in METRICS}
+                              for method, values in row.items()})
+    return summarize(results), timings, qualification
+
+
+def build_groups(plan, model, device, roles):
+    groups = {name: [PhysicalBatch(source, model, device, plan, train=(name == "train"))
+                     for source in plan["sources"][name]] for name in roles}
+    fingerprints = [batch.scope["operator_sha256"] for group in groups.values() for batch in group]
+    if len(set(fingerprints)) != len(fingerprints):
+        raise ValueError("Duplicate operators crossed a frozen training split")
+    return groups
+
+
+def save_checkpoint(path, model, optimizer, plan_sha, epoch, best):
+    pending = path.with_suffix(".tmp")
+    torch.save(dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
+                    optimizer=optimizer.state_dict(), epoch=epoch, plan_sha256=plan_sha,
+                    best=best), pending)
+    pending.replace(path)
+
+
+def stop_requested():
+    stop_file = os.environ.get("P03_STOP_FILE")
+    deadline = os.environ.get("P03_JOB_DEADLINE_UNIX_S")
+    if stop_file and Path(stop_file).exists():
+        return True
+    if deadline:
+        from time import time
+        return time() + 8. >= float(deadline)
+    return False
+
+
+def device_check(name):
+    device = torch.device(name)
+    if device.type == "cuda":
+        if os.environ.get("P11_CUDA_LEASE") != "ACTIVE" or torch.cuda.get_device_capability(0) != (12, 0):
+            raise ValueError("GPU mode requires the P11 host lease on the qualified SM120 board")
+        torch.cuda.reset_peak_memory_stats(device)
+    return device
+
+
+def peaks(device):
+    return dict(allocated_bytes=torch.cuda.max_memory_allocated(device),
+                reserved_bytes=torch.cuda.max_memory_reserved(device)) if device.type == "cuda" else {}
+
+
+def train(args, plan, model, device):
+    started = monotonic()
+    out = args.output
+    if args.resume is None:
+        out.mkdir(parents=True, exist_ok=False)
+    elif not out.is_dir():
+        raise ValueError("Resume must use the existing checkpoint's run directory")
+    plan_hash = digest(args.plan)
+    data = build_groups(plan, model, device, ("train", "dev"))
+    dev = data["dev"]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
+    result_path = out / "TRAINING.json"
+    first_epoch, best = 0, float("inf")
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location=device, weights_only=True)
+        if checkpoint["signature"] != model.signature or checkpoint["plan_sha256"] != plan_hash:
+            raise ValueError("Resume checkpoint changed model configuration or data")
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        first_epoch, best = checkpoint["epoch"], checkpoint["best"]
+        report = json.loads(result_path.read_bytes())
+    else:
+        initial, _, _ = evaluate(dev, model, args.batch_size)
+        report = dict(status="RUNNING", plan_sha256=plan_hash, requested_epochs=args.epochs,
+                      parameters=sum(p.numel() for p in model.parameters()), device=str(device),
+                      torch_version=torch.__version__, torch_cuda=torch.version.cuda,
+                      scopes={role: [b.scope for b in items] for role, items in data.items()}, initial=initial, epochs=[])
+    put(result_path, report)
+    for epoch in range(first_epoch + 1, args.epochs + 1):
+        rng = np.random.default_rng(plan["seed"] + epoch)
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        losses, pending_steps, steps = [], 0, 0
+        for i in rng.permutation(len(data["train"])):
+            batch = data["train"][i]
+            shuffled = torch.as_tensor(rng.permutation(batch.n), device=device)
+            for ids in shuffled.split(args.batch_size):
+                if stop_requested():
+                    report.update(status="PARTIAL_TIMEBOX", elapsed_s=monotonic()-started, gpu_peak=peaks(device))
+                    put(result_path, report)
+                    return
+                loss = batch.loss(model, ids)
+                if not torch.isfinite(loss).item():
+                    raise ValueError("Physical loss became nonfinite")
+                (loss / args.accumulation).backward()
+                pending_steps += 1
+                if pending_steps == args.accumulation:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    pending_steps = 0
+                    steps += 1
+                losses.append(loss.item())
+        if pending_steps:
+            normalization = args.accumulation / pending_steps
+            for parameter in model.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.mul_(normalization)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+            steps += 1
+        dev_metrics, _, _ = evaluate(dev, model, args.batch_size)
+        quality = dev_metrics["learned_raw"]["weighted_residual"]["p50"]
+        improved = quality < best
+        best = min(best, quality)
+        if improved:
+            save_checkpoint(out / "selected.pt", model, optimizer, plan_hash, epoch, best)
+        save_checkpoint(out / "last.pt", model, optimizer, plan_hash, epoch, best)
+        report["epochs"].append(dict(epoch=epoch, optimizer_steps=steps, mean_loss=float(np.mean(losses)),
+                                     development=dev_metrics, best=improved, elapsed_s=monotonic()-started,
+                                     gpu_peak=peaks(device)))
+        report.update(status="TRAINED" if epoch == args.epochs else "RUNNING",
+                      selected_checkpoint_sha256=digest(out / "selected.pt"), elapsed_s=monotonic()-started,
+                      gpu_peak=peaks(device))
+        put(result_path, report)
+        print(json.dumps({"epoch": epoch, "raw_weighted_dev": quality, "improved": improved,
+                          "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
+
+
+def assess(args, plan, model, device):
+    started = monotonic()
+    args.output.mkdir(parents=True, exist_ok=False)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=True)
+    train_report = json.loads(args.training_receipt.read_bytes())
+    if (checkpoint["signature"] != model.signature or checkpoint["schema"] != model.schema.manifest() or
+            checkpoint["plan_sha256"] != digest(args.plan) or
+            digest(args.checkpoint) != train_report.get("selected_checkpoint_sha256")):
+        raise ValueError("Independent numerical evaluation requires the frozen selected candidate")
+    model.load_state_dict(checkpoint["model"])
+    batches = build_groups(plan, model, device, ("independent",))["independent"]
+    known = {row["operator_sha256"] for group in train_report["scopes"].values() for row in group}
+    if known.intersection(batch.scope["operator_sha256"] for batch in batches):
+        raise ValueError("An independent operator occurs in training or development")
+    legacy = None
+    if args.legacy:
+        old = torch.load(args.legacy, map_location=device, weights_only=True)
+        signature = old["signature"]
+        legacy = UnifiedPhysicsPSE(width=signature["width"], levels=signature["levels"],
+                                   processor_size=signature["processor_size"]).to(device)
+        if legacy.signature != signature or legacy.schema.manifest() != old["schema"]:
+            raise ValueError("Frozen comparison checkpoint must be compatible")
+        legacy.load_state_dict(old["model"])
+    results, runtime, by_operator = evaluate(batches, model, args.batch_size, solve_iterations=True, legacy=legacy)
+    print(json.dumps({arm: row["residual"]["p50"] for arm, row in results.items()}), flush=True)
+    put(args.output / "INDEPENDENT.json", dict(status="INDEPENDENT_NUMERICAL_ASSESSMENT", plan_sha256=digest(args.plan),
+        checkpoint_sha256=digest(args.checkpoint), scope=plan["scope"], model=model.signature,
+        checkpoint_epoch=checkpoint["epoch"], independent_solver_admission=False,
+        metrics=results, timings=runtime, by_operator=by_operator, elapsed_s=monotonic()-started,
+        gpu_peak=peaks(device)))
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    register_args = commands.add_parser("register")
+    register_args.add_argument("plan", type=Path)
+    register_args.add_argument("--scale", choices=("smoke", "development", "full"), default="full")
+    for action in ("train", "assess"):
+        command = commands.add_parser(action)
+        command.add_argument("plan", type=Path)
+        command.add_argument("output", type=Path)
+        command.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+        command.add_argument("--batch-size", type=int, default=8)
+    commands.choices["train"].add_argument("--epochs", type=int, default=20)
+    commands.choices["train"].add_argument("--learning-rate", type=float, default=7.5e-4)
+    commands.choices["train"].add_argument("--accumulation", type=int, default=2)
+    commands.choices["train"].add_argument("--resume", type=Path)
+    commands.choices["assess"].add_argument("--checkpoint", type=Path, required=True)
+    commands.choices["assess"].add_argument("--training-receipt", type=Path, required=True)
+    commands.choices["assess"].add_argument("--legacy", type=Path)
+    args = parser.parse_args()
+    if args.action == "register":
+        if args.plan.exists():
+            raise FileExistsError(args.plan)
+        put(args.plan, register(args.scale))
+        return
+    plan = json.loads(args.plan.read_bytes())
+    if plan != json.loads(json.dumps(register(plan["scale"]))):
+        raise ValueError("P11 manufactured split and loss are frozen")
+    torch.set_num_threads(2)
+    torch.manual_seed(plan["seed"])
+    device = device_check(args.device)
+    model = UnifiedPhysicsPSE(**plan["model"]).to(device)
+    if args.action == "train":
+        train(args, plan, model, device)
+    else:
+        assess(args, plan, model, device)
+
+
+if __name__ == "__main__":
+    cli()
