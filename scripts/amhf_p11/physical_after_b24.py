@@ -1,6 +1,7 @@
 """Advance the admitted own B24 ramp endpoint to the next exact PRE."""
 
 import importlib
+from pathlib import Path
 import shutil
 import sys
 import time
@@ -82,13 +83,15 @@ def run_after_b24(args):
     accepted = resolve_generation(source)
     trajectory = read(accepted.admission)["identity"]["trajectory_id"]
     store = ForecastRuntime(source, trajectory_id=trajectory)
-    parent, own_pre, _ = bind_completed_b24(args, native, store, args.resume_from)
+    parent, own_pre, _ = bind_completed_b24(args, native, store, args.b24 or args.resume_from)
     archive_calendar = digest(native.calendar)
     args.output.mkdir(parents=True, exist_ok=False)
     shutil.copytree(source, args.output / "accepted", ignore=shutil.ignore_patterns("WRITER.lock"))
     store = ForecastRuntime(args.output / "accepted", trajectory_id=trajectory)
     factors = {}
     source_operators = {row["dt_s"]: row["operator_sha256"] for row in own_pre.admission["phases"]}
+    shared = (read(args.reuse_factors_from / "PHYSICAL_B25_PRE_RESUME.json")["tangent_sha256"]
+              if args.reuse_factors_from else {})
     factor_module = importlib.import_module("advance_b02_pre")
 
     def budget():
@@ -103,6 +106,11 @@ def run_after_b24(args):
                 actual = matrix_digest(cached["A"])
                 if actual != source_operators[dt]:
                     raise ValueError("B24 fixed fill changed the exact original rock tangent")
+            elif str(dt) in shared:
+                cached = engine.reopen_factor(model, dt, args.reuse_factors_from / f"DT_{dt}")
+                actual = matrix_digest(cached["A"])
+                if actual != shared[str(dt)]:
+                    raise ValueError("Shared B24 factor belongs to a different rock tangent")
             else:
                 path = args.output / f"DT_{dt}"
                 with patch.object(factor_module, "solve_matrix", single_thread_matlab):
@@ -155,6 +163,8 @@ if __name__ == "__main__":
     import os
     cmd = parser()
     cmd.set_defaults(target_s=_B25_CLOCK, event_side="PRE")
+    cmd.add_argument("--b24", type=Path, help="Completed B24 archive for an interval restart")
+    cmd.add_argument("--reuse-factors-from", type=Path, help="Hash-bound factors on the identical rock tangent")
     args = cmd.parse_args()
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
         os.environ[variable] = str(args.threads)

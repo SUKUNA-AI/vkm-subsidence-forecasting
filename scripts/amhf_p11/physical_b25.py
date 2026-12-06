@@ -80,6 +80,7 @@ def observe_composed(fixed, native, size):
             retained = original(displacement[:old], mechanics)
             return {**detailed,
                     "native_explicit_peak": retained["exterior_max_strain"],
+                    "own_p11_explicit_tet_1based": retained["exterior_max_tet_1based"],
                     "own_p11_kr2_peak": retained["refined_patch_peak"],
                     "own_p09_surface_peak": retained["new_surface_tet_peak_strain"],
                     "peak": float(max(retained["exterior_max_strain"], retained["refined_patch_peak"],
@@ -89,6 +90,7 @@ def observe_composed(fixed, native, size):
 
         def check(displacement, mechanics):
             summary = measure(displacement, mechanics)
+            native.bracket.append(summary)
             fixed.require(summary["peak"] <= fixed.b05.EPS and summary["tension_Pa"] <= 1.83e6+1e-3,
                           f"Original B25 material guard: peak {summary['peak']}, "
                           f"tension {summary['tension_Pa']} Pa")
