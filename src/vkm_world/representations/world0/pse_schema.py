@@ -11,6 +11,9 @@ import numpy as np
 
 from .pse_features import PORT_UNITS, FieldSpec, PhysicalFeatures, readonly
 
+FIXED_SCALE_VERSION = "amhf.physical-feature-schema/1.0.0"
+RESIDUAL_SCALE_VERSION = "amhf.physical-feature-schema/2.0.0"
+
 
 @dataclass(frozen=True)
 class PhysicalField:
@@ -35,14 +38,21 @@ class PhysicalFeatureSchema:
     def specs(self):
         return tuple(record.field for record in self.fields)
 
+    @property
+    def residual_scaled(self):
+        return self.version == RESIDUAL_SCALE_VERSION
+
     def manifest(self):
+        scaling = "z=D^(-1/2) V^T r_c; alpha=||z||_2; input=z/alpha; output=alpha D^(-1/2) c"
+        if not self.residual_scaled:
+            scaling = "(V^T r_c)_i/(diag(V^T A V)_i * displacement_scale_m)"
         return {
             "version": self.version, "fields": [asdict(item) for item in self.fields],
             "edge_types": list(self.edge_types), "node_masks": list(self.node_masks),
             "coordinate_scale_m": self.coordinate_scale_m,
             "packing": "ordered registry; port incidence, local coordinate and memory addresses independent",
             "basis_mapping": "canonical declared physical frame; effort transforms by dual, original lift V",
-            "coordinate_residual_scaling": "(V^T r_c)_i/(diag(V^T A V)_i * displacement_scale_m)",
+            "coordinate_residual_scaling": scaling,
             "learned_working_dtype": "float32", "physical_dtype": "float64",
         }
 
@@ -85,8 +95,8 @@ def _record(name, carrier, group, unit, scale, components, frame, source, **meta
     return PhysicalField(FieldSpec(name, carrier, group, unit, scale), components, frame, source, **metadata)
 
 
-def physical_pse_schema():
-    """One fixed ABI. A caller with unavailable native meaning has to keep the value masked."""
+def physical_pse_schema(*, residual_scaled=False):
+    """Fixed physical fields and a versioned policy for mechanical residual coordinates."""
     scales = dict(displacement=0.01, increment=0.01, velocity=1e-8, effort=1e6,
                   memory_trace=0.01, strain=0.01, stress=1e6)
     port = tuple(_record(key, "port", "port", unit, scales[key], "declared ragged port components",
@@ -106,16 +116,23 @@ def physical_pse_schema():
         _record("damage", "kernel", "hereditary", "1", 1., "scalar damage fraction", "frame invariant",
                 "declared damage branch only", sign="NONNEGATIVE"),
     )
-    return PhysicalFeatureSchema("amhf.physical-feature-schema/1.0.0", fields,
+    version = RESIDUAL_SCALE_VERSION if residual_scaled else FIXED_SCALE_VERSION
+    return PhysicalFeatureSchema(version, fields,
                                  ("contact_trace", "operator_induced", "shared_native_address", "shared_physical_port"),
                                  ("has_history", "owned_mechanics"), 0.01)
 
 
 def model_signature(schema, *, width, levels, processor_size):
-    return dict(schema_sha256=schema.digest, architecture="PhysicsNeMo_BiStride_signed_block_complement_v1",
+    architecture = "PhysicsNeMo_BiStride_signed_block_complement_v2" if schema.residual_scaled else (
+        "PhysicsNeMo_BiStride_signed_block_complement_v1"
+    )
+    coordinates = "FP64 residual amplitude in the original V metre basis" if schema.residual_scaled else (
+        "original V in metre coefficient basis"
+    )
+    return dict(schema_sha256=schema.digest, architecture=architecture,
                 width=width, levels=levels, processor_size=processor_size, tensor_dtype="float32",
                 original_policy="float64 original A, fixed full-domain global action, protected energy complement",
-                coordinate_policy="original V in metre coefficient basis", graph_policy="typed physical and operator edges")
+                coordinate_policy=coordinates, graph_policy="typed physical and operator edges")
 
 
 def load_schema_checkpoint(model, checkpoint):

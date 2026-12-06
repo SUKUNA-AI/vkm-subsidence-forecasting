@@ -10,6 +10,22 @@ from .pse_decoder import finite_vector, sparse_map
 from .pse_features import readonly
 
 
+def normalize_residual(covector, inverse_stiffness_root):
+    """Return the unit whitened covector and its row-wise FP64 energy amplitude."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        whitened = covector * inverse_stiffness_root
+    if not np.isfinite(whitened).all() or np.any((covector != 0.) & (whitened == 0.)):
+        raise ValueError("Galerkin residual whitening is outside FP64 precision")
+    peak = np.max(np.abs(whitened), axis=1)
+    scaled = whitened / np.where(peak > 0., peak, 1.)[:, None]
+    norm = np.linalg.norm(scaled, axis=1)
+    with np.errstate(over="ignore"):
+        amplitude = peak * norm
+    if not np.isfinite(amplitude).all():
+        raise ValueError("Galerkin residual amplitude is outside FP64 precision")
+    return scaled / np.where(norm > 0., norm, 1.)[:, None], amplitude
+
+
 class PackedBlockMechanics:
     """Store the sparse Galerkin carrier; retain signed action on every represented DOF."""
 
@@ -20,7 +36,8 @@ class PackedBlockMechanics:
         if np.any(diagonal <= 0.) or not np.isfinite(diagonal).all():
             raise ValueError("A positive original Galerkin stiffness scale is required")
         self.diagonal = readonly(diagonal)
-        unit = sparse.diags(1. / np.sqrt(diagonal), format="csr")
+        self.inverse_stiffness_root = readonly(1. / np.sqrt(diagonal))
+        unit = sparse.diags(self.inverse_stiffness_root, format="csr")
         self.unit_matrix = sparse_map(unit @ self.matrix @ unit)
         self.owner = readonly(np.repeat(np.arange(len(decoder.layout.kernel_ids)), decoder.layout.d_i))
 

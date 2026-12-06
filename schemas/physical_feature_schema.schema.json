@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["version", "fields", "edge_types", "node_masks", "coordinate_scale_m", "packing", "basis_mapping", "coordinate_residual_scaling", "learned_working_dtype", "physical_dtype"],
   "properties": {
-    "version": {"const": "amhf.physical-feature-schema/1.0.0"},
+    "version": {"enum": ["amhf.physical-feature-schema/1.0.0", "amhf.physical-feature-schema/2.0.0"]},
     "fields": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}},
     "edge_types": {"$ref": "#/$defs/labels"},
     "node_masks": {"$ref": "#/$defs/labels"},
@@ -16,6 +16,10 @@
     "learned_working_dtype": {"const": "float32"},
     "physical_dtype": {"const": "float64"}
   },
+  "if": {"properties": {"version": {"const": "amhf.physical-feature-schema/2.0.0"}}},
+  "then": {"properties": {"coordinate_residual_scaling": {
+    "const": "z=D^(-1/2) V^T r_c; alpha=||z||_2; input=z/alpha; output=alpha D^(-1/2) c"
+  }}},
   "$defs": {
     "label": {"type": "string", "minLength": 1},
     "labels": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}},

@@ -11,9 +11,11 @@ import torch
 from torch import nn
 
 from .p03_neural import _torch_sparse
+from .pse_block import normalize_residual
 from .pse_decoder import finite_vector
 from .pse_features import readonly, slots
 from .pse_schema import model_signature, physical_pse_schema
+from .solver_capability import Capability
 
 
 TRACE_CHANNELS = ("displacement", "increment", "velocity", "effort", "memory_trace")
@@ -216,20 +218,36 @@ class PhysicsStructuredEncoder(nn.Module):
 class ResidentFrames:
     fields: tuple
     effort: torch.Tensor
+    residual_amplitude: torch.Tensor | None = None
+    carrier_token: object | None = None
 
     def select(self, rows):
+        amplitude = self.residual_amplitude
         return ResidentFrames(tuple(field.index_select(0, rows) for field in self.fields),
-                              self.effort.index_select(0, rows))
+                              self.effort.index_select(0, rows),
+                              None if amplitude is None else amplitude.index_select(0, rows), self.carrier_token)
 
 
 class ResidentPSECarrier:
     """Prepare tensors once for compatible RHS batches on one immutable physical carrier."""
 
-    def __init__(self, schema, binding, blocks, *, device, dtype=torch.float32):
+    def __init__(self, schema, binding, blocks, *, device, dtype=torch.float32, capability=None):
         if blocks.decoder is not binding.decoder:
             raise ValueError("Signed block features must bind the original decoder")
+        if schema.residual_scaled and (
+            not isinstance(capability, Capability) or capability.system_class != "SPD"
+            or capability.matrix_sha256 != binding.decoder.operator_sha256
+        ):
+            raise ValueError("Residual-scaled PSE requires SPD qualification on the original operator")
+        if schema.residual_scaled and dtype != torch.float32:
+            raise ValueError("Residual-scaled PSE requires the declared FP32 graph precision")
         self.binding, self.blocks, self.schema = binding, blocks, schema
         self.device, self.dtype = torch.device(device), dtype
+        self._frame_token = object() if schema.residual_scaled else None
+        self.inverse_stiffness_root = (
+            torch.tensor(blocks.inverse_stiffness_root, device=self.device, dtype=torch.float64)
+            if schema.residual_scaled else None
+        )
         self.view = binding.graph.tensors(self.device, dtype)
         view = self.view
         if view.row_mask_names != schema.node_masks or view.edge_kind_names != schema.edge_types:
@@ -247,15 +265,18 @@ class ResidentPSECarrier:
     def tensor(self, values):
         return torch.tensor(values, device=self.device, dtype=self.dtype)
 
+    def validate_frame(self, frame):
+        if frame.schema_sha256 != self.schema.digest or frame.physical.specs != self.schema.specs:
+            raise ValueError("Frame has a different feature schema")
+        self.binding.validate(frame.physical)
+
     def pack(self, frames, complement_rhs):
         frames = tuple(frames)
         if not frames or len(frames) != len(complement_rhs):
             raise ValueError("Every residual requires exactly one current physical parent")
         packed = [[] for _ in self.schema.specs]
         for frame in frames:
-            if frame.schema_sha256 != self.schema.digest or frame.physical.specs != self.schema.specs:
-                raise ValueError("Frame has a different feature schema")
-            self.binding.validate(frame.physical)
+            self.validate_frame(frame)
             for entries, spec in zip(packed, self.schema.specs, strict=True):
                 row = frame.physical.rows[spec.name]
                 missing = frame.structural_absent[spec.name].astype(np.float32)
@@ -267,11 +288,22 @@ class ResidentPSECarrier:
         decoder = self.binding.decoder
         if r_c.shape != (len(frames), decoder.matrix.shape[0]) or not np.isfinite(r_c).all():
             raise ValueError("Remaining RHS must cover the original correction coordinates")
-        effort = (decoder.lift.T @ r_c.T).T / (self.blocks.diagonal * self.schema.coordinate_scale_m)
+        covector = (decoder.lift.T @ r_c.T).T
+        amplitude = None
+        if self.schema.residual_scaled:
+            effort, scale = normalize_residual(covector, self.blocks.inverse_stiffness_root)
+            working_effort = effort.astype(np.float32)
+            if np.any((effort != 0.) & (working_effort == 0.)):
+                raise ValueError("Normalized Galerkin residual is outside FP32 model precision")
+            effort = working_effort
+            amplitude = torch.tensor(scale, device=self.device, dtype=torch.float64)
+        else:
+            effort = covector / (self.blocks.diagonal * self.schema.coordinate_scale_m)
         result = self.tensor(effort)
         if not torch.isfinite(result).all():
             raise ValueError("Physical residual scale is outside model precision")
-        return ResidentFrames(tuple(self.tensor(np.stack(group)) for group in packed), result)
+        return ResidentFrames(tuple(self.tensor(np.stack(group)) for group in packed), result, amplitude,
+                              self._frame_token)
 
     def hierarchy(self, batch):
         from torch_geometric.data import Data
@@ -301,11 +333,11 @@ def pooled_rows(values, owner, active, groups):
 class UnifiedPhysicsPSE(nn.Module):
     """Same versioned physical ABI and BiStride model on native and manufactured carriers."""
 
-    def __init__(self, *, width=16, levels=2, processor_size=1):
+    def __init__(self, *, width=16, levels=2, processor_size=1, residual_scaled=False):
         super().__init__()
         from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
 
-        self.schema = physical_pse_schema()
+        self.schema = physical_pse_schema(residual_scaled=residual_scaled)
         self.signature = model_signature(self.schema, width=width, levels=levels, processor_size=processor_size)
         self.fields = nn.ModuleList(mlp(4, width, width) for _ in self.schema.specs)
         self.kernels = mlp(width * len(self.fields) + 5 + len(self.schema.node_masks), width, width)
@@ -321,6 +353,10 @@ class UnifiedPhysicsPSE(nn.Module):
     def forward(self, carrier, prepared):
         if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
             raise ValueError("Resident graph schema differs from the frozen model")
+        if self.schema.residual_scaled and (
+            prepared.carrier_token is not carrier._frame_token or prepared.residual_amplitude is None
+        ):
+            raise ValueError("Packed FP64 amplitude and graph fields must bind the current carrier")
         view = carrier.view
         batch, width_d = prepared.effort.shape
         data, edges, ids = carrier.hierarchy(batch)
@@ -356,7 +392,10 @@ class UnifiedPhysicsPSE(nn.Module):
         u = channels["local_U"][:, :, (0, 1, 3)]
         inputs = torch.cat((coord_latent, prepared.effort[:, :, None], signed_block_action[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
-        return self.decode(inputs).squeeze(-1) * self.schema.coordinate_scale_m
+        coordinates = self.decode(inputs).squeeze(-1)
+        if not self.schema.residual_scaled:
+            return coordinates * self.schema.coordinate_scale_m
+        return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
     @torch.no_grad()
     def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None):
@@ -365,10 +404,16 @@ class UnifiedPhysicsPSE(nn.Module):
                 and global_action.operator_sha256 != operator_sha256):
             raise ValueError("Original operator, feature carrier and global action must match")
         r = finite_vector(residual, decoder.matrix.shape[0], "Original residual")
+        if carrier.schema != self.schema:
+            raise ValueError("Resident graph schema differs from the frozen model")
         if not np.any(r):
+            if self.schema.residual_scaled:
+                carrier.validate_frame(frame)
             return decoder.components(r, np.zeros(decoder.lift.shape[1]))
         seed = global_action(r, operator_sha256=operator_sha256) if global_action is not None else None
         _, r_c = carrier.blocks.complement_rhs(r, seed)
         prepared = carrier.pack((frame,), r_c[None, :])
+        if self.schema.residual_scaled and prepared.residual_amplitude.item() == 0.:
+            return decoder.components(r, np.zeros(decoder.lift.shape[1]), global_seed=seed)
         w = self(carrier, prepared)[0].cpu().double().numpy()
         return decoder.components(r, w, global_seed=seed)
