@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from vkm_world.representations.world0.forecast_surface import SurfaceSupport
+from vkm_world.representations.world0.forecast_surface import SurfaceSupport, observe_accepted, surface_series
 
 
 @pytest.fixture(scope="module")
@@ -32,6 +32,35 @@ def test_horizontal_uses_exact_signed_columns_on_shared_support(projection):
     assert x.location_digest == y.location_digest == products.location_digest
     with pytest.raises(ValueError, match="unique native"):
         projection.horizontal_trace(products, np.array([[4, 2, 1], [0, 4, 3]]), 0)
+
+
+def test_zero_trace_expansion_preserves_observations_and_transfer_separation(projection):
+    support = SurfaceSupport(("rep",), [[0., 0.]], "SH1", "UNKNOWN", [[.25, .75]])
+    expanded = projection.zero_pad_trace(support, 4)
+    assert expanded.trace_digest == support.trace_digest
+    assert expanded.geometry_digest == support.geometry_digest
+    assert expanded.operator_digest != support.operator_digest
+    np.testing.assert_array_equal(expanded.pullback([2.]), [-.5, -1.5, 0., 0.])
+    assert expanded.settlement([2., 4., -1e20, 1e20]) == support.settlement([2., 4.])
+    with pytest.raises(ValueError, match="append-only"):
+        projection.zero_pad_trace(support, 2)
+
+    def observe(trace, fields, phase, generation, parent, rep, epoch):
+        return observe_accepted(trace, fields, trajectory_id="own", representation_id=rep, generation=generation,
+                                parent_generation=parent, clock_s=epoch, transition=phase, accepted=True)
+
+    origin = observe(support, [2., 4.], "ORIGIN", "pre", None, "old", 2)
+    transfer = observe(expanded, [1., 4., -1e20, 1e20], "TRANSFER", "rebase", "pre", "new", 2)
+    event = observe(expanded, [1., 2., -1e20, 1e20], "EVENT", "birth", "rebase", "mixed", 2)
+    ramp = observe(expanded, [1., 0., -1e20, 1e20], "INTERVAL", "post", "birth", "mixed", 4)
+    rows = surface_series((origin, transfer, event, ramp), requested_clock_s=4)["epochs"]
+    assert rows[1]["numerical_transfer_offset_m"] == [.25]
+    assert rows[1]["physical_change_from_origin_m"] == [0.]
+    assert rows[1]["interval_rate_m_per_s"] is None
+    assert rows[2]["instantaneous_event_jump_m"] == [1.5]
+    assert rows[2]["interval_rate_m_per_s"] is None
+    assert rows[3]["interval_rate_m_per_s"] == [.75]
+    assert rows[3]["physical_change_from_origin_m"] == [3.]
 
 
 def _product(epochs):
