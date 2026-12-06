@@ -93,6 +93,10 @@ class GlobalAction:
     def operator_sha256(self):
         return self._operator_sha256
 
+    @property
+    def capability(self):
+        return self._capability
+
     def _checked_vector(self, value, operator_sha256, name):
         if operator_sha256 != self._operator_sha256:
             raise ValueError("Global action operator identity mismatch")

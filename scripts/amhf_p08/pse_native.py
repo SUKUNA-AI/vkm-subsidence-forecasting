@@ -24,7 +24,7 @@ def put(path, data):
     temporary.replace(path)
 
 
-def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model):
+def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model, *, capability=None):
     from port_alignment import kernel_graph
     from vkm_world.representations.world0.p03_neural import SparseOperatorGraph
     from vkm_world.representations.world0.pse_block import PackedBlockMechanics
@@ -70,7 +70,8 @@ def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model
                                 message_support=induced.maximum(legacy["shared_physical_port"]))
     binding = PhysicalGraphBinding(graph, decoder, packet.ports, effort_scale=np.sqrt(mechanics.diagonal),
                                    coefficient_scale=np.full(len(rows), model.schema.coordinate_scale_m))
-    carrier = ResidentPSECarrier(model.schema, binding, mechanics, device=next(model.parameters()).device)
+    carrier = ResidentPSECarrier(model.schema, binding, mechanics, device=next(model.parameters()).device,
+                                 capability=capability)
     count = len(keys)
     unmeasured = SignedValues.unknown(count)
 
