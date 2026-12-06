@@ -98,6 +98,10 @@ class PhysicalDecoder:
 
     def _check_local_rank(self):
         columns = self.lift.tocsc()
+        if (columns.shape[0] == columns.shape[1] and np.all(np.diff(columns.indptr) == 1)
+                and len(np.unique(columns.indices)) == columns.shape[0]):
+            # A scaled permutation has exact rank, even with heterogeneous native units.
+            return
         for start, stop in zip(self.layout.d_ptr[:-1], self.layout.d_ptr[1:], strict=True):
             width = stop - start
             if not width:

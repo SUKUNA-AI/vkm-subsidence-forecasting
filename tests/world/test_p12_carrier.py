@@ -1,0 +1,115 @@
+import os
+
+import numpy as np
+import pytest
+from scipy import sparse
+
+from vkm_world.representations.world0.pse_full_domain import build_full_domain
+from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
+from vkm_world.representations.world0.solver_capability import classify
+from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
+
+
+def _chain(n):
+    return sparse.diags((-np.ones(n - 1), np.linspace(3., 4., n), -np.ones(n - 1)), (-1, 0, 1), format="csr")
+
+
+@pytest.fixture(scope="module")
+def case():
+    first, second = 144, 48
+    matrix = sparse.block_diag((_chain(first), _chain(second)), format="csr")
+    n = matrix.shape[0]
+    protected = sparse.csr_matrix((np.ones(2), ([0, first], [0, 1])), shape=(n, 2))
+    scale = np.geomspace(1e-10, 1e-4, n)
+    addresses = 3 * np.arange(n) + np.arange(n) % 2
+    xyz = np.column_stack((np.arange(n), np.zeros(n), np.zeros(n)))
+    carrier = build_full_domain(matrix, addresses, protected=protected, coordinate_scale=scale,
+                                xyz=xyz, partition_size=9)
+    return matrix, scale, carrier
+
+
+def test_full_support_and_exact_metres_energy_dual_and_projection(case):
+    matrix, scale, carrier = case
+    decoder = carrier.binding.decoder
+    lift = decoder.lift
+    n = len(scale)
+    assert lift.shape == (n, n) and lift.nnz == n
+    assert np.all(np.diff(lift.indptr) == 1)
+    assert np.all(np.diff(lift.tocsc().indptr) == 1)
+    coefficients = np.cos(np.arange(n))
+    rhs = np.linspace(-1, 1, n)
+    motion = decoder.lift_motion(coefficients)
+    np.testing.assert_allclose(motion[carrier.permuted_rows], coefficients / scale[carrier.permuted_rows])
+    perm = carrier.permuted_rows
+    np.testing.assert_allclose(carrier.binding.ports.trace @ motion, coefficients, rtol=2e-14)
+    np.testing.assert_allclose(decoder.restrict_effort(rhs), rhs[perm] / scale[perm])
+    assert np.allclose(rhs @ motion, decoder.restrict_effort(rhs) @ coefficients)
+    proposal = decoder.components(rhs, coefficients * scale[perm])
+    assert proposal.protected_defect < 1e-12
+    np.testing.assert_allclose(decoder.protected.T @ (matrix @ proposal.value - rhs), 0., atol=1e-13)
+    values = np.linspace(-0.02, 0.02, n)
+    frame = carrier.frame(values, None)
+    assert not frame.physical.rows["local_Q"].source.valid.any()
+    np.testing.assert_allclose(frame.physical.packet.fields["displacement"].values, values[perm], atol=1e-17)
+    with pytest.raises(ValueError, match="unique native"):
+        build_full_domain(matrix, np.zeros(n, dtype=int), protected=decoder.protected)
+
+
+def test_work_consistent_sparse_overlap_and_deterministic_local_action(case):
+    matrix, _, carrier = case
+    blocks = carrier.mechanics
+    overlap = blocks.two_level
+    weights, basis = overlap.weights, overlap.basis
+    np.testing.assert_allclose(np.asarray(weights.sum(axis=1)).ravel(), 1., atol=1e-15)
+    assert np.all((np.diff(weights.indptr) >= 1) & (np.diff(weights.indptr) <= 4))
+    assert np.all(np.diff(basis.indptr) > 0) and basis.nnz <= basis.shape[0] * 8
+    np.testing.assert_allclose(overlap.matrix.diagonal(), np.ones(basis.shape[1]), atol=1e-12)
+    mode_ptr = np.r_[0, np.cumsum(overlap.patch_ranks)]
+    for lo, hi in zip(mode_ptr[:-1], mode_ptr[1:], strict=True):
+        np.testing.assert_allclose(overlap.matrix[lo:hi, lo:hi].toarray(), np.eye(hi-lo), atol=1e-12)
+    movement, force = np.arange(basis.shape[1]) / 20, np.sin(np.arange(basis.shape[0]))
+    np.testing.assert_allclose(force @ (basis @ movement), (basis.T @ force) @ movement, atol=1e-12)
+    np.testing.assert_allclose(basis.T @ (blocks.unit_matrix @ (basis @ movement)), overlap.matrix @ movement,
+                               atol=1e-12)
+    correction = blocks.local_precondition(force)
+    order, ptr = carrier.permuted_rows, blocks.decoder.layout.d_ptr
+    for lo, hi in zip(ptr[:-1], ptr[1:], strict=True):
+        sl = order[lo:hi]
+        np.testing.assert_allclose(matrix[sl][:, sl] @ correction[sl], force[sl], atol=1e-13)
+    zones = order < 144
+    for col in basis.tocsc().T:
+        rows = col.nonzero()[1]
+        assert np.all(zones[rows]) or np.all(~zones[rows])
+
+
+def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(case):
+    pytest.importorskip("physicsnemo")
+    import torch
+
+    device = os.environ.get("AMHF_P12_TEST_DEVICE", "cpu")
+    matrix, _, carrier = case
+    torch.manual_seed(4)
+    model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).to(device)
+    resident = carrier.resident(model, device=device, capability=classify(matrix))
+    rng = np.random.default_rng(42)
+    rhs = rng.normal(size=matrix.shape[0])
+    local_baseline = carrier.mechanics.local_precondition(rhs).copy()
+    frame = carrier.frame(rhs * 0.001, -rhs * 0.0003, dt_s=500)
+    r = np.vstack((rhs, -rhs, np.zeros_like(rhs)))
+    prepared = resident.pack((frame,) * len(r), r, time_step_s=500)
+    output = model(resident, prepared)
+    assert output.shape == r.shape and torch.count_nonzero(output[2]) == 0
+    assert torch.linalg.vector_norm(output[0]+output[1]) <= 1e-5 * torch.linalg.vector_norm(output[0]) + 1e-14
+    (output.square().mean()).backward()
+    assert torch.count_nonzero(model.overlap_encoder[0].weight.grad)
+    assert torch.count_nonzero(model.overlap_decoder[-1].weight.grad)
+    keyword = dict(operator_sha256=carrier.binding.decoder.operator_sha256, time_step_s=500)
+    active = model.propose(resident, frame, rhs, **keyword)
+    ablated = model.propose(resident, frame, rhs, ablate_overlap=True, **keyword)
+    assert np.linalg.norm(active.learned_complement - ablated.learned_complement) > 1e-10
+    assert active.protected_defect < 1e-10 and ablated.protected_defect < 1e-10
+    np.testing.assert_array_equal(local_baseline, carrier.mechanics.local_precondition(rhs))
+    prior = UnifiedPhysicsPSE(width=8, residual_conditioned=True)
+    with pytest.raises(ValueError, match="architecture"):
+        load_schema_checkpoint(prior, dict(schema=model.schema.manifest(), signature=model.signature,
+                                           model=model.state_dict()))
