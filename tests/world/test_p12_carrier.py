@@ -4,10 +4,11 @@ import numpy as np
 import pytest
 from scipy import sparse
 
+from vkm_world.representations.world0.pse_block import PackedBlockMechanics, normalize_residual
 from vkm_world.representations.world0.pse_full_domain import build_full_domain
 from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
 from vkm_world.representations.world0.solver_capability import classify
-from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
+from vkm_world.representations.world0.structured_pse import ResidentPSECarrier, UnifiedPhysicsPSE
 
 
 def _chain(n):
@@ -94,6 +95,34 @@ def test_full_domain_preserves_independent_ill_scaled_protected_modes():
     rhs = np.r_[1e-7, np.zeros(n-2), 1e7]
     correction = decoder.components(rhs, np.zeros(n))
     np.testing.assert_allclose(basis.T @ (matrix @ correction.value), basis.T @ rhs, atol=1e-13, rtol=1e-15)
+
+
+def test_full_domain_quantizes_localized_signed_residual_by_norm(case):
+    pytest.importorskip("torch_geometric")
+    matrix, _, carrier = case
+    binding, blocks = carrier.binding, carrier.mechanics
+    n = matrix.shape[0]
+    r = np.zeros((2, n))
+    r[0, :4] = [1., -1e-52, 1e-42, .27371653]
+    before = r.copy()
+    frame = carrier.frame(np.zeros(n), None)
+    capability = classify(matrix)
+    full = ResidentPSECarrier(carrier.schema, binding, blocks, device="cpu", capability=capability)
+    recorded = full.pack((frame, frame), r)
+    direction, amplitude = normalize_residual((binding.decoder.lift.T @ r.T).T, blocks.inverse_stiffness_root)
+    exact_tiny_coordinate = int(np.flatnonzero(carrier.permuted_rows == 1)[0])
+    assert direction[0, exact_tiny_coordinate] < 0 and recorded.effort[0, exact_tiny_coordinate] == 0.
+    fp32 = np.finfo(np.float32)
+    quantized = recorded.effort.numpy().astype(np.float64)
+    quantized[np.abs(quantized) < fp32.tiny] = 0.
+    norm_error = float(np.linalg.norm(direction[0] - quantized[0]))
+    assert 0. < norm_error <= 4. * fp32.eps * np.linalg.norm(direction[0])
+    np.testing.assert_array_equal(recorded.residual_amplitude.numpy(), amplitude)
+    np.testing.assert_array_equal(r, before)
+    legacy = ResidentPSECarrier(carrier.schema, binding, PackedBlockMechanics(binding.decoder), device="cpu",
+                                capability=capability)
+    with pytest.raises(ValueError, match="Normalized Galerkin residual is outside FP32 model precision"):
+        legacy.pack((frame, frame), r)
 
 
 def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(case):

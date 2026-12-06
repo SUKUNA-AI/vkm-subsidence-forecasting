@@ -336,9 +336,23 @@ class ResidentPSECarrier:
         amplitude = None
         if self.schema.residual_scaled:
             effort, scale = normalize_residual(covector, self.blocks.inverse_stiffness_root)
-            working_effort = effort.astype(np.float32)
-            if np.any((effort != 0.) & (working_effort == 0.)):
-                raise ValueError("Normalized Galerkin residual is outside FP32 model precision")
+            if self.two_level:
+                # Only the graph feature is quantized. Bound its perturbation
+                # also on devices that flush FP32 subnormals to zero.
+                with np.errstate(under="ignore"):
+                    working_effort = effort.astype(np.float32)
+                fp32 = np.finfo(np.float32)
+                roundtrip = working_effort.astype(np.float64)
+                roundtrip[np.abs(working_effort) < fp32.tiny] = 0.
+                limit = (4. * fp32.eps) * np.linalg.norm(effort, axis=1)
+                if not np.isfinite(working_effort).all() or np.any(
+                    np.linalg.norm(roundtrip - effort, axis=1) > limit
+                ):
+                    raise ValueError("Full-domain FP32 residual features exceed the normwise error bound")
+            else:
+                working_effort = effort.astype(np.float32)
+                if np.any((effort != 0.) & (working_effort == 0.)):
+                    raise ValueError("Normalized Galerkin residual is outside FP32 model precision")
             effort = working_effort
             amplitude = torch.tensor(scale, device=self.device, dtype=torch.float64)
         else:
