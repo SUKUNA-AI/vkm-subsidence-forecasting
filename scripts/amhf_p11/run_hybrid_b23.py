@@ -26,6 +26,17 @@ def _sha(path):
 
 
 def _remaining(run, output):
+    p12_grant = run / "OWNER_GRANT_PILOT.json"
+    if p12_grant.is_file():
+        grant, binding = _read(p12_grant), _read(run / "RUN_BINDING.json")
+        now = datetime.now().astimezone()
+        deadline = datetime.fromisoformat(grant["deadline"])
+        if (grant["campaign"] != "AMHF_P12" or grant["scope"] != "PILOT" or grant["status"] != "EFFECTIVE"
+                or binding["owner"]["sha256"] != _sha(p12_grant)
+                or not datetime.fromisoformat(grant["starts_at"]) <= now < deadline
+                or not output.resolve().is_relative_to(run.resolve())):
+            raise ValueError("The detached B23 control needs its effective P12 pilot grant")
+        return min((deadline - now).total_seconds(), 480.)
     grant_file = run / "OWNER_GRANT.json"
     grant = _read(grant_file)
     binding = _read(run / "RUN_BINDING.json")
@@ -42,15 +53,25 @@ def _remaining(run, output):
 class EquilibratedPcg:
     """Fixed congruence and PCG, with the PSE used only to propose the initial vector."""
 
-    def __init__(self, matrix, capability, maxiter):
+    def __init__(self, matrix, capability, maxiter, *, partition_mechanics=None, diagnostic_interval=0):
+        from scipy.sparse.linalg import LinearOperator
         from vkm_world.representations.world0.batched_native_pcg import equilibrate
         from vkm_world.representations.world0.solver_capability import iterative_operator
 
         if capability.system_class != "SPD" or capability.method != "PCG":
             raise ValueError("A trained warm-start cannot authorize PCG")
+        self.original = matrix
         original = iterative_operator(matrix, capability)
         self.matrix, self.scale, self.symmetry_defect = equilibrate(original)
+        self.preconditioner = None
+        if partition_mechanics is not None:
+            if (partition_mechanics.two_level is None or
+                    partition_mechanics.decoder.operator_sha256 != capability.matrix_sha256):
+                raise ValueError("Fixed partition inverses must share the exact qualified SPD carrier")
+            self.preconditioner = LinearOperator(self.matrix.shape, dtype=self.matrix.dtype,
+                matvec=lambda value: self.scale * partition_mechanics.local_precondition(self.scale * value))
         self.maxiter = maxiter
+        self.diagnostic_interval = diagnostic_interval
         self.last_run = None
 
     def __call__(self, rhs, initial):
@@ -59,18 +80,26 @@ class EquilibratedPcg:
 
         started = perf_counter()
         work = 0
+        trace = {}
+        norm_rhs = max(np.linalg.norm(rhs), np.finfo(float).tiny)
 
-        def iteration(_):
+        def iteration(value):
             nonlocal work
             work += 1
+            if self.diagnostic_interval and work % self.diagnostic_interval == 0:
+                trace[work] = float(np.linalg.norm(self.original @ (value / self.scale) - rhs) / norm_rhs)
 
         value, info = cg(self.matrix, rhs / self.scale, x0=initial * self.scale,
-                         rtol=2e-12, atol=0., maxiter=self.maxiter, callback=iteration)
+                         M=self.preconditioner, rtol=2e-12, atol=0., maxiter=self.maxiter, callback=iteration)
+        answer = value / self.scale
+        original_remainder = np.linalg.norm(self.original @ answer - rhs) / norm_rhs
         self.last_run = dict(iterations=work, status=int(info), seconds=perf_counter()-started,
-                             scaling_symmetry_defect=self.symmetry_defect)
+                             scaling_symmetry_defect=self.symmetry_defect,
+                             preconditioner="NONE" if self.preconditioner is None else "FIXED_SPD_BLOCK_JACOBI",
+                             original_relative_residual=float(original_remainder), diagnostic_original_residual=trace)
         if info or not np.isfinite(value).all():
             raise ValueError("The fixed original-compatible PCG did not converge within its trial cap")
-        return value / self.scale
+        return answer
 
 
 def _model(args):
@@ -82,12 +111,15 @@ def _model(args):
         raise ValueError("The frozen training checkpoint changed")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     signature = checkpoint["signature"]
+    full_domain = "full_domain" in signature["architecture"]
     model = UnifiedPhysicsPSE(residual_conditioned=True, width=signature["width"],
-                              levels=signature["levels"], processor_size=signature["processor_size"]).eval()
-    if int(checkpoint["epoch"]) <= 0:
+                              levels=signature["levels"], processor_size=signature["processor_size"],
+                              full_domain=full_domain).to(args.device).eval()
+    steps = checkpoint.get("cursor", {}).get("completed_steps", checkpoint.get("step", 0))
+    if int(checkpoint["epoch"]) <= 0 and int(steps) <= 0:
         raise ValueError("Initialized weights cannot be admitted as a trained solver")
     load_schema_checkpoint(model, checkpoint)
-    return model, {"epoch": checkpoint["epoch"], "signature": signature,
+    return model, {"epoch": checkpoint["epoch"], "optimizer_steps": int(steps), "signature": signature,
                    "plan_sha256": checkpoint.get("plan_sha256")}
 
 
@@ -95,6 +127,8 @@ def _run(args):
     if not 1 <= args.threads <= 4 or not 1 <= args.pairs <= 2 or not 1 <= args.maxiter <= 256:
         raise ValueError("Invalid bounded native comparison settings")
     wall_s = _remaining(args.run, args.output)
+    if args.device == "cuda" and os.getenv("P12_CUDA_LEASE") != "ACTIVE":
+        raise ValueError("CUDA inference must use the active project GPU lease")
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
         os.environ[name] = str(args.threads)
     sys.path[:0] = [str(ROOT / place) for place in (
@@ -110,7 +144,9 @@ def _run(args):
     from run_native_forecast import B23Executor, _inputs, _write, pse_solver_plan
     from run_pse_b23_diagnostic import bound_global_action
     from vkm_world.representations.world0.event_state_io import signature
-    from vkm_world.representations.world0.forecast_learning import LocalCorrectionReach, PseBinding, PhysicalPseAction
+    from vkm_world.representations.world0.forecast_learning import (
+        FixedPartitionSeed, LocalCorrectionReach, PseBinding, PhysicalPseAction,
+    )
     from vkm_world.representations.world0.forecast_runtime import (
         ForecastIdentity, ForecastMode, ForecastRuntime, run_forecast,
     )
@@ -141,6 +177,17 @@ def _run(args):
     if not np.allclose(native_goals, bound.model["P"].T @ bound.model["raw_goals"], rtol=2e-13, atol=1e-16):
         raise ValueError("The two protected goals differ from the original carrier")
     goals = sparse.csr_matrix(native_goals.T)
+    full_geometry = None
+    if model.full_domain:
+        if not args.geometry_program or _sha(args.geometry_program) != args.geometry_program_sha256:
+            raise ValueError("Full-domain B23 requires a pinned geometry program")
+        from scripts.amhf_p11.train_native_teachers import native_mesh
+        from scripts.amhf_p12.native_bank import carrier_xyz
+
+        trace, xyz, inherited_d = native_mesh(_read(args.geometry_program)["geometry"])
+        if not np.array_equal(inherited_d, fields["D"][:len(inherited_d)]):
+            raise ValueError("Inherited B23 geometry uses another coordinate scaling")
+        full_geometry, geometric_mask = carrier_xyz(trace, bound.model["free"], xyz, bound.factor(DT_S)["A"])
     args.output.mkdir(parents=True, exist_ok=False)
     matrix_info = _read(refs["linear_binding"])["outputs"]
     if matrix_info["A_NATIVE_CSR"]["matrix_digest"] != source_linear["outputs"]["A_NATIVE_CSR"]["matrix_digest"]:
@@ -157,11 +204,14 @@ def _run(args):
                                            dt, ports["e03_globals"][str(dt)])
         carrier, make_frame, graph = build_scope(original, expected, input_graph, packet, bound, fields["D"],
                                                   float(source_linear["rate_per_s"]), model,
-                                                  capability=coarse.capability)
-        ordered = EquilibratedPcg(original, coarse.capability, args.maxiter)
+                                                  capability=coarse.capability, full_domain_geometry=full_geometry)
+        ordered = EquilibratedPcg(original, coarse.capability, args.maxiter,
+            partition_mechanics=carrier.blocks if args.corrector == "block-jacobi" else None)
         reach = LocalCorrectionReach(carrier.binding.decoder)
-        factors[dt] = (factor, PseBinding(model, carrier, expected, make_frame, coarse), ordered, reach)
+        seed = FixedPartitionSeed(carrier.blocks, coarse) if model.full_domain else coarse
+        factors[dt] = (factor, PseBinding(model, carrier, expected, make_frame, seed), ordered, reach)
         graphs[dt] = {**graph, "global_proof": proof, "operator": expected,
+                      "geometric_rows": None if full_geometry is None else int(geometric_mask.sum()),
                       "setup_s": perf_counter()-phase_setup}
 
     def plan(parent, request):
@@ -170,11 +220,14 @@ def _run(args):
         reference_bound = copy.copy(bound)
         reference_bound.tally = dict(parent.budget)
         out = args.output / f"comparison_{parent.clock_s}_{request.end_s}"
-        baseline, strict, control = advance_bound(
-            adopted, reference_bound, parent.fields, parent.clock_s, request.end_s, out, {})
+        def exact_physical():
+            return advance_bound(adopted, reference_bound, parent.fields, parent.clock_s, request.end_s, out, {})
+
+        precomputed = exact_physical() if args.execution == "qualification" else None
         numerical = {}
 
         def check(endpoint, step):
+            baseline, strict, control = precomputed if precomputed is not None else exact_physical()
             metrics = compare_states(bound.model, baseline, endpoint)
             valid = (strict["status"] == step["status"] == "PASS" and
                      max(metrics["protected_goals_abs_m"]) <= PROTECTED_GOAL_TOLERANCE_M)
@@ -188,12 +241,15 @@ def _run(args):
                                                baseline=factors[duration][0]["solve"],
                                                iterate=factors[duration][2], exact=factors[duration][0]["solve"],
                                                guard_options=settings, compare_corrector=True,
-                                               local_reach=factors[duration][3])
+                                               local_reach=factors[duration][3],
+                                               residual_updates=args.residual_updates,
+                                               safeguard_original_seed=model.full_domain)
                    for duration in sorted({dt, dt // 2})}
         return pse_solver_plan(actions, check)
 
     outputs = {}
-    for mode in (ForecastMode.REFERENCE, ForecastMode.HYBRID):
+    modes = (ForecastMode.REFERENCE, ForecastMode.HYBRID) if args.execution == "qualification" else (ForecastMode.HYBRID,)
+    for mode in modes:
         root = args.output / str(mode).lower()
         root.mkdir()
         store = ForecastRuntime(root / "state", trajectory_id=f"P11-DETACHED-B23-{mode}")
@@ -230,7 +286,9 @@ def _run(args):
         scope="Detached held-out actual B23 operator family, matched original reference and hybrid",
         origin_clock_s=origin_s, target_clock_s=horizon_s, asked_pairs=args.pairs, model=checkpoint,
         checkpoint_sha256=args.checkpoint_sha256, signed_port_program_sha256=args.port_program_sha256,
-        graphs=graphs, routes=outputs, elapsed_s=perf_counter()-started, calendar_write=False))
+        graphs=graphs, routes=outputs, elapsed_s=perf_counter()-started, calendar_write=False,
+        execution=args.execution, inference_device=args.device,
+        exact_oracle_required_by_original_goal_and_energy_contract=True))
 
 
 if __name__ == "__main__":
@@ -242,4 +300,10 @@ if __name__ == "__main__":
     cli.add_argument("--threads", type=int, default=2)
     cli.add_argument("--pairs", type=int, default=2)
     cli.add_argument("--maxiter", type=int, default=64)
+    cli.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    cli.add_argument("--execution", choices=("qualification", "inference"), default="qualification")
+    cli.add_argument("--geometry-program", type=Path)
+    cli.add_argument("--geometry-program-sha256")
+    cli.add_argument("--residual-updates", type=int, choices=range(5), default=0)
+    cli.add_argument("--corrector", choices=("equilibrated", "block-jacobi"), default="equilibrated")
     _run(cli.parse_args())

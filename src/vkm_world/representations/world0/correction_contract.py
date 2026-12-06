@@ -198,7 +198,7 @@ def assess_correction(matrix, rhs, direction, *, goal_rows=None, reference=None,
 def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None, protected_basis=None,
                        relative_tolerance=1e-10, protected_tolerance=None, goal_absolute_tolerance=None,
                        energy_relative_tolerance=None, iterative_solve=None, exact_solve=None,
-                       reference=None):
+                       reference=None, prefer_original_seed=False):
     """Stage an optional SPD warm correction, exposing every attempted solve.
 
     Callers qualify SPD and construct an energy-orthogonal learned complement.
@@ -267,8 +267,24 @@ def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None,
                         and (assessed.protected_residual is None or assessed.protected_residual <= moment_limit)):
                     seed = safeguarded.direction
 
+            if prefer_original_seed and raw.assessment is not None:
+                original = raw.assessment
+                moment_limit = relative_tolerance if protected_tolerance is None else protected_tolerance
+                base_relative = _relative(r - _action(matrix, d_base), r)
+                chosen_relative = safeguarded.assessment.relative_residual if seed is not None else base_relative
+                if (original.relative_residual <= min(base_relative, chosen_relative)
+                        and np.isfinite(original.relative_residual)
+                        and (original.protected_residual is None or original.protected_residual <= moment_limit)
+                        and not np.array_equal(raw.direction, d_base)):
+                    seed = raw.direction
+                    safeguarded = replace(raw, route="ORIGINAL_RESIDUAL_SEED")
+                elif seed is not None and chosen_relative >= base_relative:
+                    seed = None
+
     if iterative_solve is not None:
-        initial = zero if seed is None else seed
+        initial = seed
+        if initial is None:
+            initial = finite_vector(base, size, "Deterministic iterative seed") if prefer_original_seed else zero
         route = "COLD_ITERATIVE" if seed is None else "WARM_ITERATIVE"
         iterative = trial(route, lambda: iterative_solve(r.copy(), initial.copy()))
         if passed(iterative):

@@ -24,7 +24,8 @@ def put(path, data):
     temporary.replace(path)
 
 
-def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model, *, capability=None):
+def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model, *, capability=None,
+                full_domain_geometry=None):
     from port_alignment import kernel_graph
     from vkm_world.representations.world0.p03_neural import SparseOperatorGraph
     from vkm_world.representations.world0.pse_block import PackedBlockMechanics
@@ -39,6 +40,35 @@ def build_scope(original, digest, declaration, packet, bound, d_raw, rate, model
     if any(row.boundary.value != "OPAQUE" for row in packet.ports.incidences):
         raise ValueError("Use only the B23-qualified opaque address semantics")
     free = bound.model["free"]
+    if getattr(model, "full_domain", False):
+        if full_domain_geometry is None:
+            raise ValueError("Full-domain inference needs its pinned carrier geometry")
+        from vkm_world.representations.world0.pse_full_domain import build_full_domain
+
+        selected = np.unique(packet.ports.trace.indices)[[0, -1]]
+        # Preserve the exact directions qualified by the original port adapter.
+        # Surface and convergence goals remain in the original numerical tests.
+        protected = sparse.csr_matrix((np.ones(len(selected)), (selected, np.arange(len(selected)))),
+                                      shape=(len(free), len(selected)))
+        case = build_full_domain(original, free, protected=protected, coordinate_scale=d_raw[free],
+                                 xyz=full_domain_geometry, levels=model.signature["levels"],
+                                 carrier_id="B23:full-native-constrained")
+        carrier = case.resident(model, device=next(model.parameters()).device, capability=capability)
+        if carrier.binding.decoder.operator_sha256 != digest:
+            raise ValueError("The full-domain decoder bound a different B23 operator")
+
+        def frame(ctx):
+            if ctx.operator_sha256 != digest or ctx.recipe_sha256 != bound.recipe_sha256:
+                raise ValueError("Full-domain feature context differs from the native substep")
+            parent = ctx.parent_fields
+            if not np.array_equal(parent["D"], d_raw):
+                raise ValueError("A change of the active D map requires a new carrier")
+            return case.frame(parent["U"][free], parent["Q"][free], dt_s=ctx.dt_s)
+
+        return carrier, frame, dict(owned_local_dofs=len(free), original_dofs=len(free),
+            scope="FULL_CONSTRAINED_OPERATOR", protected_rank=protected.shape[1],
+            legacy_port_binding_retained=True, full_domain_port_scope="OPAQUE_NATIVE_COORDINATE_TRACES")
+
     graph_data = kernel_graph(bound.model["P"], declaration, free, original, bound.model["interface"]).graph
     rows = np.concatenate([entry["interior_free"] for entry in blocks])
     raw_rows = free[rows]

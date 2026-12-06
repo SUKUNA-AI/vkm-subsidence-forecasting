@@ -52,6 +52,98 @@ def measure_seed_gain(matrix, rhs, base, candidate, *, min_gain):
             "reason": "IMPROVED" if accepted else "GAIN_BELOW_ROUNDOFF"}
 
 
+def best_residual_line(matrix, rhs, base, direction):
+    """Minimize the unweighted original residual along a positive direction."""
+    image = matrix @ direction
+    norm = np.linalg.norm(image)
+    if not norm or not np.isfinite(norm):
+        return base.copy()
+    scale = float(((rhs - matrix @ base) @ (image / norm)) / norm)
+    return base.copy() if not np.isfinite(scale) or scale <= 0. else base + scale * direction
+
+
+def best_residual_modes(matrix, rhs, base, modes):
+    """Use a nonnegative two-direction residual step with safe rank-one limits."""
+    if len(modes) != 2:
+        raise ValueError("Full-domain safeguard requires one fine and one coarse mode")
+    remainder = rhs - matrix @ base
+    images = np.column_stack([matrix @ mode for mode in modes])
+    norms = np.linalg.norm(images, axis=0)
+    candidates = [(np.zeros_like(rhs), np.zeros(2), np.linalg.norm(remainder))]
+    for index in range(2):
+        if not np.isfinite(norms[index]) or norms[index] == 0.:
+            continue
+        coefficient = (remainder @ (images[:, index] / norms[index])) / norms[index]
+        if np.isfinite(coefficient) and coefficient > 0.:
+            scale = np.zeros(2)
+            scale[index] = coefficient
+            update = coefficient * modes[index]
+            candidates.append((update, scale, np.linalg.norm(remainder - matrix @ update)))
+    if np.isfinite(norms).all() and np.all(norms > 0.):
+        scale, _, rank, _ = np.linalg.lstsq(images / norms, remainder, rcond=1e-10)
+        scale = scale / norms
+        if rank == 2 and np.isfinite(scale).all() and np.all(scale > 0.):
+            update = modes[0] * scale[0] + modes[1] * scale[1]
+            candidates.append((update, scale, np.linalg.norm(remainder - matrix @ update)))
+    update, scale, norm = min(candidates, key=lambda row: row[2])
+    return update, dict(fine_weight=float(scale[0]), coarse_weight=float(scale[1]),
+                        original_relative_residual=float(norm / max(np.linalg.norm(rhs), np.finfo(float).tiny)))
+
+
+@dataclass(frozen=True)
+class FixedPartitionSeed:
+    """Original global seed followed by a fixed, work-projected local correction."""
+    mechanics: object
+    global_action: object = None
+
+    @property
+    def operator_sha256(self):
+        return self.mechanics.decoder.operator_sha256
+
+    def __call__(self, rhs, *, operator_sha256):
+        if operator_sha256 != self.operator_sha256:
+            raise ValueError("Deterministic partition action changed operator")
+        global_seed = None if self.global_action is None else self.global_action(rhs, operator_sha256=operator_sha256)
+        base, remainder = self.mechanics.complement_rhs(rhs, global_seed)
+        decoder = self.mechanics.decoder
+        local = self.mechanics.local_precondition(remainder)
+        zeros = np.zeros(decoder.lift.shape[1])
+        combined = decoder.components(rhs, zeros, global_seed=base + local).value
+        return best_residual_line(decoder.matrix, rhs, base, combined - base)
+
+
+def refine_learned_seed(matrix, rhs, base, proposal, *, propose, updates):
+    """Apply bounded nonlinear residual updates before passing a fixed seed to PCG.
+
+    Only the learned complement is retained. The projection in the decoder
+    preserves the original exact protected contribution through every update.
+    """
+    if proposal is None or updates == 0:
+        return proposal, []
+    direction = np.asarray(proposal, dtype=np.float64)
+    log = []
+    for _ in range(updates):
+        candidate = base + direction
+        residual = rhs - matrix @ candidate
+        update = np.asarray(propose(residual), dtype=np.float64)
+        image = matrix @ update
+        scale = np.linalg.norm(image)
+        if not np.isfinite(scale) or scale == 0.:
+            break
+        # Minimize the original residual on this one direction. No learned or
+        # nonlinear map participates in PCG's preconditioner.
+        step = float((residual @ (image / scale)) / scale)
+        if not np.isfinite(step) or step <= 0.:
+            break
+        improved = direction + step * update
+        record = measure_seed_gain(matrix, rhs, candidate, base + improved, min_gain=0.)
+        log.append({**record, "step": step})
+        if not record["accepted"]:
+            break
+        direction = improved
+    return direction, log
+
+
 class LocalCorrectionReach:
     """Conservative row-support bound for any learned direction plus its protected projection."""
 
@@ -87,7 +179,7 @@ class PhysicalPseAction:
 
     def __init__(self, binding, *, goal_rows=None, baseline=None, iterate=None, exact=None,
                  guard_options=None, min_seed_gain=1e-8, compare_corrector=False, audit_baseline_iterate=None,
-                 local_reach=None):
+                 local_reach=None, residual_updates=0, safeguard_original_seed=False):
         self.binding = binding
         self.goal_rows = goal_rows
         self.baseline = baseline
@@ -98,6 +190,10 @@ class PhysicalPseAction:
         self.compare_corrector = compare_corrector
         self.audit_baseline_iterate = audit_baseline_iterate
         self.local_reach = local_reach
+        if type(residual_updates) is not int or not 0 <= residual_updates <= 4:
+            raise ValueError("Residual updates must be a bounded nonnegative integer")
+        self.residual_updates = residual_updates
+        self.safeguard_original_seed = safeguard_original_seed
         self.witnesses = []
 
     def __call__(self, rhs, context):
@@ -108,17 +204,41 @@ class PhysicalPseAction:
         frame = binding.frame(context)
         schema = getattr(binding.model, "schema", None)
         context_options = {"time_step_s": context.dt_s} if getattr(schema, "residual_conditioned", False) else {}
-        proposed = binding.model.propose(binding.carrier, frame, rhs,
+        def propose(residual):
+            options = {"separate_overlap": True} if self.safeguard_original_seed else {}
+            return binding.model.propose(binding.carrier, frame, residual,
                                          operator_sha256=binding.operator_sha256,
-                                         global_action=binding.global_action, **context_options)
-        elapsed = perf_counter() - started
+                                         global_action=binding.global_action, **context_options, **options)
+
+        proposed = propose(rhs)
         decoder = binding.carrier.binding.decoder
         base = proposed.global_seed + proposed.protected_bypass
+        reference_required = any(self.guard_options.get(key) is not None for key in (
+            "goal_absolute_tolerance", "energy_relative_tolerance"))
+        if reference_required and self.baseline is None:
+            raise ValueError("The original goal or energy admission requires an exact reference")
+        initial = proposed.learned_complement
+        mode_step = None
+        if self.safeguard_original_seed and initial is not None:
+            modes = getattr(proposed, "learned_modes", None)
+            if modes is None:
+                initial = best_residual_line(decoder.matrix, rhs, base, initial) - base
+            else:
+                initial, mode_step = best_residual_modes(decoder.matrix, rhs, base, modes)
+        direction, updates = refine_learned_seed(
+            decoder.matrix, rhs, base, initial,
+            propose=lambda residual: propose(residual).learned_complement,
+            updates=self.residual_updates,
+        )
+        elapsed = perf_counter() - started
+        oracle_start = perf_counter()
         reference = None if self.baseline is None else self.baseline(rhs.copy())
+        oracle_seconds = perf_counter() - oracle_start if self.baseline is not None else 0.
         guarded = guarded_correction(
-            decoder.matrix, rhs, base, proposed.learned_complement,
+            decoder.matrix, rhs, base, direction,
             goal_rows=self.goal_rows, reference=reference, protected_basis=decoder.protected,
-            iterative_solve=self.iterate, exact_solve=self.exact, **self.guard_options,
+            iterative_solve=self.iterate, exact_solve=self.exact,
+            prefer_original_seed=self.safeguard_original_seed, **self.guard_options,
         )
         selected = guarded.selected
         seed = None
@@ -161,6 +281,14 @@ class PhysicalPseAction:
             selected=summarize(selected), elapsed_s=perf_counter()-started, learned_linear=gain["accepted"],
             seed_gain=gain, warm_corrector=warm, matched_deterministic_corrector=matched,
             attempted_seed_gain=attempted_gain, local_reach=reach,
+            residual_updates=updates, exact_reference_required=reference_required,
+            exact_reference_seconds=oracle_seconds,
+            original_residual_mode_step=mode_step,
+            raw_model_seed_gain=measure_seed_gain(decoder.matrix, rhs, base,
+                None if proposed.learned_complement is None else base + proposed.learned_complement,
+                min_gain=self.min_seed_gain),
+            safeguarded_model_seed_gain=measure_seed_gain(decoder.matrix, rhs, base,
+                None if direction is None else base + direction, min_gain=self.min_seed_gain),
         ))
         if selected is None:
             raise ValueError("PSE and its declared physical corrector failed the native numerical gate")

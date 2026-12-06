@@ -1,0 +1,268 @@
+"""Run one bounded P12 job with the existing workstation GPU lease."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+from hashlib import file_digest
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from time import monotonic, time
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MOSCOW = timezone(timedelta(hours=3))
+MIB = 1024**2
+TARGET_LONG_DATE = "2026-12-07"
+ENTRIES = {"train": ROOT / "scripts/amhf_p11/train_residual_pse.py",
+           "native": ROOT / "scripts/amhf_p11/run_hybrid_b23.py",
+           "audit": ROOT / "scripts/amhf_p12/native_readiness.py"}
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def write(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def load_smoke(path, expected):
+    path = Path(path).resolve()
+    if sha(path) != expected:
+        raise ValueError("The qualified shared GPU lease provider changed")
+    spec = spec_from_file_location("p12_existing_host_gpu_lease", path)
+    smoke = module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+    return smoke
+
+
+def authorize(args):
+    now = datetime.now(MOSCOW)
+    if args.authorize_ten_hour:
+        if args.job != "train" or now.date().isoformat() != args.start_date or args.start_date < TARGET_LONG_DATE:
+            raise ValueError("Ten-hour mode starts only on the date explicitly authorized by the owner")
+        if not args.ready or not args.harness_status:
+            raise ValueError("Long execution requires a validated readiness and harness binding")
+        ready = read(args.ready)
+        harness = read(args.harness_status)
+        git_head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+        if (ready.get("status") != "TRAINING_READY" or ready.get("public_sha256") != git_head
+                or not harness.get("source_current") or not harness.get("evidence_current")
+                or harness.get("status") != "accepted" or ready.get("harness_status_sha256") != sha(args.harness_status)):
+            raise ValueError("The long-run candidate has no matching readiness qualification")
+        harness_tool = Path(ready["harness_status"]["tool"])
+        if sha(harness_tool) != ready["harness_status"]["tool_sha256"]:
+            raise ValueError("The installed harness version changed after preparation")
+        live = json.loads(subprocess.check_output([sys.executable, "-B", str(harness_tool), "status",
+            "--run-dir", ready["harness_status"]["run_dir"], "--verify-evidence"], cwd=ROOT, timeout=30))
+        if (live.get("status") != "accepted" or not live.get("evidence_current") or not live.get("source_current")
+                or live.get("accepted") != harness.get("accepted")):
+            raise ValueError("Current harness acceptance differs from the frozen readiness")
+        for key in ("bank", "plan"):
+            pin = ready[key]
+            path = Path(pin["path"]).resolve()
+            if sha(path) != pin["sha256"] or str(path) not in [str(Path(arg).resolve()) for arg in args.command]:
+                raise ValueError(f"Requested training input differs from readiness: {key}")
+        grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
+                     starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
+                     wall_s=36000, reserve_mib=1024, max_reservation_mib=15360,
+                     authority="Explicit owner invocation with --authorize-ten-hour",
+                     public_commit=git_head, ready_sha256=sha(args.ready))
+        if args.grant.exists():
+            raise FileExistsError("Authorize each ten-hour session under a fresh grant path")
+        write(args.grant, grant)
+        return grant
+
+    grant = read(args.grant)
+    binding = read(args.grant.parent / "RUN_BINDING.json")
+    if (grant.get("campaign") != "AMHF_P12" or grant.get("status") != "EFFECTIVE"
+            or grant.get("scope") != "PILOT" or binding["owner"]["sha256"] != sha(args.grant)
+            or not datetime.fromisoformat(grant["starts_at"]) <= now < datetime.fromisoformat(grant["deadline"])):
+        raise ValueError("No valid P12 short pilot grant is bound to this run")
+    return grant
+
+
+def child(manifest_file):
+    spec = read(manifest_file)
+    smoke = load_smoke(spec["smoke"], spec["smoke_sha256"])
+    lease = read(smoke.LOCK)
+    if (lease["pid"] != spec["parent_pid"] or lease["owner_nonce"] != spec["lease_nonce"]
+            or sha(Path(spec["grant"])) != spec["grant_sha256"] or time() >= spec["stop_at"]):
+        raise ValueError("The process has no current bound GPU lease")
+    import torch
+
+    free, total = torch.cuda.mem_get_info(0)
+    inventory = smoke.gpu_inventory()
+    cap = min(spec["max_reservation_mib"], total // MIB - spec["reserve_mib"],
+              min(free // MIB, inventory["vram_free_mib"]) - spec["reserve_mib"])
+    if torch.cuda.get_device_capability(0) != (12, 0) or cap < 256:
+        raise RuntimeError("The bound SM120 GPU or required usable VRAM is unavailable")
+    torch.cuda.set_per_process_memory_fraction(cap * MIB / total, 0)
+    os.environ.update(P12_CUDA_LEASE="ACTIVE", P12_ACTIVE_GPU_MANIFEST=str(manifest_file),
+                      P03_STOP_FILE=str(manifest_file.parent / "STOP"),
+                      P03_JOB_DEADLINE_UNIX_S=str(spec["stop_at"]))
+    write(manifest_file.parent / "CUDA_ADMISSION.json", {"allocation_cap_mib": cap,
+          "reserve_mib": spec["reserve_mib"], "board": inventory, "torch_version": torch.__version__})
+    os.chdir(ROOT)
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+    if spec.get("extra_site"):
+        sys.path.append(spec["extra_site"])
+    entry = ENTRIES[spec["job"]]
+    sys.argv = [str(entry), *spec["command"]]
+    runpy.run_path(str(entry), run_name="__main__")
+
+
+def sample_process(smoke, process):
+    import psutil
+
+    board = smoke.gpu_inventory()
+    # Driver releases differ on whether the temperature is integer-valued.
+    sensor = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                            capture_output=True, text=True, timeout=5, check=False)
+    temperatures = sensor.stdout.splitlines()
+    try:
+        temperature = float(temperatures[0].strip()) if temperatures else None
+    except ValueError:
+        temperature = None
+    rss = 0
+    try:
+        owner = psutil.Process(process.pid)
+        for member in [owner, *owner.children(recursive=True)]:
+            try:
+                rss += member.memory_info().rss
+            except psutil.NoSuchProcess:
+                continue
+    except psutil.NoSuchProcess:
+        pass
+    return dict(time_unix=time(), board=board, temperature_C=temperature,
+                worker_tree_rss_bytes=rss, system_available_ram_bytes=psutil.virtual_memory().available)
+
+
+def stop_owned(process, grace_s):
+    import psutil
+
+    try:
+        return process.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        owner = psutil.Process(process.pid)
+        owned = [*owner.children(recursive=True), owner]
+        for member in owned:
+            try:
+                member.terminate()
+            except psutil.NoSuchProcess:
+                continue
+        _, survivors = psutil.wait_procs(owned, timeout=5)
+        for member in survivors:
+            try:
+                member.kill()
+            except psutil.NoSuchProcess:
+                continue
+    except psutil.NoSuchProcess:
+        pass
+    return process.wait(timeout=10)
+
+
+def launch(args):
+    start = monotonic()
+    grant = authorize(args)
+    cutoff = min(time() + min(args.wall_s, grant["wall_s"]), datetime.fromisoformat(grant["deadline"]).timestamp())
+    reserve = 300 if grant["scope"] == "TEN_HOUR" else 30
+    if cutoff - time() <= reserve + 10:
+        raise ValueError("No useful compute window remains after checkpoint reserve")
+    args.attempt.mkdir(parents=True, exist_ok=False)
+    smoke = load_smoke(args.smoke, args.smoke_sha256)
+    manifest = args.attempt / "PROGRAM.json"
+    receipt = args.attempt / "GPU_LEASE_RECEIPT.json"
+    state = dict(job=args.job, command=args.command, grant=str(args.grant), grant_sha256=sha(args.grant),
+                 smoke=str(args.smoke), smoke_sha256=args.smoke_sha256, status="STARTING",
+                 extra_site=None if args.extra_site is None else str(args.extra_site.resolve(strict=True)),
+                 max_reservation_mib=grant["max_reservation_mib"], reserve_mib=grant["reserve_mib"],
+                 stop_at=cutoff - reserve, hard_cutoff=cutoff, start_at=time())
+    write(receipt, state)
+    child_status = 1
+    try:
+        with smoke.gpu_lock():
+            lease = read(smoke.LOCK)
+            state.update(parent_pid=os.getpid(), lease_nonce=lease["owner_nonce"], status="RUNNING",
+                         initial=smoke.gpu_inventory())
+            write(manifest, state)
+            with ((args.attempt / "job.log").open("xb") as log,
+                  (args.attempt / "telemetry.jsonl").open("x", encoding="utf-8", buffering=1) as monitor):
+                command = [sys.executable, "-B", "-X", "utf8", __file__, "--child", str(manifest)]
+                process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                state["owned_process_pid"] = process.pid
+                write(receipt, state)
+                stop = args.attempt / "STOP"
+                transient = 0
+                try:
+                    while True:
+                        try:
+                            child_status = process.wait(timeout=10)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if time() >= cutoff:
+                            stop.touch(exist_ok=True)
+                            child_status = stop_owned(process, 0.)
+                            break
+                        try:
+                            sample = sample_process(smoke, process)
+                            monitor.write(json.dumps(sample) + "\n")
+                            transient = 0
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                            transient += 1
+                            monitor.write(json.dumps({"time_unix": time(), "telemetry_error": str(error)}) + "\n")
+                            if transient >= 3:
+                                stop.touch(exist_ok=True)
+                            sample = None
+                        if (time() >= state["stop_at"] or
+                                sample is not None and sample["board"]["vram_free_mib"] < grant["reserve_mib"]):
+                            stop.touch(exist_ok=True)
+                except BaseException:
+                    stop.touch(exist_ok=True)
+                    stop_owned(process, min(30., max(0., cutoff - time())))
+                    raise
+                state["exit_code"] = child_status
+                state["final_gpu"] = smoke.gpu_inventory()
+    finally:
+        state["status"] = "EXITED_VERIFY_OUTPUT" if child_status == 0 else "FAILED_OR_INTERRUPTED"
+        state["elapsed_s"] = monotonic() - start
+        write(receipt, state)
+    return child_status
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--child":
+        child(Path(sys.argv[2]))
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        for key in ("grant", "smoke", "attempt"):
+            parser.add_argument(f"--{key}", type=Path, required=True)
+        parser.add_argument("--smoke-sha256", required=True)
+        parser.add_argument("--job", choices=tuple(ENTRIES), required=True)
+        parser.add_argument("--wall-s", type=int, default=900)
+        parser.add_argument("--authorize-ten-hour", action="store_true")
+        parser.add_argument("--start-date", default=TARGET_LONG_DATE)
+        parser.add_argument("--ready", type=Path)
+        parser.add_argument("--harness-status", type=Path)
+        parser.add_argument("--extra-site", type=Path)
+        parser.add_argument("command", nargs=argparse.REMAINDER)
+        cli = parser.parse_args()
+        if cli.command[:1] == ["--"]:
+            cli.command = cli.command[1:]
+        raise SystemExit(launch(cli))
