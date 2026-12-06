@@ -467,12 +467,13 @@ class UnifiedPhysicsPSE(nn.Module):
             nn.init.uniform_(self.decode[-1].weight, -1e-3, 1e-3)
             nn.init.zeros_(self.decode[-1].bias)
 
-    def forward(self, carrier, prepared, *, ablate_overlap=False):
+    def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False):
+        """Predict canonical coefficients. Optionally unpack the two full-domain heads in one graph pass."""
         if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
             raise ValueError("Resident graph schema differs from the frozen model")
         if carrier.two_level != self.full_domain:
             raise ValueError("The checkpoint and sparse full-domain layout must agree")
-        if ablate_overlap and not self.full_domain:
+        if (ablate_overlap or separate_overlap) and not self.full_domain:
             raise ValueError("Only the full-domain model has the learned overlap channel")
         if self.schema.residual_scaled and (
             prepared.carrier_token is not carrier._frame_token or prepared.residual_amplitude is None
@@ -487,7 +488,14 @@ class UnifiedPhysicsPSE(nn.Module):
             fields = tuple(torch.cat((x, x), dim=0) for x in prepared.fields)
             context = torch.cat((prepared.temporal, prepared.temporal), dim=0)
             both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
-                                     ablate_overlap=ablate_overlap)
+                                     ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+            if separate_overlap:
+                modes = []
+                for mode in both:
+                    pos, neg = mode.chunk(2)
+                    odd = (pos - neg) * .5
+                    modes.append((odd.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None])
+                return tuple(modes)
             pos, neg = both.chunk(2)
             coordinates = (pos - neg) * .5
         else:
@@ -496,7 +504,7 @@ class UnifiedPhysicsPSE(nn.Module):
             return coordinates * self.schema.coordinate_scale_m
         return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
-    def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False):
+    def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False):
         view = carrier.view
         batch, width_d = effort.shape
         data, edges, ids = carrier.hierarchy(batch)
@@ -566,11 +574,14 @@ class UnifiedPhysicsPSE(nn.Module):
         inputs = torch.cat((coord_latent, effort[:, :, None], signed_block_action[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
         correction = self.decode(inputs).squeeze(-1)
+        if separate_overlap:
+            return correction, torch.zeros_like(correction) if coarse_correction is None else coarse_correction
         return correction if coarse_correction is None else correction + coarse_correction
 
     @torch.no_grad()
     def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None, time_step_s=None,
-                ablate_overlap=False):
+                ablate_overlap=False, separate_overlap=False):
+        """Return the guarded native trial, optionally with its independent fine and coarse directions."""
         decoder = carrier.binding.decoder
         if operator_sha256 != decoder.operator_sha256 or (global_action is not None
                 and global_action.operator_sha256 != operator_sha256):
@@ -578,14 +589,23 @@ class UnifiedPhysicsPSE(nn.Module):
         r = finite_vector(residual, decoder.matrix.shape[0], "Original residual")
         if carrier.schema != self.schema:
             raise ValueError("Resident graph schema differs from the frozen model")
+        if separate_overlap and not self.full_domain:
+            raise ValueError("Only the full-domain model has the learned overlap channel")
         if not np.any(r):
             if self.schema.residual_scaled:
                 carrier.validate_frame(frame)
-            return decoder.components(r, np.zeros(decoder.lift.shape[1]))
+            zero = np.zeros(decoder.lift.shape[1])
+            return decoder.components(r, (zero, zero) if separate_overlap else zero, separate_overlap=separate_overlap)
         seed = global_action(r, operator_sha256=operator_sha256) if global_action is not None else None
         _, r_c = carrier.blocks.complement_rhs(r, seed)
         prepared = carrier.pack((frame,), r_c[None, :], time_step_s=time_step_s)
         if self.schema.residual_scaled and prepared.residual_amplitude.item() == 0.:
-            return decoder.components(r, np.zeros(decoder.lift.shape[1]), global_seed=seed)
-        w = self(carrier, prepared, ablate_overlap=ablate_overlap)[0].cpu().double().numpy()
-        return decoder.components(r, w, global_seed=seed)
+            zero = np.zeros(decoder.lift.shape[1])
+            return decoder.components(r, (zero, zero) if separate_overlap else zero, global_seed=seed,
+                                      separate_overlap=separate_overlap)
+        result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+        if separate_overlap:
+            coefficients = torch.stack(result)[:, 0].cpu().numpy()
+        else:
+            coefficients = result[0].cpu().double().numpy()
+        return decoder.components(r, coefficients, global_seed=seed, separate_overlap=separate_overlap)

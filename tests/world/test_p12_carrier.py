@@ -156,3 +156,44 @@ def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(c
     with pytest.raises(ValueError, match="architecture"):
         load_schema_checkpoint(prior, dict(schema=model.schema.manifest(), signature=model.signature,
                                            model=model.state_dict()))
+
+
+def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case):
+    pytest.importorskip("physicsnemo")
+    import torch
+
+    device = os.environ.get("AMHF_P12_TEST_DEVICE", "cpu")
+    matrix, _, carrier = case
+    torch.manual_seed(24)
+    model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).to(device)
+    resident = carrier.resident(model, device=device, capability=classify(matrix))
+    decoder = carrier.binding.decoder
+    rhs = np.random.default_rng(42).standard_normal(matrix.shape[0])
+    frame = carrier.frame(rhs * 0.001, -rhs * 0.0003)
+    args = dict(operator_sha256=decoder.operator_sha256)
+    network_calls = []
+    handle = model.network.register_forward_hook(lambda *_: network_calls.append(True))
+    try:
+        split = model.propose(resident, frame, rhs, separate_overlap=True, **args)
+    finally:
+        handle.remove()
+    assert network_calls == [True]
+    fine, coarse = split.learned_modes
+    assert fine.shape == coarse.shape == rhs.shape
+    assert np.linalg.norm(fine) > 0. and np.linalg.norm(coarse) > 0.
+    np.testing.assert_array_equal(fine + coarse, split.learned_complement)
+    for mode in split.learned_modes:
+        assert not mode.flags.writeable
+        np.testing.assert_allclose(decoder.protected.T @ (matrix @ mode), 0., atol=1e-12)
+    default = model.propose(resident, frame, rhs, **args)
+    assert default.learned_modes is None
+    total_scale = np.linalg.norm(fine) + np.linalg.norm(coarse)
+    assert np.linalg.norm(default.learned_complement - split.learned_complement) < 2e-6 * total_scale
+    opposite = model.propose(resident, frame, -rhs, separate_overlap=True, **args)
+    energy_norm = lambda value: np.sqrt(value @ (matrix @ value))
+    for positive, negative in zip(split.learned_modes, opposite.learned_modes, strict=True):
+        assert energy_norm(positive + negative) < 3e-5 * energy_norm(positive)
+    ablated = model.propose(resident, frame, rhs, separate_overlap=True, ablate_overlap=True, **args)
+    assert not np.any(ablated.learned_modes[1])
+    zero = model.propose(resident, frame, np.zeros_like(rhs), separate_overlap=True, **args)
+    assert not any(np.any(mode) for mode in zero.learned_modes)

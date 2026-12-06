@@ -61,6 +61,7 @@ class DecodedCorrection:
     protected_bypass: np.ndarray
     learned_complement: np.ndarray
     protected_defect: float
+    learned_modes: tuple[np.ndarray, np.ndarray] | None = None
 
 
 class PhysicalDecoder:
@@ -133,25 +134,41 @@ class PhysicalDecoder:
         value = finite_vector(coefficients, self.lift.shape[1], "Packed mechanical coefficients")
         return self.lift @ value
 
-    def components(self, residual, coefficients, global_seed=None):
+    def components(self, residual, coefficients, global_seed=None, *, separate_overlap=False):
+        """Decode the combined correction or a fine/coarse pair on the same original basis."""
         size = self.matrix.shape[0]
         r = finite_vector(residual, size, "Original residual")
-        local = self.lift_motion(coefficients)
         seed = np.zeros(size) if global_seed is None else finite_vector(global_seed, size, "Bound global correction")
+        if separate_overlap:
+            fine, coarse = coefficients
+            local = np.column_stack((self.lift_motion(fine), self.lift_motion(coarse)))
+        else:
+            local = self.lift_motion(coefficients)
         if not np.any(r):
             zero = readonly(np.zeros(size))
-            return DecodedCorrection(zero, zero, zero, zero, 0.)
+            modes = (zero, zero) if separate_overlap else None
+            return DecodedCorrection(zero, zero, zero, zero, 0., modes)
         dual_target = self.protected.T @ r
         # Use the actual A in covector tests, also when a symmetric original
         # assembly exhibits small ordering asymmetry.
         seed_work = self.protected.T @ (self.matrix @ seed)
-        local_work = self.protected.T @ (self.matrix @ local)
+        local_action = self.matrix @ local
+        local_work = self.protected.T @ local_action
         bypass = self.protected @ cho_solve((self.lower, True), dual_target - seed_work)
-        complement = local - self.protected @ cho_solve((self.lower, True), local_work)
+        remove = cho_solve((self.lower, True), local_work)
+        complement = local - self.protected @ remove
+        modes = None
+        if separate_overlap:
+            mode_force_error = self.protected.T @ (local_action - self.protected_action @ remove)
+            scale = np.maximum(1., np.linalg.norm(local_work, axis=0))
+            if not np.isfinite(complement).all() or np.any(np.linalg.norm(mode_force_error, axis=0) > 1e-10 * scale):
+                raise ValueError("A decoded fine or coarse mode lost a protected physical direction")
+            modes = (readonly(complement[:, 0]), readonly(complement[:, 1]))
+            complement = modes[0] + modes[1]
         value = seed + bypass + complement
         force_defect = self.protected.T @ (self.matrix @ value) - dual_target
         scale = max(1., np.linalg.norm(dual_target), np.linalg.norm(seed_work), np.linalg.norm(local_work))
         defect = float(np.linalg.norm(force_defect) / scale)
         if not np.isfinite(value).all() or defect > 1e-10:
             raise ValueError("The decoded proposal lost a protected physical direction")
-        return DecodedCorrection(readonly(value), readonly(seed), readonly(bypass), readonly(complement), defect)
+        return DecodedCorrection(readonly(value), readonly(seed), readonly(bypass), readonly(complement), defect, modes)
