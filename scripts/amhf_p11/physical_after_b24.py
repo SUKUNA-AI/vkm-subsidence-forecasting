@@ -1,7 +1,6 @@
 """Advance the admitted own B24 ramp endpoint to the next exact PRE."""
 
 import importlib
-from pathlib import Path
 import shutil
 import sys
 import time
@@ -12,6 +11,48 @@ from physical_continue import _B24_CLOCK, _REPO, _STEP, authorized, bind_native,
 
 
 _B25_CLOCK = 2_508_829_200
+
+
+def bind_completed_b24(args, native, store, b24_root):
+    """Rebuild the signed B24 load from its own PRE and compare the admitted ramp lineage."""
+    import numpy as np
+    from vkm_world.representations.world0.event_state_io import array_digest
+
+    parent = store.current()
+    b24 = read(b24_root / "B24_RESUME.json")
+    if b24["status"] != "PASS_OWN_B24_H1_RAMP" or parent.event_cursor != 24:
+        raise ValueError("The accepted input is not the own P11 B24 completed physical ramp")
+    one_pre, one_ramp = None, None
+    for candidate in store.accepted_states():
+        if candidate.generation == b24["source_p11_pre_generation"]:
+            one_pre = candidate
+        if candidate.generation == b24["own_final_generation"]:
+            one_ramp = candidate
+    if (one_pre is None or one_pre.clock_s != _B24_CLOCK or one_pre.event_cursor != 23
+            or one_ramp is None or one_ramp.manifest_sha256 != b24["manifest_sha256"]
+            or one_ramp.clock_s != native.engine.TARGETS["B25"].start_s
+            or one_ramp.event_cursor != 24 or parent.identity != one_ramp.identity):
+        raise ValueError("B24 lineage lacks the exact own PRE and admitted ramp endpoint")
+    registered = read(b24_root / "OWN_B24_REGISTRATION.json")
+    placement, _ = plan_on_own_pre(args, native, one_pre.fields, registered.get("fill_fraction", .70))
+    if (array_digest(placement["config"]["planned_mass_kg"]) != registered["planned_mass_sha256"] or
+            array_digest(placement["force"]) != registered["signed_force_sha256"]):
+        raise ValueError("The current B24 force and planned fill mass differ from the accepted ramp")
+    np.testing.assert_array_equal(parent.fields["B24_active_mass_kg"], placement["config"]["planned_mass_kg"])
+
+    retained_scaling = native.model["D"]
+    def observe(fields):
+        # A B25 additive representation projects the displacement to the
+        # retained prefix before calling the inherited observation adapter.
+        # Its current native scaling may still include the new coordinates.
+        scaling = fields["D"][:len(retained_scaling)]
+        np.testing.assert_array_equal(scaling, retained_scaling)
+        return native.engine.birth.observe(placement, fields["U"], scaling, 1.)
+
+    native.cohorts.append(dict(tag="B24", config=placement["config"], force=placement["force"],
+                               evaluate_fields=observe))
+    native.vertical["B24"] = placement["ports"]["floor"][2]
+    return parent, one_pre, placement
 
 
 def run_after_b24(args):
@@ -26,7 +67,6 @@ def run_after_b24(args):
     from native_binding import matrix_digest
     from refine_local_b23 import physical_step, single_thread_matlab
     from vkm_world.representations.world0.checkpoint_generation import resolve_generation
-    from vkm_world.representations.world0.event_state_io import array_digest
     from vkm_world.representations.world0.forecast_runtime import (
         ForecastMode, ForecastRuntime, TrialRejected, run_forecast,
     )
@@ -42,29 +82,7 @@ def run_after_b24(args):
     accepted = resolve_generation(source)
     trajectory = read(accepted.admission)["identity"]["trajectory_id"]
     store = ForecastRuntime(source, trajectory_id=trajectory)
-    parent = store.current()
-    b24 = read(args.resume_from / "B24_RESUME.json")
-    if (b24["status"] != "PASS_OWN_B24_H1_RAMP" or parent.generation != b24["own_final_generation"]
-            or parent.manifest_sha256 != b24["manifest_sha256"] or parent.event_cursor != 24
-            or parent.clock_s != engine.TARGETS["B25"].start_s):
-        raise ValueError("The accepted input is not the own P11 B24 completed physical ramp")
-    own_pre = next((state for state in store.accepted_states()
-                    if state.clock_s == _B24_CLOCK and state.event_cursor == 23), None)
-    if own_pre is None or own_pre.generation != b24["source_p11_pre_generation"]:
-        raise ValueError("B24 lineage lacks the exact own PRE")
-    placement, _ = plan_on_own_pre(args, native, own_pre.fields)
-    registered = read(args.resume_from / "OWN_B24_REGISTRATION.json")
-    if (array_digest(placement["config"]["planned_mass_kg"]) != registered["planned_mass_sha256"] or
-            array_digest(placement["force"]) != registered["signed_force_sha256"]):
-        raise ValueError("The current B24 force and planned fill mass differ from the accepted ramp")
-    np.testing.assert_array_equal(parent.fields["B24_active_mass_kg"], placement["config"]["planned_mass_kg"])
-
-    def observe(fields):
-        return engine.birth.observe(placement, fields["U"], fields["D"], 1.)
-
-    native.cohorts.append(dict(tag="B24", config=placement["config"], force=placement["force"],
-                               evaluate_fields=observe))
-    native.vertical["B24"] = placement["ports"]["floor"][2]
+    parent, own_pre, _ = bind_completed_b24(args, native, store, args.resume_from)
     archive_calendar = digest(native.calendar)
     args.output.mkdir(parents=True, exist_ok=False)
     shutil.copytree(source, args.output / "accepted", ignore=shutil.ignore_patterns("WRITER.lock"))

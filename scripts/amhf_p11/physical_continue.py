@@ -115,23 +115,28 @@ def bind_native(args):
         require(matrix_digest(model["forms"][form]) == accepted["scope"]["operators"][form],
                 f"Different P10 state carrier: {form}")
     bracket = []
-    measure = model["observer"].measure
+    retained_measure = model["observer"].measure
     wedge_ids = np.column_stack((data["coarse_raw_dof_0"], data["tail_raw_dof_0"]))
     wedge_owners = tuple(owner_patches(data))
 
-    def observe(displacement, mechanics):
+    def measure(displacement, mechanics):
         with patch.object(kernel, "OLD_SIZE", old_width):
-            details = measure(displacement, mechanics)
+            details = retained_measure(displacement, mechanics)
         wedge = [part.max_tet_strain(displacement[row])
                  for part, row in zip(wedge_owners, wedge_ids, strict=True)]
         details.update(new_surface_tet_peak_strain=max(wedge), new_surface_tet_per_parent_strain=wedge)
         details["peak"] = float(max(details["peak"], *wedge))
+        return details
+
+    def observe(displacement, mechanics):
+        details = measure(displacement, mechanics)
         bracket.append(details)
         require(details["peak"] <= _STRAIN and mechanics["tension_Pa"] <= 1.83e6 + 1e-3,
                 f"Original guard on the P10 carrier: peak strain {details['peak']}, "
                 f"tension {mechanics['tension_Pa']} Pa")
         return details
 
+    observe.measure = measure
     model["observer"] = observe
     cohorts, vertical = [], {}
     for item in bound.cohorts:
@@ -153,7 +158,7 @@ def bind_native(args):
         cohorts.append(installed)
     return SimpleNamespace(adopted=adopted, engine=engine, model=model, cohorts=cohorts, data=data,
                            bracket=bracket, p10=p10, calendar=bound.store / "checkpoint.json",
-                           accepted=accepted, checked=checked, vertical=vertical, capsule=capsule)
+                           accepted=accepted, checked=checked, vertical=vertical, capsule=capsule, base_model=base)
 
 
 def archived_event(native):

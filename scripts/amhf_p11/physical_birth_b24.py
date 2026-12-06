@@ -11,11 +11,14 @@ from unittest.mock import patch
 from physical_continue import _B24_CLOCK, _REPO, authorized, bind_native, digest, parser, read, record
 
 
-def plan_on_own_pre(args, native, fields):
+def plan_on_own_pre(args, native, fields, fill_fraction=.70):
     """Rebind physical ports to the same inherited trace and evaluate the actual PRE aperture."""
     import numpy as np
     from scipy.sparse import csr_matrix, hstack
-    from plan_late_own_pre import arrays, physical_plan
+    import plan_late_own_pre as planner
+
+    if not 0. < fill_fraction <= .70:
+        raise ValueError("This open-roof H1 scenario only supports positive fill up to the admitted .70 capacity")
 
     root = args.history
     static_file = root / "b21_b24_birth_ready/static_01/B24_STATIC_READBACK.json"
@@ -37,12 +40,13 @@ def plan_on_own_pre(args, native, fields):
     model = native.model
     n = static["native_raw_coordinate_count"]
     same = {**fields, **{key: fields[key][:n] for key in ("U", "Q", "D", "active_global")}}
-    old_ports = arrays(native.checked(static["payload"]))
+    old_ports = planner.arrays(native.checked(static["payload"]))
     wall_ceiling = max(float(old_ports[f"{side}_reference_xyz"][:, 2].max()) for side in ("floor", "roof"))
     wedge_floor = float(np.min(native.data["points_m"][..., 2]))
     if wall_ceiling >= wedge_floor or model["P"][:n, np.count_nonzero(model["free"] < n):].nnz:
         raise ValueError("The own P09 surface or local modes may enter the B24 floor/roof trace")
-    floor, roof, _, config, loads = physical_plan(static, old_ports, same)
+    with patch.object(planner, "FRACTION", fill_fraction):
+        floor, roof, _, config, loads = planner.physical_plan(static, old_ports, same)
 
     def full(matrix):
         width = len(model["D"]) - n
@@ -57,7 +61,7 @@ def plan_on_own_pre(args, native, fields):
     event = native.engine.birth.EVENTS["B24"]
     placed = dict(event=event, config=config, base=old_ports, ports=ports, force=force)
     receipt = dict(
-        scenario="H1_IDEAL_ROUGH_NO_SLIP", observed_field_capacity="UNKNOWN",
+        scenario="H1_IDEAL_ROUGH_NO_SLIP", fill_fraction=fill_fraction, observed_field_capacity="UNKNOWN",
         static_sha256=digest(static_file), source_original_policy_sha256=digest(separation_file),
         retained_support_TET_count=len(owner_ids), retained_support_minimum_plan_distance_m=
         scoped["minimum_reference_plan_distance_m"],
@@ -129,7 +133,7 @@ def run_birth(args):
         raise ValueError("B24 requires the exact own qualified PRE B24 and cursor 23")
     archive_calendar = digest(native.calendar)
     args.output.mkdir(parents=True, exist_ok=False)
-    placement, support = plan_on_own_pre(args, native, pre.fields)
+    placement, support = plan_on_own_pre(args, native, pre.fields, args.fill_fraction)
     birth = native.engine.birth
     own_fields, entry_contact = birth.observe(placement, pre.fields["U"], pre.fields["D"], 0.)
     if set(own_fields) & set(pre.fields) or entry_contact["installed_mass_kg"] != 0.:
@@ -219,12 +223,27 @@ def run_birth(args):
         return cold, alpha0_generation
 
     try:
+        cached_tangents = {}
+        if args.reuse_factors_from is not None:
+            if not args.reuse_factors_from.resolve().is_relative_to(args.grant.parent.resolve()):
+                raise ValueError("Reuse factors only from an own authorized P11 B24 ramp")
+            other = read(args.reuse_factors_from / "B24_RESUME.json")
+            saved = resolve_generation(args.reuse_factors_from / "accepted")
+            if (other["status"] != "PASS_OWN_B24_H1_RAMP" or other["source_p11_pre_generation"] != pre.generation
+                    or saved.manifest_sha256 != other["manifest_sha256"]):
+                raise ValueError("Cached B24 factor scope is foreign to this own PRE")
+            cached_tangents = {row["dt_s"]: row["operator_sha256"] for row in read(saved.admission)["phases"]}
         for stride in (dt, dt // 2):
             budget()
             print(f"B24 preparing native factor {stride}", flush=True)
-            path = args.output / f"DT_{stride}"
-            with patch.object(factor_module, "solve_matrix", single_thread_matlab):
-                value = base.prepare_step(model, stride, path)
+            if cached_tangents:
+                value = engine.reopen_factor(model, stride, args.reuse_factors_from / f"DT_{stride}")
+                if matrix_digest(value["A"]) != cached_tangents[stride]:
+                    raise ValueError("A changed scenario must not change the reused exact B24 rock tangent")
+            else:
+                path = args.output / f"DT_{stride}"
+                with patch.object(factor_module, "solve_matrix", single_thread_matlab):
+                    value = base.prepare_step(model, stride, path)
             factors[stride] = TimedOperator(stride, matrix_digest(value["A"]), value)
             print(f"B24 prepared native factor {stride}", flush=True)
         solver = PhysicalForecastOperator(identity=identity, event_cursor=24, cohorts=(
@@ -263,6 +282,8 @@ def run_birth(args):
                       own_final_generation=cold.generation, manifest_sha256=cold.manifest_sha256,
                       native_field_count=len(cold.fields), alpha_end=float(cold.fields["B24_alpha_by_cohort"][0]),
                       own_time_error_m=whole_diff.tolist(), all_original_thresholds_unchanged=True,
+                      fill_fraction=args.fill_fraction,
+                      qualified_own_scenario="H1_IDEAL_ROUGH_NO_SLIP", not_observed_field_parameter=True,
                       detached_calendar_commit_only=True, archive_calendar_unchanged=True,
                       source_future_archive_opened=False)
         record(args.output / "B24_RESUME.json", report)
@@ -279,7 +300,11 @@ def run_birth(args):
 
 if __name__ == "__main__":
     import os
-    arguments = parser().parse_args()
+    from pathlib import Path
+    command = parser()
+    command.add_argument("--fill-fraction", type=float, default=.70)
+    command.add_argument("--reuse-factors-from", type=Path)
+    arguments = command.parse_args()
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
         os.environ[variable] = str(arguments.threads)
     run_birth(arguments)
