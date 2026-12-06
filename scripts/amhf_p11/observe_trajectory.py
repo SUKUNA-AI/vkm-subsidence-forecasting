@@ -146,6 +146,7 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
     c1, supports, indices, scales, binding = support_binding(p09, p10, raw_width)
     histories = {(kind, axis): [] for kind, by_axis in supports.items() for axis in by_axis}
     seen = []
+    b24_recipe = {}
 
     def append(state, previous):
         transition = state.admission["transition"]
@@ -161,6 +162,23 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
                     all(state.admission["fields"][key] == previous.admission["fields"][key]
                         for key in ("U", "D", "Q")),
                     "Unqualified event or changed field on alpha-zero B24 registration")
+            fields = state.fields
+            clear = fields["B24_roof_birth_z_m"] - fields["B24_floor_birth_z_m"]
+            require(np.all(clear > 0.), "B24 frozen PRE aperture is not positive")
+            fractions = fields["B24_planned_height_m"] / clear
+            fraction = float(np.median(fractions))
+            declared = registration.get("fill_fraction", fraction)
+            require(0. < fraction <= .70 + 1e-14 and
+                    np.allclose(fractions, declared, rtol=0., atol=1e-14) and
+                    np.isclose(np.sum(fields["B24_planned_mass_kg"]), registration["planned_model_mass_kg"],
+                               rtol=1e-14, atol=0.),
+                    "The stored B24 field does not reproduce the scenario's own fill fraction and planned mass")
+            b24_recipe.update(fill_fraction=float(declared), planned_mass_kg=registration["planned_model_mass_kg"],
+                              recipe_sha256=state.identity.recipe_sha256,
+                              source_pre_generation=registration["source_pre_generation"],
+                              source_pre_manifest=registration["source_pre_manifest"],
+                              policy_sha256=registration["source_original_policy_sha256"],
+                              static_sha256=registration["static_sha256"])
         else:
             require(transition in ("ORIGIN", "INTERVAL") and
                     (previous is None or state.identity == previous.identity),
@@ -232,7 +250,7 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
                 b24_ramp=None if birth is None else dict(
                     birth_generation=birth["alpha0_generation"], ramp_final_generation=birth["own_final_generation"],
                     duration_s=birth["actual_clock_s"]-calendar["archived_event_clock_s"],
-                    scenario=registration["scenario"]),
+                    scenario=registration["scenario"], **b24_recipe),
                 frontier_fields=len(frontier.fields), frontier_q_sha256=frontier.admission["fields"]["Q"],
                 support_binding=binding, generations=seen, supports=output)
 
@@ -275,10 +293,20 @@ def summary(product):
     return payload
 
 
-def compare_at_common_epochs(reference, candidate):
+def compare_at_common_epochs(reference, candidate, *, different_b24_scenarios=False):
     """Compare model increments on exact shared support, time and physical input scope."""
     for key in ("geometry", "exact_parent_p10_native_sha256", "physical_scenario_signature"):
         require(reference[key] == candidate[key], "Comparison requires the same own physical problem")
+    ref_b24, cand_b24 = (product.get("b24_ramp") for product in (reference, candidate))
+    if different_b24_scenarios:
+        require(ref_b24 is not None and cand_b24 is not None and all(ref_b24[key] == cand_b24[key] for key in (
+            "scenario", "duration_s", "static_sha256", "policy_sha256", "source_pre_generation", "source_pre_manifest",
+        )) and ref_b24["recipe_sha256"] != cand_b24["recipe_sha256"] and
+                abs(ref_b24["fill_fraction"] - cand_b24["fill_fraction"]) > 1e-14,
+                "A scenario contrast needs distinct B24 fill recipes on the same accepted PRE and policy")
+    elif ref_b24 is not None and cand_b24 is not None:
+        require(ref_b24["recipe_sha256"] == cand_b24["recipe_sha256"],
+                "Route comparisons require the same B24 recipe. Use the explicit scenario contrast")
     rows = []
     for kind in ("FIELD", "PL12"):
         reference_support = reference["supports"][kind]
@@ -290,7 +318,13 @@ def compare_at_common_epochs(reference, candidate):
             return {axis: {(e["clock_s"], e["transition"]): e for e in support[axis]["epochs"]} for axis in AXES}
 
         by_ref, by_cand = keyed(reference_support), keyed(candidate_support)
-        for key in sorted(by_ref["DOWN"].keys() & by_cand["DOWN"].keys()):
+        for key in by_ref["DOWN"]:
+            if key not in by_cand["DOWN"]:
+                continue
+            if different_b24_scenarios:
+                require(all(by_ref[a][key]["operator_digest"] == by_cand[a][key]["operator_digest"] and
+                            by_ref[a][key]["coverage_mask"] == by_cand[a][key]["coverage_mask"] for a in AXES),
+                        "A B24 fill contrast requires the same component operators and available rows")
             delta = np.column_stack([
                 np.asarray(by_cand[a][key]["physical_change_from_origin_m"], dtype=float) -
                 np.asarray(by_ref[a][key]["physical_change_from_origin_m"], dtype=float) for a in AXES
@@ -300,9 +334,13 @@ def compare_at_common_epochs(reference, candidate):
                 val = delta[common]
                 rows.append(dict(support=kind, clock_s=key[0], transition=key[1], common_points=int(common.sum()),
                                  max_abs_down_m=float(np.max(np.abs(val[:, 2]))),
+                                 mean_down_m=float(np.mean(val[:, 2])),
                                  rms_down_m=float(np.sqrt(np.mean(val[:, 2]**2))),
+                                 shape_rms_down_m=float(np.std(val[:, 2])),
                                  max_horizontal_m=float(np.max(np.linalg.norm(val[:, :2], axis=1)))))
-    return dict(scope="MODEL_ONLY_SAME_PHYSICAL_PROBLEM_EXACT_SHARED_CLOCKS",
+    scope = ("MODEL_ONLY_DIFFERENT_B24_FILL_FRACTIONS_EXACT_SHARED_CLOCKS" if different_b24_scenarios else
+             "MODEL_ONLY_SAME_PHYSICAL_PROBLEM_EXACT_SHARED_CLOCKS")
+    return dict(scope=scope, delta="candidate_minus_reference", reference_b24=ref_b24, candidate_b24=cand_b24,
                 reference_frontier_s=reference["achieved_clock_s"], candidate_frontier_s=candidate["achieved_clock_s"],
                 rows=rows)
 
@@ -381,7 +419,9 @@ def main():
     cli.add_argument("--horizon", type=int, required=True, help="Requested exact model clock in seconds")
     cli.add_argument("--plot", action="store_true")
     cli.add_argument("--parquet", action="store_true")
-    cli.add_argument("--reference", type=Path, help="Compare against a model-only trace on exact shared epochs")
+    comparison_input = cli.add_mutually_exclusive_group()
+    comparison_input.add_argument("--reference", type=Path, help="Compare identical scenarios on exact shared epochs")
+    comparison_input.add_argument("--scenario-reference", type=Path, help="Contrast different B24 fill fractions")
     args = cli.parse_args()
     product = observe(args.p09, args.p10, args.p11, args.horizon, pre_b24=args.pre_b24, b24=args.b24)
     args.out.mkdir(parents=True, exist_ok=False)
@@ -394,10 +434,12 @@ def main():
         rows = args.out / "P11_SURFACE_MODEL_ONLY.parquet"
         receipt["parquet_rows"] = export_parquet(product, rows)
         receipt["parquet_sha256"] = digest(rows)
-    if args.reference:
+    reference = args.scenario_reference or args.reference
+    if reference:
         compared = args.out / "P11_SURFACE_COMPARISON.json"
-        comparison = compare_at_common_epochs(read(args.reference), product)
-        comparison["reference_sha256"] = digest(args.reference)
+        comparison = compare_at_common_epochs(read(reference), product,
+                                              different_b24_scenarios=args.scenario_reference is not None)
+        comparison["reference_sha256"] = digest(reference)
         compared.write_text(json.dumps(comparison, ensure_ascii=False, allow_nan=False, indent=2)+"\n",
                             encoding="utf-8")
         receipt["comparison_sha256"] = digest(compared)
