@@ -29,6 +29,8 @@ def test_whitened_residual_preserves_sign_scale_and_zero():
     assert amplitude[4] == 0.
     with pytest.raises(ValueError, match="outside FP64 precision"):
         normalize_residual(np.array([[np.nextafter(0., 1.)]]), np.array([0.25]))
+    with pytest.raises(ValueError, match="outside FP64 precision"):
+        normalize_residual(np.array([[1e300, 1e-100]]), np.ones(2))
 
 
 def _carrier(model, case, frame, capability, binding=None):
@@ -78,6 +80,8 @@ def test_actual_graph_normalized_candidate_and_deterministic_reference(monkeypat
         load_schema_checkpoint(residual_model, {"schema": physical_pse_schema().manifest()})
 
     base, residual = case.mechanics.complement_rhs(rhs)
+    with pytest.raises(ValueError, match="must be real"):
+        resident.pack([frame], [residual.astype(complex)])
     scale = np.array([1e-120, 1., 1e100])
     packed = resident.pack([frame] * 4, np.vstack((scale[:, None] * residual, np.zeros_like(rhs))))
     assert packed.effort.dtype == torch.float32 and packed.residual_amplitude.dtype == torch.float64

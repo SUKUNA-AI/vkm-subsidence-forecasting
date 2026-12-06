@@ -17,13 +17,16 @@ def normalize_residual(covector, inverse_stiffness_root):
     if not np.isfinite(whitened).all() or np.any((covector != 0.) & (whitened == 0.)):
         raise ValueError("Galerkin residual whitening is outside FP64 precision")
     peak = np.max(np.abs(whitened), axis=1)
-    scaled = whitened / np.where(peak > 0., peak, 1.)[:, None]
-    norm = np.linalg.norm(scaled, axis=1)
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
+        scaled = whitened / np.where(peak > 0., peak, 1.)[:, None]
+        norm = np.linalg.norm(scaled, axis=1)
         amplitude = peak * norm
+        direction = scaled / np.where(norm > 0., norm, 1.)[:, None]
     if not np.isfinite(amplitude).all():
         raise ValueError("Galerkin residual amplitude is outside FP64 precision")
-    return scaled / np.where(norm > 0., norm, 1.)[:, None], amplitude
+    if np.any((whitened != 0.) & (direction == 0.)):
+        raise ValueError("Normalized Galerkin residual is outside FP64 precision")
+    return direction, amplitude
 
 
 class PackedBlockMechanics:

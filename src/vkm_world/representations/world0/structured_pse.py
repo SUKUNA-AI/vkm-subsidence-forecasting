@@ -284,6 +284,8 @@ class ResidentPSECarrier:
         if self._owners is None:
             self._owners = tuple(torch.tensor(frames[0].physical.rows[s.name].owners, device=self.device)
                                  for s in self.schema.specs)
+        if self.schema.residual_scaled and np.iscomplexobj(complement_rhs):
+            raise ValueError("Remaining RHS must be real")
         r_c = np.asarray(complement_rhs, dtype=np.float64)
         decoder = self.binding.decoder
         if r_c.shape != (len(frames), decoder.matrix.shape[0]) or not np.isfinite(r_c).all():
