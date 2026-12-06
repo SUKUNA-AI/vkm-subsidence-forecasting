@@ -70,7 +70,7 @@ class PhysicalDecoder:
     energy-dual directions, and Z.T(A d - r) is checked on the combined proposal.
     """
 
-    def __init__(self, matrix, operator_sha256, layout, lift, protected):
+    def __init__(self, matrix, operator_sha256, layout, lift, protected, *, equilibrate_protected=False):
         self.matrix = sparse_map(canonical(matrix))
         if matrix_fingerprint(self.matrix) != operator_sha256:
             raise ValueError("Decoder is not bound to the exact original correction operator")
@@ -85,6 +85,13 @@ class PhysicalDecoder:
             raise ValueError("Nonempty protected modes must use the original constrained carrier")
         self._check_local_rank()
         self.protected_action = sparse_map(self.matrix @ self.protected)
+        if equilibrate_protected:
+            energy = np.asarray(self.protected.multiply(self.protected_action).sum(axis=0)).ravel()
+            if not np.isfinite(energy).all() or np.any(energy <= 0.):
+                raise ValueError("An exact protected mode has no positive, finite energy")
+            normalizer = 1. / np.sqrt(energy)
+            self.protected = sparse_map(self.protected.multiply(normalizer))
+            self.protected_action = sparse_map(self.protected_action.multiply(normalizer))
         gram = (self.protected.T @ self.protected_action).toarray()
         defect = np.linalg.norm(gram - gram.T, ord=np.inf)
         scale = np.linalg.norm(gram, ord=np.inf)

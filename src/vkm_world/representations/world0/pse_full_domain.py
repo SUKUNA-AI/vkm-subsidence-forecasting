@@ -116,7 +116,7 @@ def build_full_domain(matrix, raw_addresses, *, protected, coordinate_scale=None
     ids = tuple(f"{carrier_id}:block:{int(address[i])}" for i in order[ptr[:-1]])
     layout = FiberLayout(ids, ptr, ptr)
     lift = sparse.csr_matrix((1. / scale[order], (order, np.arange(n))), shape=(n, n))
-    decoder = PhysicalDecoder(a, matrix_fingerprint(a), layout, lift, protected)
+    decoder = PhysicalDecoder(a, matrix_fingerprint(a), layout, lift, protected, equilibrate_protected=True)
     blocks = PackedBlockMechanics(decoder, coarse_rank=coarse_rank, overlap_limit=overlap_limit)
     trace = sparse.csr_matrix((scale[order], (np.arange(n), order)), shape=(n, n))
     owned_addresses = address[order]

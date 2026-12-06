@@ -82,6 +82,20 @@ def test_work_consistent_sparse_overlap_and_deterministic_local_action(case):
         assert np.all(zones[rows]) or np.all(~zones[rows])
 
 
+def test_full_domain_preserves_independent_ill_scaled_protected_modes():
+    n = 48
+    scale = np.geomspace(1e-8, 1e8, n)
+    matrix = sparse.diags(scale) @ _chain(n) @ sparse.diags(scale)
+    basis = sparse.csr_matrix((np.ones(2), ([0, n-1], [0, 1])), shape=(n, 2))
+    carrier = build_full_domain(matrix, np.arange(n), protected=basis, partition_size=6)
+    decoder = carrier.binding.decoder
+    assert (decoder.protected != 0).astype(int).toarray().tolist() == basis.toarray().tolist()
+    np.testing.assert_allclose((decoder.protected.T @ decoder.protected_action).diagonal(), [1., 1.], atol=1e-15)
+    rhs = np.r_[1e-7, np.zeros(n-2), 1e7]
+    correction = decoder.components(rhs, np.zeros(n))
+    np.testing.assert_allclose(basis.T @ (matrix @ correction.value), basis.T @ rhs, atol=1e-13, rtol=1e-15)
+
+
 def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(case):
     pytest.importorskip("physicsnemo")
     import torch
