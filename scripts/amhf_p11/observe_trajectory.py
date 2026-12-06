@@ -133,7 +133,7 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
         require(birth is not None, "A continuation beyond B24 needs the actual ramp admission")
         post_interval = read(p11 / "PHYSICAL_B25_PRE_RESUME.json")
         require(post_interval["calendar_written"] is False and post_interval["future_physical_archive_opened"] is False
-                and post_interval["source_clock_s"] == birth["actual_clock_s"],
+                and post_interval["source_clock_s"] >= birth["actual_clock_s"],
                 "Continuation receipt does not bind the admitted B24 ramp")
     prior = current_runtime(p10 / "accepted").current()
     original_path = p10 / "accepted" / prior.generation / "state.npz"
@@ -221,6 +221,16 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
         reached, reason = "B24_RAMP_FINAL", "NO_ACCEPTED_B25_CONTINUATION_IN_SOURCE"
         native_requested = birth["actual_clock_s"]
     if post_interval is not None:
+        steps = post_interval["accepted_steps"]
+        invocation_parent = steps[0]["parent_generation"] if steps else post_interval["final_generation"]
+        source = endpoints.get(invocation_parent)
+        require(source is not None and source["clock_s"] == post_interval["source_clock_s"] and
+                source["event_cursor"] == birth["event_cursor"] and
+                len(steps) < len(seen) and all(
+                    all(receipt[key] == row[key] for key in (
+                        "generation", "parent_generation", "manifest_sha256", "clock_s", "event_cursor"))
+                    for receipt, row in zip(steps, seen[-len(steps):] if steps else (), strict=True)),
+                "The resumed B25 PRE invocation does not match the admitted suffix")
         expected = (post_interval["final_generation"], post_interval["manifest_sha256"],
                     post_interval["final_clock_s"], post_interval["event_cursor"])
         reached = "B25_PRE" if frontier.clock_s == post_interval["next_calendar_s"] else "B24_INTERVAL"
@@ -243,6 +253,7 @@ def observe(p09, p10, p11, horizon, *, pre_b24=None, b24=None):
                 geometry=c1, field_observations_opened=False, score_status="NOT_RUN",
                 accepted_scope=reached, native_requested_clock_s=native_requested,
                 requested_clock_s=horizon, achieved_clock_s=frontier.clock_s, stop_reason=reason,
+                invocation_origin_clock_s=origin.clock_s if post_interval is None else post_interval["source_clock_s"],
                 event_cursor=frontier.event_cursor, exact_parent_p10_generation=prior.generation,
                 exact_parent_p10_native_sha256=initial["original_p10_native_sha256"],
                 physical_scenario_signature=initial["scenario_signature"],
