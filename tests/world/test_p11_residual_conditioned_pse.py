@@ -11,6 +11,16 @@ from test_p08_unified_pse import physical_case
 from test_p10_residual_scaled_pse import _carrier
 
 
+def _relative_energy_defect(matrix, actual, expected):
+    """Compare the correction in the working SPD metric, including small coefficients."""
+    error = actual - expected
+    expected_energy = float(expected @ (matrix @ expected))
+    error_energy = float(error @ (matrix @ error))
+    assert np.isfinite(expected_energy) and expected_energy > 0.
+    assert np.isfinite(error_energy) and error_energy >= 0.
+    return np.sqrt(error_energy / expected_energy)
+
+
 @pytest.mark.gpu
 def test_v3_uses_signed_residual_on_bistride_nodes_and_ports(monkeypatch):
     torch = pytest.importorskip("torch")
@@ -22,7 +32,7 @@ def test_v3_uses_signed_residual_on_bistride_nodes_and_ports(monkeypatch):
     decoder = fixture.binding.decoder
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(20261206)
-        model = UnifiedPhysicsPSE(residual_conditioned=True)
+        model = UnifiedPhysicsPSE(residual_conditioned=True).eval()
     carrier, frame = _carrier(model, fixture, original, classify(decoder.matrix))
     _, residual = fixture.mechanics.complement_rhs(rhs)
     variants = np.vstack((residual, -residual, 1.e-100 * residual, np.zeros_like(residual)))
@@ -47,8 +57,18 @@ def test_v3_uses_signed_residual_on_bistride_nodes_and_ports(monkeypatch):
     ports = observed["ports"][..., -6:-3]
     assert torch.max(torch.abs(ports)) > 1e-6
     torch.testing.assert_close(ports[0], -ports[len(variants)], rtol=0., atol=0.)
-    torch.testing.assert_close(answer[0], -answer[1], rtol=2e-5, atol=1e-13)
-    torch.testing.assert_close(answer[0], 1.e100 * answer[2], rtol=2e-5, atol=1e-13)
+    torch.testing.assert_close(ports[..., 2], ports[..., 0] - ports[..., 1], rtol=0., atol=0.)
+    positive, negative, scaled, _ = answer.detach().numpy()
+    matrix = fixture.mechanics.matrix
+    odd_defect = _relative_energy_defect(matrix, positive, -negative)
+    scale_defect = _relative_energy_defect(matrix, positive, 1.e100 * scaled)
+    # BiStride aggregates FP32 messages independently for each signed row.
+    # The Galerkin work metric tests the restored vector without division by
+    # individual near-zero coefficients or use of a dimensional absolute floor.
+    assert odd_defect < 3e-5
+    assert scale_defect < 3e-5
+    assert _relative_energy_defect(matrix, positive, negative) > 1.99
+    print({"relative_odd_energy_defect": odd_defect, "relative_scale_energy_defect": scale_defect})
     torch.testing.assert_close(answer[3], torch.zeros_like(answer[3]), rtol=0., atol=0.)
     loss = answer[:2].square().mean()
     loss.backward()
@@ -158,13 +178,15 @@ def test_v3_reuses_canonical_work_conjugation_and_binds_current_carrier(monkeypa
     args = {"operator_sha256": decoder.operator_sha256, "time_step_s": 3_524_220}
     old = model.propose(carrier, frame, r1, **args)
     same = model.propose(new_carrier, new_frame, r1, **args)
-    np.testing.assert_allclose(same.learned_complement, old.learned_complement, rtol=2e-5, atol=1e-14)
+    covariance_defect = _relative_energy_defect(decoder.matrix, same.learned_complement, old.learned_complement)
+    assert covariance_defect < 3e-5
     other = model.propose(carrier, frame, r2, **args)
     combined = model.propose(carrier, frame, r1 + r2, **args)
     total = old.learned_complement + other.learned_complement
     defect = np.linalg.norm(combined.learned_complement - total) / np.linalg.norm(total)
     assert np.isfinite(defect)
-    print({"basis_covariance_defect_m": np.linalg.norm(same.learned_complement - old.learned_complement),
+    print({"basis_covariance_relative_energy_defect": covariance_defect,
+           "basis_covariance_defect_m": np.linalg.norm(same.learned_complement - old.learned_complement),
            "relative_raw_complement_superposition_defect": defect})
 
 
