@@ -8,16 +8,20 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import random
 import sys
 from time import monotonic, perf_counter
+from types import SimpleNamespace
 
 import numpy as np
-from scipy import linalg
+from scipy import linalg, sparse
 import torch
 
 _SCRIPTS = Path(__file__).resolve().parent
-sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parent / "amhf_p08")]
+sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12")]
 from pse_elastic_fixture import DT_S, make_elastic_case
+from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
+                          capture_rng, epoch_schedule, restore_rng, write_checkpoint)
 
 from vkm_world.representations.world0.global_mechanics import GlobalAction
 from vkm_world.representations.world0.solver_capability import CholeskyBinding, classify, matrix_fingerprint
@@ -67,10 +71,13 @@ def register(scale, *, independent_round=0, architecture="v3"):
                                   contrast=CONTRASTS[(i + 2 * family_index + role_index) % len(CONTRASTS)],
                                   seed=seed, samples=list(range(seed + 1, seed + 1 + counts[-1]))))
         split[role] = group
-    model = MODEL if architecture == "v3" else {
-        "width": MODEL["width"], "levels": MODEL["levels"], "processor_size": MODEL["processor_size"],
-        "residual_scaled": True,
-    }
+    if architecture == "v4":
+        model = {**MODEL, "full_domain": True}
+    elif architecture == "v2":
+        model = {"width": MODEL["width"], "levels": MODEL["levels"], "processor_size": MODEL["processor_size"],
+                 "residual_scaled": True}
+    else:
+        model = MODEL
     result = dict(schema="amhf.p11.training/1", scope="CONSTRAINED_3D_MANUFACTURED_TET_ELASTIC_MAXWELL",
                 scale=scale, seed=261211, dt_s=DT_S, sources=split, model=model,
                 normalization="FP64 remaining RHS, stiffness-whitened graph direction, per-RHS amplitudes",
@@ -109,8 +116,9 @@ def source_sample(fixture, seed, index):
 
 def fixed_pcg(a, rhs, start, invdiag, steps, rtol=0.):
     """Matched batched diagonal CG with a frozen initial vector per system."""
+    action_a = a if callable(a) else lambda values: values @ a
     x = start.clone()
-    residual = rhs - x @ a
+    residual = rhs - action_a(x)
     p = residual * invdiag
     inner = (residual * p).sum(dim=1)
     iterations = torch.zeros(rhs.shape[0], dtype=torch.int64, device=rhs.device)
@@ -121,7 +129,7 @@ def fixed_pcg(a, rhs, start, invdiag, steps, rtol=0.):
             active = active & (residual.square().sum(dim=1) > limit)
             if not active.any().item():
                 break
-        action = p @ a
+        action = action_a(p)
         curvature = (p * action).sum(dim=1)
         active = active & (curvature > 0.)
         alpha = torch.where(active, inner / torch.where(active, curvature, 1.), 0.)
@@ -136,7 +144,7 @@ def fixed_pcg(a, rhs, start, invdiag, steps, rtol=0.):
         if limit is not None and (iteration + 1) % 20 == 0:
             # Only a suspected false convergence needs a residual replacement.
             apparent = residual.square().sum(dim=1) <= limit
-            actual = rhs - x @ a
+            actual = rhs - action_a(x)
             replace_rows = apparent & (actual.square().sum(dim=1) > limit)
             residual = torch.where(replace_rows[:,None], actual, residual)
             replacement = residual * invdiag
@@ -146,7 +154,7 @@ def fixed_pcg(a, rhs, start, invdiag, steps, rtol=0.):
 
 
 class PhysicalBatch:
-    def __init__(self, source, model, device, plan, *, train):
+    def __init__(self, source, model, device, plan, *, train, sparse_mode=False):
         started = perf_counter()
         is_native = "native_case" in source
         if is_native:
@@ -230,8 +238,7 @@ class PhysicalBatch:
         self.n = len(rhs)
         self.device = device
         tensor = lambda value: torch.as_tensor(np.array(value, copy=True), dtype=torch.float64, device=device)
-        self.a, self.base, self.rhs, self.target, self.protected, self.projector = map(
-            tensor, (matrix, base, rhs, target, protected, projector))
+        self.base, self.rhs, self.target = map(tensor, (base, rhs, target))
         self.invdiag = tensor(1. / np.diag(matrix))
         self.inv_root = self.invdiag.sqrt()
         self.objective = plan["loss"]
@@ -240,6 +247,14 @@ class PhysicalBatch:
                                       (xyz[:, 2] >= np.quantile(xyz[:, 2], .80))), device=device)
         trace = fixture.binding.ports.trace
         self.interface_weight = tensor(np.asarray(trace.power(2).sum(axis=0)).ravel())
+        self.sparse_objective = None
+        if sparse_mode:
+            self.sparse_objective = SparseObjective(
+                decoder, device=device, goal_indices=self.goals, port_weights=self.interface_weight, weights=self.objective)
+            self.a = self.sparse_objective.operator
+            self.scope["device_operator_storage"] = "CSR_FP64"
+        else:
+            self.a, self.protected, self.projector = map(tensor, (matrix, protected, projector))
         self.jacobi = self.base + tensor((remaining @ lift / fixture.mechanics.diagonal) @ projector.T)
         self.cofactor = cholesky if not train else None
         self.equilibration = equilibration
@@ -261,10 +276,17 @@ class PhysicalBatch:
     def result(self, model, indices):
         carrier, context = self.prepared(model)
         coords = model(carrier, context.select(indices)).double()
-        return self.base[indices] + coords @ self.projector.T
+        return self.base[indices] + self.correction(coords)
+
+    def correction(self, coefficients):
+        if self.sparse_objective is not None:
+            return self.sparse_objective.correction(coefficients)
+        return coefficients @ self.projector.T
 
     def errors(self, value, indices):
         r, t = self.rhs[indices], self.target[indices]
+        if self.sparse_objective is not None:
+            return self.sparse_objective.errors(value, r, t)
         error = value - t
         residual = value @ self.a.T - r
         return dict(
@@ -288,8 +310,9 @@ class PhysicalBatch:
 
     def safeguarded(self, value):
         update = value - self.base
-        magnitude = ((update @ self.a) * update).sum(1)
-        work = (update * (self.rhs - self.base @ self.a)).sum(1)
+        action = self.a if callable(self.a) else lambda row: row @ self.a
+        magnitude = (action(update) * update).sum(1)
+        work = (update * (self.rhs - action(self.base))).sum(1)
         useful = (work > 0.) & (magnitude > 0.)
         factor = torch.where(useful, work / torch.where(useful, magnitude, 1.), 0.)
         return self.base + factor[:, None] * update
@@ -322,7 +345,7 @@ class PhysicalBatch:
             data = carrier.pack((frame,)*len(residuals), residuals, time_step_s=self.scope["dt_s"])
         else:
             data = carrier.pack((frame,)*len(residuals), residuals)
-        a, neg, scaled, b, joint, zero = model(carrier, data).double() @ self.projector.T
+        a, neg, scaled, b, joint, zero = self.correction(model(carrier, data).double())
         positive = a.norm().clamp_min(1e-100)
         return dict(zero_abs=float(zero.norm().item()), odd_relative=float(((a+neg).norm()/positive).item()),
                     homogeneity_relative=float(((scaled-scale*a).norm()/(abs(scale)*positive)).item()),
@@ -342,15 +365,25 @@ def stats(values):
 
 
 def summarize(per_operator):
-    return {method: {name: stats([row[method][name] for row in per_operator]) for name in METRICS}
+    return {method: {name: stats([row[method][name] for row in per_operator])
+                     for name in METRICS if all(name in row[method] for row in per_operator)}
             for method in per_operator[0]}
 
 
 @torch.no_grad()
-def evaluate(batches, model, batch_size, *, solve_iterations=False, comparisons=None):
+def evaluate(batches, model, batch_size, *, solve_iterations=False, comparisons=None, per_operator=None):
     results, timings, qualification = [], [], []
     model.eval()
     for batch in batches:
+        if isinstance(batch, NativeSparseBatch):
+            if comparisons:
+                raise ValueError("Whole-domain comparisons need separately bound sparse models")
+            row, runtime = evaluate_sparse(batch, model, batch_size, per_operator, solve_iterations)
+            results.append(row)
+            timings.append(runtime)
+            qualification.append({method: {name: stats([sample]) for name, sample in values.items()}
+                                  for method, values in row.items()})
+            continue
         all_ids = torch.arange(batch.n, device=batch.device)
         prepared_at = sync_time(batch.device)
         batch.prepared(model)
@@ -394,22 +427,118 @@ def evaluate(batches, model, batch_size, *, solve_iterations=False, comparisons=
     return summarize(results), timings, qualification
 
 
-def build_groups(plan, model, device, roles, native_sources=()):
-    groups = {name: [PhysicalBatch(source, model, device, plan, train=(name == "train"))
-                     for source in [*plan["sources"][name], *(native_sources if name == "train" else ())]]
-              for name in roles}
-    fingerprints = [batch.scope["operator_sha256"] for group in groups.values() for batch in group]
-    if len(set(fingerprints)) != len(fingerprints):
-        raise ValueError("Duplicate operators crossed a frozen training split")
+def evaluate_sparse(batch, model, batch_size, limit, solve_iterations):
+    results = {}
+    start = sync_time(batch.device)
+    count = batch.n if limit is None else min(limit, batch.n)
+    if count < 1:
+        raise ValueError("Sparse evaluation requires at least one frozen task")
+    for sub in torch.arange(count).split(batch_size):
+        prediction, target, rhs, base, residual, physics = batch.trial(model, sub)
+        symmetric = lambda value: .5 * (physics.operator(value) + physics.operator.transpose(value))
+        update = prediction - base
+        energy = (physics.operator(update) * update).sum(1)
+        work = (residual * update).sum(1)
+        positive = (energy > 0.) & (work > 0.)
+        alpha = torch.where(positive, work / torch.where(positive, energy, 1.), 0.)
+        guarded = base + alpha[:, None] * update
+        diag = physics.lift_action.transpose(residual) / torch.as_tensor(
+            batch.workset(model)[0].blocks.diagonal.copy(), device=batch.device)
+        jacobi = base + physics.correction(diag)
+        pcg4, _ = fixed_pcg(symmetric, rhs, base, physics.invdiag, 4)
+        arms = dict(coarse_protected=base, projected_jacobi=jacobi,
+                    pcg4=pcg4, learned_raw=prediction, learned_guarded=guarded)
+        if solve_iterations:
+            cold, _ = fixed_pcg(symmetric, rhs, base, physics.invdiag, 512, 1e-10)
+            warm, _ = fixed_pcg(symmetric, rhs, guarded, physics.invdiag, 512, 1e-10)
+            arms.update(direct=target, pcg_original=cold, learned_warm_pcg_original=warm)
+        for label, value in arms.items():
+            trial = physics.errors(value, rhs, target)
+            if not all(torch.isfinite(error).all() for error in trial.values()):
+                raise NonfiniteTraining("Sparse numerical evaluation produced a nonfinite metric")
+            metrics = results.setdefault(label, {})
+            for key, error in trial.items():
+                if batch.scope["metrics_supported"].get(key, True):
+                    metrics.setdefault(key, []).append(error.sqrt().cpu().numpy())
+    elapsed = sync_time(batch.device) - start
+    flattened = {label: {key: np.concatenate(rows) for key, rows in metrics.items()} for label, metrics in results.items()}
+    return flattened, dict(carrier=batch.scope["carrier"], scope=batch.scope, rhs_count=count,
+                           numerical_assessment_s=elapsed, joint_benchmark_breakdown=False,
+                           cache_reservations_bytes=batch.cache.reserved_bytes, cache_evictions=batch.cache.evictions)
+
+
+def _manufactured_family(source, plan):
+    fixture = make_elastic_case(source)
+    decoder = fixture.binding.decoder
+    xyz = fixture.vertices[fixture.free // 3]
+    top = np.flatnonzero((fixture.free % 3 == 2) & (xyz[:, 2] >= np.quantile(xyz[:, 2], .80)))
+    goals = sparse.csr_matrix((np.ones(len(top)), (np.arange(len(top)), top)), shape=(len(top), len(xyz)))
+    frame = fixture.sample(source["samples"][0])[0]
+    u, q = np.zeros(len(xyz)), np.zeros(len(xyz))
+    u[fixture.raw_owned] = frame.physical.rows["local_U"].source.values
+    q[fixture.q_rows] = frame.physical.rows["local_Q"].source.values
+    matrix = decoder.matrix.toarray()
+    lower = linalg.cholesky((matrix + matrix.T) * 0.5, lower=True, check_finite=False)
+    witness = CholeskyBinding(matrix_fingerprint(decoder.matrix), sha256(lower.tobytes()).hexdigest(),
+        matrix_fingerprint(decoder.matrix), sha256(repr(source).encode()).hexdigest(), plan["dt_s"], matrix.shape,
+        float(np.min(lower.diagonal()**2) / np.max(matrix.diagonal())),
+        float(np.linalg.norm(lower @ lower.T - matrix, ord=np.inf) / np.linalg.norm(matrix, ord=np.inf)), 5e-14)
+
+    def sample(index):
+        _, rhs, _ = source_sample(fixture, source["samples"][index], index)
+        rhs = rhs * AMPLITUDES[index % len(AMPLITUDES)]
+        return rhs, linalg.cho_solve((lower, True), rhs, check_finite=False)
+
+    return SimpleNamespace(matrix=decoder.matrix, raw_addresses=fixture.free, coordinate_scale=np.ones(len(xyz)),
+        xyz=xyz, U=u, Q=q, dt_s=plan["dt_s"], task_count=len(source["samples"]),
+        protected=decoder.protected, goals=goals, sample=sample,
+        capability=classify(decoder.matrix, cholesky=witness, dt_s=plan["dt_s"]),
+        carrier_id=source["carrier"], manufactured=True, scope="MANUFACTURED_FULL_DOMAIN")
+
+
+def _native_families(path, split):
+    if path is None:
+        return []
+    from native_bank import load_family
+
+    families = load_family(path, split)
+    if families is None:
+        return []
+    return list(families) if isinstance(families, (list, tuple)) else [families]
+
+
+def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
+    if plan["model"].get("full_domain"):
+        if native_sources:
+            raise ValueError("Full-domain weights need the P12 whole-domain bank, separate from principal teachers")
+        cache = ResidentCache(args.cache_bytes)
+        groups = {}
+        for name in roles:
+            exact = _native_families(args.bank, name)
+            if args.bank and name != "dev" and not exact:
+                raise ValueError(f"The full-domain bank declares no {name} family")
+            if not exact:
+                exact = [_manufactured_family(source, plan) for source in plan["sources"][name]]
+            groups[name] = [
+                NativeSparseBatch(family, model, device, plan, cache, partition_size=(
+                    min(args.partition_size, max(1, family.matrix.shape[0] // 8))
+                    if getattr(family, "manufactured", False) else args.partition_size))
+                for family in exact
+            ]
+    else:
+        if getattr(args, "bank", None):
+            raise ValueError("A P12 whole-domain bank requires a v4 plan")
+        groups = {name: [PhysicalBatch(source, model, device, plan, train=(name == "train"),
+                                       sparse_mode=getattr(args, "sparse", False))
+                         for source in [*plan["sources"][name], *(native_sources if name == "train" else ())]]
+                  for name in roles}
+    prior = set()
+    for group in groups.values():
+        fingerprints = {batch.scope["operator_sha256"] for batch in group}
+        if fingerprints.intersection(prior):
+            raise ValueError("Duplicate operators crossed a frozen training split")
+        prior.update(fingerprints)
     return groups
-
-
-def save_checkpoint(path, model, optimizer, plan_sha, epoch, best, native_sha=None):
-    pending = path.with_suffix(".tmp")
-    torch.save(dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
-                    optimizer=optimizer.state_dict(), epoch=epoch, plan_sha256=plan_sha,
-                    best=best, native_bank_sha256=native_sha), pending)
-    pending.replace(path)
 
 
 def stop_requested():
@@ -426,8 +555,9 @@ def stop_requested():
 def device_check(name):
     device = torch.device(name)
     if device.type == "cuda":
-        if os.environ.get("P11_CUDA_LEASE") != "ACTIVE" or torch.cuda.get_device_capability(0) != (12, 0):
-            raise ValueError("GPU mode requires the P11 host lease on the qualified SM120 board")
+        leased = any(os.environ.get(key) == "ACTIVE" for key in ("P11_CUDA_LEASE", "P12_CUDA_LEASE"))
+        if not leased or torch.cuda.get_device_capability(device) != (12, 0):
+            raise ValueError("GPU mode requires the host lease on the qualified SM120 board")
         torch.cuda.reset_peak_memory_stats(device)
     return device
 
@@ -435,6 +565,17 @@ def device_check(name):
 def peaks(device):
     return dict(allocated_bytes=torch.cuda.max_memory_allocated(device),
                 reserved_bytes=torch.cuda.max_memory_reserved(device)) if device.type == "cuda" else {}
+
+
+def check_bank(args):
+    if args.bank is None:
+        if args.bank_sha256 is not None:
+            raise ValueError("An input bank digest requires --bank")
+        return None
+    bank_sha = digest(args.bank)
+    if bank_sha != args.bank_sha256:
+        raise ValueError("Whole-domain training or evaluation requires the exact separately pinned bank digest")
+    return bank_sha
 
 
 def train(args, plan, model, device):
@@ -454,83 +595,167 @@ def train(args, plan, model, device):
                 or native["training_only"] is not True or native["no_B23_or_future_physical_or_field_data"] is not True):
             raise ValueError("An exact eligible native-derived training bank is required")
         native_sources = native["sources"]
-    data = build_groups(plan, model, device, ("train", "dev"), native_sources)
-    dev = data["dev"]
+    bank_sha = check_bank(args)
+    data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
+    scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.schedule_steps)
+                 if args.schedule_steps else torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.))
+    run_config = dict(batch_size=args.batch_size, accumulation=args.accumulation, learning_rate=args.learning_rate,
+                      device=str(device), sparse=args.sparse, partition_size=args.partition_size,
+                      evaluation_cap=args.eval_per_operator, schedule_steps=args.schedule_steps,
+                      validate_every=args.validate_every, bank_sha256=bank_sha)
     result_path = out / "TRAINING.json"
-    first_epoch, best = 0, float("inf")
+    last_path = out / "last.pt"
+    selected_path = out / "selected.pt"
+    best = float("inf")
+    completed_epoch = 0
+    sizes = [group.n for group in data["train"]]
+
+    def cursor_at(epoch, steps):
+        order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation)
+        return dict(epoch=epoch, next_update=0, completed_steps=steps, loss_sum=0., loss_count=0,
+                    sampler_order=order, sampler_state=sampler)
+
+    cursor = cursor_at(1, 0)
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=True)
-        if (checkpoint["signature"] != model.signature or checkpoint["plan_sha256"] != plan_hash or
-                checkpoint.get("native_bank_sha256") != native_sha):
+        if args.resume.resolve() != last_path.resolve():
+            raise ValueError("Continue from last.pt in its existing run directory")
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if (checkpoint["signature"] != model.signature or checkpoint["schema"] != model.schema.manifest()
+                or checkpoint["plan_sha256"] != plan_hash or checkpoint.get("native_bank_sha256") != native_sha):
             raise ValueError("Resume checkpoint changed model configuration or data")
+        if checkpoint.get("run_config") != run_config:
+            raise ValueError("Exact restart requires a step checkpoint and identical optimizer, data and graph configuration")
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
-        first_epoch, best = checkpoint["epoch"], checkpoint["best"]
-        report = json.loads(result_path.read_bytes())
+        scheduler.load_state_dict(checkpoint["scheduler"])
+        completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
+        cursor = checkpoint["cursor"]
+        if cursor["epoch"] != completed_epoch + 1:
+            raise ValueError("Checkpoint sampler loop and committed epoch disagree")
+        expected = cursor_at(cursor["epoch"], cursor["completed_steps"])
+        if any(cursor[key] != expected[key] for key in ("sampler_order", "sampler_state")):
+            raise ValueError("The checkpoint sampler does not match the operator task population")
+        if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
+            raise ValueError("Checkpoint optimizer cursor is outside the sampler")
+        report = checkpoint["report"]
+        restore_rng(checkpoint["rng"], device)
     else:
         if args.initial_checkpoint:
-            pinned = torch.load(args.initial_checkpoint, map_location=device, weights_only=True)
+            pinned = torch.load(args.initial_checkpoint, map_location="cpu", weights_only=True)
             if pinned["signature"] != model.signature or pinned["schema"] != model.schema.manifest():
                 raise ValueError("Starting weights differ from the requested physical structure")
             model.load_state_dict(pinned["model"])
-        initial, _, _ = evaluate(dev, model, args.batch_size)
         report = dict(status="RUNNING", plan_sha256=plan_hash, requested_epochs=args.epochs,
                       parameters=sum(p.numel() for p in model.parameters()), device=str(device),
-                      torch_version=torch.__version__, torch_cuda=torch.version.cuda,
-                      native_bank_sha256=native_sha,
+                      torch_version=str(torch.__version__), torch_cuda=torch.version.cuda,
+                      native_bank_sha256=native_sha, full_domain_bank_sha256=bank_sha, run_config=run_config,
                       initial_checkpoint_sha256=digest(args.initial_checkpoint) if args.initial_checkpoint else None,
-                      scopes={role: [b.scope for b in items] for role, items in data.items()}, initial=initial, epochs=[])
-    put(result_path, report)
-    for epoch in range(first_epoch + 1, args.epochs + 1):
-        rng = np.random.default_rng(plan["seed"] + epoch)
-        model.train()
-        optimizer.zero_grad(set_to_none=True)
-        losses, pending_steps, steps = [], 0, 0
-        for i in rng.permutation(len(data["train"])):
-            batch = data["train"][i]
-            shuffled = torch.as_tensor(rng.permutation(batch.n), device=device)
-            for ids in shuffled.split(args.batch_size):
-                if stop_requested():
-                    report.update(status="PARTIAL_TIMEBOX", elapsed_s=monotonic()-started, gpu_peak=peaks(device))
-                    put(result_path, report)
-                    return
-                loss = batch.loss(model, ids)
-                if not torch.isfinite(loss).item():
-                    raise ValueError("Physical loss became nonfinite")
-                (loss / args.accumulation).backward()
-                pending_steps += 1
-                if pending_steps == args.accumulation:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    pending_steps = 0
-                    steps += 1
-                losses.append(loss.item())
-        if pending_steps:
-            normalization = args.accumulation / pending_steps
-            for parameter in model.parameters():
-                if parameter.grad is not None:
-                    parameter.grad.mul_(normalization)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-            optimizer.step()
-            steps += 1
-        dev_metrics, _, _ = evaluate(dev, model, args.batch_size)
+                      scopes={role: [b.scope for b in items] for role, items in data.items()}, initial=None, epochs=[], development_steps=[])
+
+    durable_step = cursor["completed_steps"]
+
+    def checkpoint_at(path):
+        write_checkpoint(path, dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
+            optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), epoch=completed_epoch, best=best,
+            plan_sha256=plan_hash, native_bank_sha256=native_sha, run_config=run_config, cursor=cursor,
+            rng=capture_rng(device), report=report))
+
+    def save_boundary():
+        nonlocal durable_step
+        checkpoint_at(last_path)
+        durable_step = cursor["completed_steps"]
+
+    def finish(status, **notes):
+        report.update(status=status, requested_epochs=args.epochs, elapsed_s=monotonic()-started,
+                      attempted_cursor=dict(epoch=cursor["epoch"], next_update=cursor["next_update"]),
+                      durable_optimizer_steps=durable_step, last_checkpoint_sha256=digest(last_path),
+                      gpu_peak=peaks(device), **notes)
+        put(result_path, report)
+
+    def validate_candidate():
+        nonlocal best
+        dev_metrics, _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
         quality = dev_metrics["learned_raw"]["weighted_residual"]["p50"]
         improved = quality < best
         best = min(best, quality)
+        report["development_steps"].append(dict(step=cursor["completed_steps"], epoch=cursor["epoch"],
+                                                 development=dev_metrics, best=improved))
         if improved:
-            save_checkpoint(out / "selected.pt", model, optimizer, plan_hash, epoch, best, native_sha)
-        save_checkpoint(out / "last.pt", model, optimizer, plan_hash, epoch, best, native_sha)
-        report["epochs"].append(dict(epoch=epoch, optimizer_steps=steps, mean_loss=float(np.mean(losses)),
-                                     development=dev_metrics, best=improved, elapsed_s=monotonic()-started,
-                                     gpu_peak=peaks(device)))
-        report.update(status="TRAINED" if epoch == args.epochs else "RUNNING",
-                      selected_checkpoint_sha256=digest(out / "selected.pt"), elapsed_s=monotonic()-started,
-                      gpu_peak=peaks(device))
-        put(result_path, report)
-        print(json.dumps({"epoch": epoch, "raw_weighted_dev": quality, "improved": improved,
-                          "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
+            checkpoint_at(selected_path)
+            report["selected_checkpoint_sha256"] = digest(selected_path)
+            report["selected_optimizer_step"] = cursor["completed_steps"]
+        return dev_metrics, quality, improved
+
+    if args.resume is None:
+        save_boundary()
+    else:
+        report.update(status="RUNNING", requested_epochs=args.epochs)
+    put(result_path, report)
+    try:
+        if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
+            report["initial"], _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
+            save_boundary()
+        while completed_epoch < args.epochs:
+            model.train()
+            order = cursor["sampler_order"]
+            while cursor["next_update"] < len(order):
+                status = ("PARTIAL_TIMEBOX" if stop_requested() else "PARTIAL_STEP_LIMIT"
+                          if args.max_steps is not None and cursor["completed_steps"] >= args.max_steps else None)
+                if status:
+                    save_boundary()
+                    finish(status)
+                    return
+                update = order[cursor["next_update"]]
+                losses = []
+                optimizer.zero_grad(set_to_none=True)
+                for group, ids in update:
+                    if stop_requested():
+                        optimizer.zero_grad(set_to_none=True)
+                        save_boundary()
+                        finish("PARTIAL_TIMEBOX")
+                        return
+                    loss = data["train"][group].loss(model, torch.as_tensor(ids, device=device))
+                    if not torch.isfinite(loss).item():
+                        raise NonfiniteTraining("Physical loss became nonfinite")
+                    (loss / len(update)).backward()
+                    losses.append(loss.item())
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+                if not torch.isfinite(norm).item():
+                    raise NonfiniteTraining("Physical gradient norm became nonfinite")
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                cursor["next_update"] += 1
+                cursor["completed_steps"] += 1
+                cursor["loss_sum"] += sum(losses)
+                cursor["loss_count"] += len(losses)
+                if (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
+                        and cursor["next_update"] < len(order) and not stop_requested()):
+                    validate_candidate()
+                    model.train()
+                if cursor["completed_steps"] % args.checkpoint_every == 0:
+                    save_boundary()
+                print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
+                                  "loss": sum(losses) / len(losses)}), flush=True)
+            if stop_requested():
+                save_boundary()
+                finish("PARTIAL_TIMEBOX")
+                return
+            dev_metrics, quality, improved = validate_candidate()
+            completed_epoch = cursor["epoch"]
+            report["epochs"].append(dict(epoch=completed_epoch, optimizer_steps=cursor["next_update"],
+                mean_loss=cursor["loss_sum"]/cursor["loss_count"], development=dev_metrics, best=improved,
+                elapsed_s=monotonic()-started, gpu_peak=peaks(device)))
+            cursor = cursor_at(completed_epoch + 1, cursor["completed_steps"])
+            save_boundary()
+            print(json.dumps({"epoch": completed_epoch, "raw_weighted_dev": quality, "improved": improved,
+                              "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
+        finish("TRAINED")
+    except NonfiniteTraining as error:
+        finish("STOP_NONFINITE", failure=str(error))
+    except (torch.OutOfMemoryError, MemoryError) as error:
+        finish("STOP_RESOURCE", failure=str(error))
 
 
 def assess(args, plan, model, device):
@@ -543,7 +768,10 @@ def assess(args, plan, model, device):
             digest(args.checkpoint) != train_report.get("selected_checkpoint_sha256")):
         raise ValueError("Independent numerical evaluation requires the frozen selected candidate")
     model.load_state_dict(checkpoint["model"])
-    batches = build_groups(plan, model, device, ("independent",))["independent"]
+    if (checkpoint.get("run_config", {}).get("bank_sha256") != check_bank(args) or
+            train_report.get("full_domain_bank_sha256") != check_bank(args)):
+        raise ValueError("Independent evaluation changed the frozen full-domain bank")
+    batches = build_groups(plan, model, device, ("independent",), args=args)["independent"]
     known = {row["operator_sha256"] for group in train_report["scopes"].values() for row in group}
     if known.intersection(batch.scope["operator_sha256"] for batch in batches):
         raise ValueError("An independent operator occurs in training or development")
@@ -565,11 +793,12 @@ def assess(args, plan, model, device):
         legacy.load_state_dict(old["model"])
         comparisons[label], comparison_hashes[label] = legacy, digest(path)
     results, runtime, by_operator = evaluate(batches, model, args.batch_size, solve_iterations=True,
-                                            comparisons=comparisons)
+                                            comparisons=comparisons, per_operator=args.eval_per_operator)
     print(json.dumps({arm: row["residual"]["p50"] for arm, row in results.items()}), flush=True)
     put(args.output / "INDEPENDENT.json", dict(status="INDEPENDENT_NUMERICAL_ASSESSMENT", plan_sha256=digest(args.plan),
         checkpoint_sha256=digest(args.checkpoint), scope=plan["scope"], model=model.signature,
-        checkpoint_epoch=checkpoint["epoch"], independent_solver_admission=False, comparison_checkpoints=comparison_hashes,
+        checkpoint_epoch=checkpoint["epoch"], checkpoint_optimizer_step=checkpoint.get("cursor", {}).get("completed_steps"),
+        full_domain_bank_sha256=train_report.get("full_domain_bank_sha256"), independent_solver_admission=False, comparison_checkpoints=comparison_hashes,
         metrics=results, timings=runtime, by_operator=by_operator, elapsed_s=monotonic()-started,
         gpu_peak=peaks(device)))
 
@@ -581,13 +810,19 @@ def cli():
     register_args.add_argument("plan", type=Path)
     register_args.add_argument("--scale", choices=("smoke", "development", "full"), default="full")
     register_args.add_argument("--independent-round", type=int, choices=(0, 1, 2), default=0)
-    register_args.add_argument("--architecture", choices=("v2", "v3"), default="v3")
+    register_args.add_argument("--architecture", choices=("v2", "v3", "v4"), default="v3")
     for action in ("train", "assess"):
         command = commands.add_parser(action)
         command.add_argument("plan", type=Path)
         command.add_argument("output", type=Path)
         command.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
         command.add_argument("--batch-size", type=int, default=8)
+        command.add_argument("--sparse", action="store_true", help="Sparse objective on the legacy small carrier")
+        command.add_argument("--bank", type=Path, help="P12 operator bank; selected split only")
+        command.add_argument("--bank-sha256")
+        command.add_argument("--cache-bytes", type=int, default=3221225472)
+        command.add_argument("--partition-size", type=int, default=48)
+        command.add_argument("--eval-per-operator", type=int)
     commands.choices["train"].add_argument("--epochs", type=int, default=20)
     commands.choices["train"].add_argument("--learning-rate", type=float, default=7.5e-4)
     commands.choices["train"].add_argument("--accumulation", type=int, default=2)
@@ -595,6 +830,11 @@ def cli():
     commands.choices["train"].add_argument("--initial-checkpoint", type=Path)
     commands.choices["train"].add_argument("--native-bank", type=Path)
     commands.choices["train"].add_argument("--native-bank-sha256")
+    commands.choices["train"].add_argument("--max-steps", type=int)
+    commands.choices["train"].add_argument("--checkpoint-every", type=int, default=1)
+    commands.choices["train"].add_argument("--schedule-steps", type=int, help="Fixed cosine schedule horizon")
+    commands.choices["train"].add_argument("--skip-initial-evaluation", action="store_true")
+    commands.choices["train"].add_argument("--validate-every", type=int, help="Freeze dev candidates every N steps")
     commands.choices["assess"].add_argument("--checkpoint", type=Path, required=True)
     commands.choices["assess"].add_argument("--training-receipt", type=Path, required=True)
     commands.choices["assess"].add_argument("--legacy", type=Path)
@@ -611,6 +851,13 @@ def cli():
                                               architecture=plan.get("architecture","v3")))):
         raise ValueError("P11 manufactured split and loss are frozen")
     torch.set_num_threads(2)
+    for setting in ("batch_size", "partition_size", "cache_bytes", "eval_per_operator", "epochs", "accumulation",
+                    "checkpoint_every", "schedule_steps", "max_steps", "validate_every"):
+        number = getattr(args, setting, None)
+        if number is not None and number <= 0:
+            parser.error(f"{setting.replace('_', '-')} must be positive")
+    random.seed(plan["seed"])
+    np.random.seed(plan["seed"])
     torch.manual_seed(plan["seed"])
     device = device_check(args.device)
     model = UnifiedPhysicsPSE(**plan["model"]).to(device)
