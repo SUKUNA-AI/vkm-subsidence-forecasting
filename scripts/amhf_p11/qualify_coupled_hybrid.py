@@ -128,10 +128,15 @@ def run_case(output, source, model, pairs):
                              guard, guard, stage, learned)
 
     def admit(rows, goals_error, total):
-        checks = all(row["equilibrium"] <= 1e-10 and row["energy_J"] <= 1e-8 and
-                     row["dissipation_J"] >= 0. for row in rows)
-        checks &= bool(np.max(goals_error) <= 1e-6 and total["time"] <= 1e-5)
-        return ("PASS" if checks else "HOLD"), {"rule": "Manufactured fixed-support conservation"}
+        checks = dict(equilibrium=bool(max(row["equilibrium"] for row in rows) <= 1e-10),
+                      energy=bool(max(row["energy_J"] for row in rows) <= 1e-8),
+                      dissipation=bool(min(row["dissipation_J"] for row in rows) >= 0.),
+                      individual_goals=bool(np.max(goals_error) <= 1e-6),
+                      cumulative_time=bool(total["time"] <= 1e-5))
+        return ("PASS" if all(checks.values()) else "HOLD"), {
+            "rule": "Manufactured fixed-support conservation", "checks": checks,
+            "goal_errors_m": goals_error.tolist(), "cumulative_time_error_m": total["time"], "phase_rows": rows,
+        }
 
     outputs = {}
     candidates = {}
@@ -163,7 +168,7 @@ def run_case(output, source, model, pairs):
             reached_s=cold.clock_s, pairs=len(result.accepted_steps), stop=result.stop_reason,
             learned_pairs=sum(step.actual_route in _ACCEPTED_LEARNED for step in result.accepted_steps),
             routes=Counter(step.actual_route for step in result.accepted_steps), elapsed_s=perf_counter()-stamp,
-            Q_sha256=array_digest(cold.fields["Q"]))
+            Q_sha256=array_digest(cold.fields["Q"]), attempts=result.attempts)
     displacement_error = float(np.max(np.abs(candidates["REFERENCE"]["U"] - candidates["HYBRID"]["U"])))
     memory_error = float(np.max(np.abs(candidates["REFERENCE"]["Q"] - candidates["HYBRID"]["Q"])))
     (output / "LINEAR_WITNESSES.json").write_text(json.dumps(work, indent=2, allow_nan=False) + "\n",
@@ -187,13 +192,17 @@ def main(args):
     # A distinct reserved numerical round; choose the first three of each topology family before execution.
     cases = register("full", independent_round=2)["sources"]["independent"]
     chosen = cases[:3] + cases[6:9]
+    if args.carrier:
+        chosen = [source for source in chosen if source["carrier"] == args.carrier]
+        if not chosen:
+            raise ValueError("Select one of the six predeclared independent carriers")
     args.output.mkdir(parents=True)
     summary = [run_case(args.output / source["carrier"].replace(":", "_"), source, model, args.pairs)
                for source in chosen]
     result = dict(scope="MANUFACTURED_COUPLED_MAXWELL_3D_FORECAST", cases=summary,
                   requested_pairs_each=args.pairs, checkpoint_sha256=args.sha256, clock_step_s=1_972_350)
     (args.output / "RESULT.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(json.dumps({row["carrier"]: row["outputs"]["HYBRID"] for row in summary}, ensure_ascii=False))
+    print(json.dumps({row["carrier"]: row["outputs"]["HYBRID"]["routes"] for row in summary}))
 
 
 if __name__ == "__main__":
@@ -201,5 +210,6 @@ if __name__ == "__main__":
     cli.add_argument("--checkpoint", type=Path, required=True)
     cli.add_argument("--sha256", required=True)
     cli.add_argument("--pairs", type=int, choices=range(1, 9), default=8)
+    cli.add_argument("--carrier")
     cli.add_argument("--output", type=Path, required=True)
     main(cli.parse_args())
