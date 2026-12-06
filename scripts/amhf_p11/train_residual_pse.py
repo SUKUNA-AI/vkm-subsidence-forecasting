@@ -504,7 +504,7 @@ def _native_families(path, split):
     families = load_family(path, split)
     if families is None:
         return []
-    return list(families) if isinstance(families, (list, tuple)) else [families]
+    return [families] if hasattr(families, "matrix") else list(families)
 
 
 def build_groups(plan, model, device, roles, native_sources=(), *, args=None):

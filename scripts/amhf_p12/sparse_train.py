@@ -25,7 +25,7 @@ def _csr_tensor(matrix, device):
         torch.as_tensor(matrix.indptr, dtype=index_dtype, device=device),
         torch.as_tensor(matrix.indices, dtype=index_dtype, device=device),
         torch.as_tensor(matrix.data, dtype=torch.float64, device=device),
-        size=matrix.shape,
+        size=matrix.shape, check_invariants=True,
     )
 
 
@@ -190,7 +190,9 @@ class NativeSparseBatch:
             raise ValueError("The native sparse bank requires a qualified exact SPD operator")
         n = family.matrix.shape[0]
         self.weights = dict(plan["loss"])
-        self.scope = dict(carrier=getattr(family, "carrier_id", digest[:12]), n=self.n, dofs=n,
+        record = getattr(family, "record", {})
+        self.scope = dict(carrier=getattr(family, "carrier_id", record.get("family", digest[:12])),
+                          n=self.n, dofs=n,
                           operator_sha256=digest, nnz=family.matrix.nnz, dt_s=family.dt_s,
                           data_source="MANUFACTURED" if getattr(family, "manufactured", False) else "NATIVE_DERIVED",
                           full_domain=True, lazy_physical_samples=True, reference_operator="ORIGINAL_CSR",
