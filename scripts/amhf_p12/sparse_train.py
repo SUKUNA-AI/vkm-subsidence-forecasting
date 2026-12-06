@@ -96,7 +96,9 @@ class SparseObjective:
         self.weights = {} if weights is None else dict(weights)
 
     def correction(self, coefficients):
-        motion = self.lift_action(coefficients)
+        return self.complement(self.lift_action(coefficients))
+
+    def complement(self, motion):
         effort = self.protected.transpose(self.operator(motion))
         projected = torch.cholesky_solve(effort.T.contiguous(), self.cholesky).T
         return motion - self.protected(projected)
@@ -213,7 +215,7 @@ class NativeSparseBatch:
             case = self.family
             domain = build_full_domain(case.matrix, case.raw_addresses, protected=case.protected,
                                        coordinate_scale=case.coordinate_scale, xyz=case.xyz,
-                                       partition_size=self.partition_size, levels=model.signature["levels"],
+                                       history_mask=getattr(case, "history_mask", None), partition_size=self.partition_size, levels=model.signature["levels"],
                                        carrier_id=self.scope["carrier"])
             resident = domain.resident(model, device=self.device, capability=case.capability)
             frame = domain.frame(case.U, case.Q, dt_s=case.dt_s)
@@ -226,7 +228,7 @@ class NativeSparseBatch:
         key = self.scope["operator_sha256"], id(self.family), model.schema.digest
         return self.cache.get(key, self.reservation, build)
 
-    def trial(self, model, indices):
+    def prepare(self, model, indices):
         carrier, frame, physics = self.workset(model)
         rows = [self.family.sample(int(i)) for i in indices.cpu().tolist()]
         rhs, teacher = [np.stack(arm) for arm in zip(*rows, strict=True)]
@@ -237,11 +239,11 @@ class NativeSparseBatch:
         base = physics.protected_base(r)
         residual = r - physics.operator(base)
         prepared = carrier.pack((frame,) * len(rows), residual.cpu().numpy(), time_step_s=self.family.dt_s)
-        value = base + physics.correction(model(carrier, prepared).double())
-        return value, target, r, base, residual, physics
+        return carrier, prepared, target, r, base, residual, physics
 
     def loss(self, model, indices):
-        value, target, rhs, _, _, physics = self.trial(model, indices)
+        carrier, prepared, target, rhs, base, _, physics = self.prepare(model, indices)
+        value = base + physics.correction(model(carrier, prepared).double())
         return physics.loss(value, rhs, target)
 
 

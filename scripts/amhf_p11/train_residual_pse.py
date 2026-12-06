@@ -433,25 +433,51 @@ def evaluate_sparse(batch, model, batch_size, limit, solve_iterations):
     count = batch.n if limit is None else min(limit, batch.n)
     if count < 1:
         raise ValueError("Sparse evaluation requires at least one frozen task")
+    timings = dict(preparation_s=0., learned_raw_s=0., energy_safeguard_s=0., pcg4_s=0.,
+                   cold_pcg_s=0., learned_pcg_s=0., block_jacobi_cpu_s=0., overlap_ablated_s=0.)
+    iteration_counts = {"cold": [], "learned": []}
     for sub in torch.arange(count).split(batch_size):
-        prediction, target, rhs, base, residual, physics = batch.trial(model, sub)
+        at = sync_time(batch.device)
+        carrier, prepared, target, rhs, base, residual, physics = batch.prepare(model, sub)
+        timings["preparation_s"] += sync_time(batch.device) - at
+        at = sync_time(batch.device)
+        prediction = base + physics.correction(model(carrier, prepared).double())
+        timings["learned_raw_s"] += sync_time(batch.device) - at
         symmetric = lambda value: .5 * (physics.operator(value) + physics.operator.transpose(value))
+        at = sync_time(batch.device)
         update = prediction - base
         energy = (physics.operator(update) * update).sum(1)
         work = (residual * update).sum(1)
         positive = (energy > 0.) & (work > 0.)
         alpha = torch.where(positive, work / torch.where(positive, energy, 1.), 0.)
         guarded = base + alpha[:, None] * update
+        timings["energy_safeguard_s"] += sync_time(batch.device) - at
         diag = physics.lift_action.transpose(residual) / torch.as_tensor(
-            batch.workset(model)[0].blocks.diagonal.copy(), device=batch.device)
+            carrier.blocks.diagonal.copy(), device=batch.device)
         jacobi = base + physics.correction(diag)
+        at = sync_time(batch.device)
         pcg4, _ = fixed_pcg(symmetric, rhs, base, physics.invdiag, 4)
+        timings["pcg4_s"] += sync_time(batch.device) - at
         arms = dict(coarse_protected=base, projected_jacobi=jacobi,
                     pcg4=pcg4, learned_raw=prediction, learned_guarded=guarded)
         if solve_iterations:
-            cold, _ = fixed_pcg(symmetric, rhs, base, physics.invdiag, 512, 1e-10)
-            warm, _ = fixed_pcg(symmetric, rhs, guarded, physics.invdiag, 512, 1e-10)
-            arms.update(direct=target, pcg_original=cold, learned_warm_pcg_original=warm)
+            at = sync_time(batch.device)
+            cold, cold_count = fixed_pcg(symmetric, rhs, base, physics.invdiag, 512, 1e-10)
+            timings["cold_pcg_s"] += sync_time(batch.device) - at
+            at = sync_time(batch.device)
+            warm, warm_count = fixed_pcg(symmetric, rhs, guarded, physics.invdiag, 512, 1e-10)
+            timings["learned_pcg_s"] += sync_time(batch.device) - at
+            iteration_counts["cold"].append(cold_count.cpu().numpy())
+            iteration_counts["learned"].append(warm_count.cpu().numpy())
+            at = sync_time(batch.device)
+            local = np.stack([carrier.blocks.local_precondition(row) for row in residual.cpu().numpy()])
+            block = base + physics.complement(torch.as_tensor(local, device=batch.device))
+            timings["block_jacobi_cpu_s"] += sync_time(batch.device) - at
+            at = sync_time(batch.device)
+            ablated = base + physics.correction(model(carrier, prepared, ablate_overlap=True).double())
+            timings["overlap_ablated_s"] += sync_time(batch.device) - at
+            arms.update(reference=target, pcg_original=cold, learned_warm_pcg_original=warm,
+                        projected_block_jacobi=block, learned_without_overlap=ablated)
         for label, value in arms.items():
             trial = physics.errors(value, rhs, target)
             if not all(torch.isfinite(error).all() for error in trial.values()):
@@ -462,9 +488,20 @@ def evaluate_sparse(batch, model, batch_size, limit, solve_iterations):
                     metrics.setdefault(key, []).append(error.sqrt().cpu().numpy())
     elapsed = sync_time(batch.device) - start
     flattened = {label: {key: np.concatenate(rows) for key, rows in metrics.items()} for label, metrics in results.items()}
-    return flattened, dict(carrier=batch.scope["carrier"], scope=batch.scope, rhs_count=count,
-                           numerical_assessment_s=elapsed, joint_benchmark_breakdown=False,
-                           cache_reservations_bytes=batch.cache.reserved_bytes, cache_evictions=batch.cache.evictions)
+    runtime = dict(carrier=batch.scope["carrier"], scope=batch.scope, rhs_count=count,
+                   numerical_assessment_s=elapsed, cache_reservations_bytes=batch.cache.reserved_bytes,
+                   cache_evictions=batch.cache.evictions)
+    if solve_iterations:
+        cold_ok = flattened["pcg_original"]["residual"] <= 1e-10
+        learned_ok = flattened["learned_warm_pcg_original"]["residual"] <= 1e-10
+        both = cold_ok & learned_ok
+        runtime.update(timings, cold_original_residual_pass=int(cold_ok.sum()),
+            learned_original_residual_pass=int(learned_ok.sum()), both_original_residual_pass=int(both.sum()),
+            learned_reduces_iterations=int((both & (np.concatenate(iteration_counts["learned"]) <
+                                                   np.concatenate(iteration_counts["cold"]))).sum()),
+            iterations={label: stats(values) for label, values in iteration_counts.items()},
+            reference_solve_timing_available=False, includes_physical_acceptance=False)
+    return flattened, runtime
 
 
 def _manufactured_family(source, plan):
@@ -493,7 +530,7 @@ def _manufactured_family(source, plan):
         xyz=xyz, U=u, Q=q, dt_s=plan["dt_s"], task_count=len(source["samples"]),
         protected=decoder.protected, goals=goals, sample=sample,
         capability=classify(decoder.matrix, cholesky=witness, dt_s=plan["dt_s"]),
-        carrier_id=source["carrier"], manufactured=True, scope="MANUFACTURED_FULL_DOMAIN")
+        carrier_id=source["carrier"], manufactured=True, history_mask=fixture.coordinate_rates > 0.)
 
 
 def _native_families(path, split):
@@ -581,10 +618,6 @@ def check_bank(args):
 def train(args, plan, model, device):
     started = monotonic()
     out = args.output
-    if args.resume is None:
-        out.mkdir(parents=True, exist_ok=False)
-    elif not out.is_dir():
-        raise ValueError("Resume must use the existing checkpoint's run directory")
     plan_hash = digest(args.plan)
     native_sha = None
     native_sources = ()
@@ -596,6 +629,10 @@ def train(args, plan, model, device):
             raise ValueError("An exact eligible native-derived training bank is required")
         native_sources = native["sources"]
     bank_sha = check_bank(args)
+    if args.resume is None:
+        out.mkdir(parents=True, exist_ok=False)
+    elif not out.is_dir():
+        raise ValueError("Resume must use the existing checkpoint's run directory")
     data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
     scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.schedule_steps)
@@ -607,6 +644,7 @@ def train(args, plan, model, device):
     result_path = out / "TRAINING.json"
     last_path = out / "last.pt"
     selected_path = out / "selected.pt"
+    staged_path = out / ".selection_pending.pt"
     best = float("inf")
     completed_epoch = 0
     sizes = [group.n for group in data["train"]]
@@ -617,6 +655,7 @@ def train(args, plan, model, device):
                     sampler_order=order, sampler_state=sampler)
 
     cursor = cursor_at(1, 0)
+    legacy_resume = False
     if args.resume:
         if args.resume.resolve() != last_path.resolve():
             raise ValueError("Continue from last.pt in its existing run directory")
@@ -624,22 +663,33 @@ def train(args, plan, model, device):
         if (checkpoint["signature"] != model.signature or checkpoint["schema"] != model.schema.manifest()
                 or checkpoint["plan_sha256"] != plan_hash or checkpoint.get("native_bank_sha256") != native_sha):
             raise ValueError("Resume checkpoint changed model configuration or data")
-        if checkpoint.get("run_config") != run_config:
-            raise ValueError("Exact restart requires a step checkpoint and identical optimizer, data and graph configuration")
+        legacy_resume = "run_config" not in checkpoint
+        if legacy_resume and (args.bank or plan["model"].get("full_domain") or args.sparse or args.schedule_steps
+                              or args.validate_every):
+            raise ValueError("Legacy epoch checkpoints can only continue the original dense training configuration")
+        if not legacy_resume and checkpoint["run_config"] != run_config:
+            raise ValueError("Exact restart requires identical optimizer, data and graph configuration")
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
-        scheduler.load_state_dict(checkpoint["scheduler"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
-        cursor = checkpoint["cursor"]
-        if cursor["epoch"] != completed_epoch + 1:
-            raise ValueError("Checkpoint sampler loop and committed epoch disagree")
-        expected = cursor_at(cursor["epoch"], cursor["completed_steps"])
-        if any(cursor[key] != expected[key] for key in ("sampler_order", "sampler_state")):
-            raise ValueError("The checkpoint sampler does not match the operator task population")
-        if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
-            raise ValueError("Checkpoint optimizer cursor is outside the sampler")
-        report = checkpoint["report"]
-        restore_rng(checkpoint["rng"], device)
+        if legacy_resume:
+            report = json.loads(result_path.read_bytes())
+            if not report["epochs"] or report["epochs"][-1]["epoch"] != completed_epoch:
+                raise ValueError("Legacy optimizer checkpoint disagrees with the completed epochs in its receipt")
+            cursor = cursor_at(completed_epoch + 1, sum(row["optimizer_steps"] for row in report["epochs"]))
+            report.update(run_config=run_config, development_steps=[], legacy_rng_restart_qualified=False)
+        else:
+            scheduler.load_state_dict(checkpoint["scheduler"])
+            cursor = checkpoint["cursor"]
+            if cursor["epoch"] != completed_epoch + 1:
+                raise ValueError("Checkpoint sampler loop and committed epoch disagree")
+            expected = cursor_at(cursor["epoch"], cursor["completed_steps"])
+            if any(cursor[key] != expected[key] for key in ("sampler_order", "sampler_state")):
+                raise ValueError("The checkpoint sampler does not match the operator task population")
+            if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
+                raise ValueError("Checkpoint optimizer cursor is outside the sampler")
+            report = checkpoint["report"]
+            restore_rng(checkpoint["rng"], device)
     else:
         if args.initial_checkpoint:
             pinned = torch.load(args.initial_checkpoint, map_location="cpu", weights_only=True)
@@ -661,10 +711,19 @@ def train(args, plan, model, device):
             plan_sha256=plan_hash, native_bank_sha256=native_sha, run_config=run_config, cursor=cursor,
             rng=capture_rng(device), report=report))
 
+    def finish_selection():
+        expected = report.get("selected_checkpoint_sha256")
+        if expected is None or (selected_path.exists() and digest(selected_path) == expected):
+            return
+        if not staged_path.exists() or digest(staged_path) != expected:
+            raise ValueError("The selected checkpoint for this committed optimizer boundary is missing or changed")
+        staged_path.replace(selected_path)
+
     def save_boundary():
         nonlocal durable_step
         checkpoint_at(last_path)
         durable_step = cursor["completed_steps"]
+        finish_selection()
 
     def finish(status, **notes):
         report.update(status=status, requested_epochs=args.epochs, elapsed_s=monotonic()-started,
@@ -681,15 +740,17 @@ def train(args, plan, model, device):
         best = min(best, quality)
         report["development_steps"].append(dict(step=cursor["completed_steps"], epoch=cursor["epoch"],
                                                  development=dev_metrics, best=improved))
-        if improved:
-            checkpoint_at(selected_path)
-            report["selected_checkpoint_sha256"] = digest(selected_path)
-            report["selected_optimizer_step"] = cursor["completed_steps"]
         return dev_metrics, quality, improved
 
-    if args.resume is None:
+    def stage_selection():
+        checkpoint_at(staged_path)
+        report["selected_checkpoint_sha256"] = digest(staged_path)
+        report["selected_optimizer_step"] = cursor["completed_steps"]
+
+    if args.resume is None or legacy_resume:
         save_boundary()
     else:
+        finish_selection()
         report.update(status="RUNNING", requested_epochs=args.epochs)
     put(result_path, report)
     try:
@@ -730,11 +791,14 @@ def train(args, plan, model, device):
                 cursor["completed_steps"] += 1
                 cursor["loss_sum"] += sum(losses)
                 cursor["loss_count"] += len(losses)
+                selected = False
                 if (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
                         and cursor["next_update"] < len(order) and not stop_requested()):
-                    validate_candidate()
+                    _, _, selected = validate_candidate()
+                    if selected:
+                        stage_selection()
                     model.train()
-                if cursor["completed_steps"] % args.checkpoint_every == 0:
+                if selected or cursor["completed_steps"] % args.checkpoint_every == 0:
                     save_boundary()
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
                                   "loss": sum(losses) / len(losses)}), flush=True)
@@ -748,6 +812,8 @@ def train(args, plan, model, device):
                 mean_loss=cursor["loss_sum"]/cursor["loss_count"], development=dev_metrics, best=improved,
                 elapsed_s=monotonic()-started, gpu_peak=peaks(device)))
             cursor = cursor_at(completed_epoch + 1, cursor["completed_steps"])
+            if improved:
+                stage_selection()
             save_boundary()
             print(json.dumps({"epoch": completed_epoch, "raw_weighted_dev": quality, "improved": improved,
                               "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
@@ -768,8 +834,9 @@ def assess(args, plan, model, device):
             digest(args.checkpoint) != train_report.get("selected_checkpoint_sha256")):
         raise ValueError("Independent numerical evaluation requires the frozen selected candidate")
     model.load_state_dict(checkpoint["model"])
-    if (checkpoint.get("run_config", {}).get("bank_sha256") != check_bank(args) or
-            train_report.get("full_domain_bank_sha256") != check_bank(args)):
+    bank_sha = check_bank(args)
+    if (checkpoint.get("run_config", {}).get("bank_sha256") != bank_sha or
+            train_report.get("full_domain_bank_sha256") != bank_sha):
         raise ValueError("Independent evaluation changed the frozen full-domain bank")
     batches = build_groups(plan, model, device, ("independent",), args=args)["independent"]
     known = {row["operator_sha256"] for group in train_report["scopes"].values() for row in group}
