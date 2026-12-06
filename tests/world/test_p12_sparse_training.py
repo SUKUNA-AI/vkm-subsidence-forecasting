@@ -133,3 +133,23 @@ def test_fp64_global_clip_retains_large_finite_gradient_and_names_nonfinite_grad
     model.weight.grad[0, 0] = float("inf")
     with pytest.raises(NonfiniteTraining, match="weight"):
         clip_fp64_gradients(model)
+
+
+def test_original_residual_selection_migrates_only_incumbent_metric():
+    sys.path.insert(0, str(SCRIPTS / "amhf_p11"))
+    from train_residual_pse import migrate_selection_metric
+
+    previous = {"schedule_steps": 4096, "objective_revision": "fixed"}
+    requested = dict(previous, selection_metric="residual")
+    checkpoint = dict(run_config=previous, best=.81, cursor={"completed_steps": 16}, report={
+        "selected_optimizer_step": 16, "selected_checkpoint_sha256": "sha256",
+        "development_steps": [{"step": 16, "best": True, "development": {"learned_raw": {
+            "weighted_residual": {"p50": .81}, "residual": {"p50": .83}}}}]})
+    best, receipt = migrate_selection_metric(checkpoint, requested, "old_sha256")
+    assert (best, receipt["step"], receipt["incumbent_sha256"]) == (.83, 16, "sha256")
+    assert checkpoint["run_config"] == previous and checkpoint["best"] == .81
+    with pytest.raises(ValueError, match="identical"):
+        migrate_selection_metric(checkpoint, dict(requested, schedule_steps=8192), "old_sha256")
+    checkpoint["report"]["selected_optimizer_step"] = 15
+    with pytest.raises(ValueError, match="not uniquely bound"):
+        migrate_selection_metric(checkpoint, requested, "old_sha256")
