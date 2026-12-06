@@ -11,6 +11,9 @@ from .event_state_io import load_native_fields, save_native_fields
 
 
 _SCOPE = "amhf-p10-increment-diagnostic/1"
+# Below this product scale even an exact binary64 multiply error can fall
+# below the smallest subnormal. Preserve it until the reduction is complete.
+_FULL_PRODUCT_TAIL_FLOOR = 2.0 ** -968
 
 
 def _fp64(value):
@@ -24,6 +27,8 @@ def _product_terms(first, second):
     product = first * second
     if not math.isfinite(product):
         raise ArithmeticError("FP64 product exceeds the diagnostic range")
+    if first and second and abs(product) < _FULL_PRODUCT_TAIL_FLOOR:
+        return (Fraction(first) * Fraction(second),)
     if hasattr(math, "fma"):
         error = math.fma(first, second, -product)
     else:
@@ -33,6 +38,10 @@ def _product_terms(first, second):
 
 
 def _split_sum(terms):
+    if any(isinstance(term, Fraction) for term in terms):
+        exact = sum(map(Fraction, terms))
+        hi = float(exact)
+        return hi, float(exact - Fraction(hi))
     hi = math.fsum(terms)
     return hi, math.fsum((*terms, -hi))
 

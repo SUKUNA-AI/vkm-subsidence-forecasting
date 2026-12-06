@@ -172,6 +172,14 @@ def test_split_ports_observation_and_memory_rhs_preserve_variation():
     np.testing.assert_array_equal(rhs_difference.rounded(), [1.25, -0.375])
 
 
+def test_split_sums_products_before_rounding_below_the_subnormal_floor():
+    smallest = np.nextafter(0., 1.)
+    first = SplitIncrement(np.full(2, smallest), np.zeros(2))
+    effort = np.array([0.5, 0.5])
+    assert first.work(effort) == (smallest, 0.0)
+    np.testing.assert_array_equal(first.apply_sparse(sparse.csr_matrix(effort[None, :])).rounded(), [smallest])
+
+
 @pytest.mark.parametrize("ratio", [0.0, 1e-30, 0.02, 4.0, 1e30])
 def test_split_backward_euler_matches_independent_decimal_increment(ratio):
     memory = SplitIncrement(np.array([1e16]), np.array([0.25]))
