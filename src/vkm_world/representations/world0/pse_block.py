@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy import sparse
 from scipy.linalg import cho_solve
+from scipy.sparse.csgraph import connected_components
 
 from .pse_decoder import finite_vector, sparse_map
 from .pse_features import readonly
@@ -47,6 +48,16 @@ class PackedBlockMechanics:
     def block(self, left, right):
         p = self.decoder.layout.d_ptr
         return self.matrix[p[left]:p[left + 1], p[right]:p[right + 1]]
+
+    def kernel_components(self):
+        """A low-rank global channel never transports across disconnected Galerkin blocks."""
+        matrix = self.unit_matrix.tocoo()
+        active = matrix.data != 0.
+        n = len(self.decoder.layout.kernel_ids)
+        support = sparse.coo_matrix((np.ones(np.count_nonzero(active)),
+                                     (self.owner[matrix.row[active]], self.owner[matrix.col[active]])),
+                                    shape=(n, n))
+        return connected_components(support, directed=False)
 
     def summary(self, rows, columns):
         """Typed edge statistics supplement, and do not replace, the signed block action."""

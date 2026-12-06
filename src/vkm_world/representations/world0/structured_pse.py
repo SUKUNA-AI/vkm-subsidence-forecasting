@@ -9,6 +9,7 @@ from itertools import combinations
 import numpy as np
 import torch
 from torch import nn
+from scipy import sparse
 
 from .p03_neural import _torch_sparse
 from .pse_block import normalize_residual
@@ -220,12 +221,14 @@ class ResidentFrames:
     effort: torch.Tensor
     residual_amplitude: torch.Tensor | None = None
     carrier_token: object | None = None
+    temporal: torch.Tensor | None = None
 
     def select(self, rows):
         amplitude = self.residual_amplitude
         return ResidentFrames(tuple(field.index_select(0, rows) for field in self.fields),
                               self.effort.index_select(0, rows),
-                              None if amplitude is None else amplitude.index_select(0, rows), self.carrier_token)
+                              None if amplitude is None else amplitude.index_select(0, rows), self.carrier_token,
+                              None if self.temporal is None else self.temporal.index_select(0, rows))
 
 
 class ResidentPSECarrier:
@@ -261,6 +264,25 @@ class ResidentPSECarrier:
         self.level_sizes = (view.graph.num_nodes, *(len(ids) for ids in view.mesh_ids))
         self._hierarchies = {}
         self._owners = None
+        if schema.residual_conditioned:
+            count, labels = blocks.kernel_components()
+            self.component_count = count
+            self.kernel_component = torch.tensor(labels, device=self.device, dtype=torch.int64)
+            self.kernel_owned = torch.tensor(binding.decoder.layout.d_i > 0, device=self.device)
+            # The signed work-dual trace becomes a dimensionless directional feature.
+            # State projection and guard calculations continue to use the original map.
+            trace = (binding.port_feature_map.T @ sparse.diags(blocks.inverse_stiffness_root)).tocsr()
+            trace.eliminate_zeros()
+            norms = np.sqrt(np.asarray(trace.power(2).sum(axis=1)).ravel())
+            valid = np.diff(trace.indptr) > 0
+            if not np.isfinite(norms).all() or np.any(valid & (norms == 0.)):
+                raise ValueError("Signed residual port trace is outside the working metric")
+            trace.data /= np.repeat(np.where(valid, norms, 1.), np.diff(trace.indptr))
+            working = trace.data.astype(np.float32)
+            if not np.isfinite(working).all() or np.any((trace.data != 0.) & (working == 0.)):
+                raise ValueError("Signed residual port trace is outside FP32 model precision")
+            self.residual_to_port = _torch_sparse(trace, device=self.device, dtype=dtype)
+            self.residual_port_known = torch.tensor(valid, device=self.device)
 
     def tensor(self, values):
         return torch.tensor(values, device=self.device, dtype=self.dtype)
@@ -270,7 +292,7 @@ class ResidentPSECarrier:
             raise ValueError("Frame has a different feature schema")
         self.binding.validate(frame.physical)
 
-    def pack(self, frames, complement_rhs):
+    def pack(self, frames, complement_rhs, *, time_step_s=None):
         frames = tuple(frames)
         if not frames or len(frames) != len(complement_rhs):
             raise ValueError("Every residual requires exactly one current physical parent")
@@ -304,8 +326,36 @@ class ResidentPSECarrier:
         result = self.tensor(effort)
         if not torch.isfinite(result).all():
             raise ValueError("Physical residual scale is outside model precision")
+        temporal = None
+        if self.schema.residual_conditioned:
+            temporal = self._pack_temporal(frames, time_step_s)
+        elif time_step_s is not None:
+            raise ValueError("Explicit temporal context requires a residual-conditioned carrier")
         return ResidentFrames(tuple(self.tensor(np.stack(group)) for group in packed), result, amplitude,
-                              self._frame_token)
+                              self._frame_token, temporal)
+
+    def _pack_temporal(self, frames, steps):
+        size = self.level_sizes[0]
+        encoded = np.zeros((len(frames), size, 3), dtype=np.float32)
+        if steps is None:
+            return self.tensor(encoded)
+        if isinstance(steps, (int, np.integer)):
+            steps = (steps,) * len(frames)
+        elif isinstance(steps, (tuple, list, np.ndarray)):
+            steps = tuple(steps)
+        else:
+            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
+        if len(steps) != len(frames) or any(
+                isinstance(dt, (bool, np.bool_)) or not isinstance(dt, (int, np.integer))
+                or not 0 <= dt <= np.iinfo(np.int64).max for dt in steps):
+            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
+        for out, frame, dt in zip(encoded, frames, steps, strict=True):
+            rate = frame.physical.rows["maxwell_rate"].source
+            out[:, 0] = np.log1p(dt)
+            out[:, 1] = 1.
+            # Rate and dt are read only. The physical solver exclusively evolves Q.
+            out[rate.valid, 2] = _rate_exposure(dt, rate.values[rate.valid])
+        return self.tensor(encoded)
 
     def hierarchy(self, batch):
         from torch_geometric.data import Data
@@ -332,18 +382,33 @@ def pooled_rows(values, owner, active, groups):
     return mean / count[:, :, None].clamp_min(1.)
 
 
+def _rate_exposure(dt, rate):
+    result = np.zeros_like(rate)
+    if dt:
+        active = rate > 0.
+        result[active] = np.logaddexp(0., np.log(float(dt)) + np.log(rate[active]))
+    return result
+
+
 class UnifiedPhysicsPSE(nn.Module):
     """Same versioned physical ABI and BiStride model on native and manufactured carriers."""
 
-    def __init__(self, *, width=16, levels=2, processor_size=1, residual_scaled=False):
+    def __init__(self, *, width=16, levels=2, processor_size=1, residual_scaled=False,
+                 residual_conditioned=False):
         super().__init__()
         from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
 
-        self.schema = physical_pse_schema(residual_scaled=residual_scaled)
+        self.schema = physical_pse_schema(residual_scaled=residual_scaled,
+                                          residual_conditioned=residual_conditioned)
         self.signature = model_signature(self.schema, width=width, levels=levels, processor_size=processor_size)
         self.fields = nn.ModuleList(mlp(4, width, width) for _ in self.schema.specs)
-        self.kernels = mlp(width * len(self.fields) + 5 + len(self.schema.node_masks), width, width)
-        self.edge_port = mlp(7 * len(TRACE_CHANNELS) + 3, width, width)
+        early_context = 0
+        if residual_conditioned:
+            self.residual_encoder = mlp(3, width, width)
+            self.coarse_residual = mlp(width, width, width)
+            early_context = 2 * width + 3
+        self.kernels = mlp(width * len(self.fields) + 5 + len(self.schema.node_masks) + early_context, width, width)
+        self.edge_port = mlp(7 * len(TRACE_CHANNELS) + 3 + (3 if residual_conditioned else 0), width, width)
         self.network = BiStrideMeshGraphNet(
             input_dim_nodes=width, input_dim_edges=7 + len(self.schema.edge_types) + width, output_dim=width,
             processor_size=processor_size, num_mesh_levels=levels, num_layers_bistride=1,
@@ -351,6 +416,9 @@ class UnifiedPhysicsPSE(nn.Module):
             hidden_dim_node_decoder=width,
         )
         self.decode = mlp(width + 6 + 3 * len(TRACE_CHANNELS), width, 1)
+        if residual_conditioned:
+            nn.init.uniform_(self.decode[-1].weight, -1e-3, 1e-3)
+            nn.init.zeros_(self.decode[-1].bias)
 
     def forward(self, carrier, prepared):
         if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
@@ -359,16 +427,45 @@ class UnifiedPhysicsPSE(nn.Module):
             prepared.carrier_token is not carrier._frame_token or prepared.residual_amplitude is None
         ):
             raise ValueError("Packed FP64 amplitude and graph fields must bind the current carrier")
+        effort = prepared.effort
+        if self.schema.residual_conditioned:
+            if prepared.temporal is None:
+                raise ValueError("Residual-conditioned frame lacks masked temporal context")
+            # Antisymmetrize the complete graph response at fixed physical context.
+            # Both signs share one graph invocation and the same weights and masks.
+            fields = tuple(torch.cat((x, x), dim=0) for x in prepared.fields)
+            context = torch.cat((prepared.temporal, prepared.temporal), dim=0)
+            both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context)
+            pos, neg = both.chunk(2)
+            coordinates = (pos - neg) * .5
+        else:
+            coordinates = self._coordinates(carrier, prepared.fields, effort, None)
+        if not self.schema.residual_scaled:
+            return coordinates * self.schema.coordinate_scale_m
+        return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
+
+    def _coordinates(self, carrier, fields, effort, temporal):
         view = carrier.view
-        batch, width_d = prepared.effort.shape
+        batch, width_d = effort.shape
         data, edges, ids = carrier.hierarchy(batch)
         nodes = carrier.level_sizes[0]
-        channels = {spec.name: rows for spec, rows in zip(self.schema.specs, prepared.fields, strict=True)}
+        channels = {spec.name: rows for spec, rows in zip(self.schema.specs, fields, strict=True)}
         latent = []
-        for encode, rows, owner in zip(self.fields, prepared.fields, carrier._owners, strict=True):
+        for encode, rows, owner in zip(self.fields, fields, carrier._owners, strict=True):
             known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
             latent.append(pooled_rows(encode(rows), owner, known_or_absent, nodes))
         static = view.static_features[None].expand(batch, -1, -1)
+        signed_block_action = torch.sparse.mm(carrier.action, effort.T).T
+        residual_port = None
+        if self.schema.residual_conditioned:
+            slots = carrier.slots[None, :, 0].expand(batch, -1)
+            local = self.residual_encoder(torch.stack((effort, signed_block_action, slots), dim=-1))
+            local = pooled_rows(local, carrier.coefficient_owner, torch.ones_like(effort, dtype=torch.bool), nodes)
+            coarse = pooled_rows(local, carrier.kernel_component,
+                                 carrier.kernel_owned[None].expand(batch, -1), carrier.component_count)
+            coarse = self.coarse_residual(coarse)[:, carrier.kernel_component]
+            latent.extend((local, coarse, temporal))
+            residual_port = torch.sparse.mm(carrier.residual_to_port, effort.T).T
         kernels = self.kernels(torch.cat((static, *latent), dim=2)).flatten(0, 1)
         aligned = []
         for name in TRACE_CHANNELS:
@@ -377,30 +474,32 @@ class UnifiedPhysicsPSE(nn.Module):
             jump = (left[..., :1] - right[..., :1]) * left[..., 1:2] * right[..., 1:2]
             aligned.extend((left, right, jump))
         tags = carrier.port_tags[None].expand(batch, -1, -1)
+        if residual_port is not None:
+            left = residual_port[:, carrier.left, None]
+            right = residual_port[:, carrier.right, None]
+            aligned.extend((left, right, left - right))
         pairs = self.edge_port(torch.cat((*aligned, tags), dim=2))
         known = torch.stack([channels[name][:, carrier.left, 1] + channels[name][:, carrier.right, 1] > 0.
                              for name in TRACE_CHANNELS]).any(dim=0)
+        if residual_port is not None:
+            known = known | (carrier.residual_port_known[carrier.left] | carrier.residual_port_known[carrier.right])
         edge_count = view.edges.shape[1]
         pair_features = pooled_rows(pairs, carrier.edge_id, known, edge_count)
         edge_static = torch.cat((view.edge_features, carrier.block_edges), dim=1)[None].expand(batch, -1, -1)
         message = self.network(kernels, torch.cat((edge_static, pair_features), dim=2).flatten(0, 1), data, edges, ids)
         coord_latent = message.reshape(batch, nodes, -1)[:, carrier.coefficient_owner]
-        signed_block_action = torch.sparse.mm(carrier.action, prepared.effort.T).T
         physical_port = []
         for name in TRACE_CHANNELS:
             values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1], batch * 3)
             projected = torch.sparse.mm(carrier.port_map, values)
             physical_port.append(projected.reshape(width_d, batch, 3).permute(1, 0, 2))
         u = channels["local_U"][:, :, (0, 1, 3)]
-        inputs = torch.cat((coord_latent, prepared.effort[:, :, None], signed_block_action[:, :, None],
+        inputs = torch.cat((coord_latent, effort[:, :, None], signed_block_action[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
-        coordinates = self.decode(inputs).squeeze(-1)
-        if not self.schema.residual_scaled:
-            return coordinates * self.schema.coordinate_scale_m
-        return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
+        return self.decode(inputs).squeeze(-1)
 
     @torch.no_grad()
-    def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None):
+    def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None, time_step_s=None):
         decoder = carrier.binding.decoder
         if operator_sha256 != decoder.operator_sha256 or (global_action is not None
                 and global_action.operator_sha256 != operator_sha256):
@@ -414,7 +513,7 @@ class UnifiedPhysicsPSE(nn.Module):
             return decoder.components(r, np.zeros(decoder.lift.shape[1]))
         seed = global_action(r, operator_sha256=operator_sha256) if global_action is not None else None
         _, r_c = carrier.blocks.complement_rhs(r, seed)
-        prepared = carrier.pack((frame,), r_c[None, :])
+        prepared = carrier.pack((frame,), r_c[None, :], time_step_s=time_step_s)
         if self.schema.residual_scaled and prepared.residual_amplitude.item() == 0.:
             return decoder.components(r, np.zeros(decoder.lift.shape[1]), global_seed=seed)
         w = self(carrier, prepared)[0].cpu().double().numpy()
