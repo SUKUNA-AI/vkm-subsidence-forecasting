@@ -15,6 +15,7 @@ _POINTER = "CURRENT.json"
 _PAYLOAD = "state.npz"
 _BINDING = _PAYLOAD + ".binding.json"
 _MANIFEST = "MANIFEST.json"
+_ADMISSION = "ADMISSION.json"
 _GENERATION = re.compile(r"gen-[0-9a-f]{32}")
 _FILES = {"grouped": (_PAYLOAD, _BINDING), "native": (_PAYLOAD,)}
 
@@ -78,6 +79,7 @@ class CheckpointGeneration:
     kind: str
     payload: Path
     manifest_sha256: str
+    admission: Path | None = None
 
 
 def _existing_generation(root, pointer):
@@ -94,13 +96,18 @@ def _existing_generation(root, pointer):
     if (manifest.get("schema") != "vkm.detached-checkpoint-generation/1" or
             manifest.get("generation") != name or manifest.get("accepted") is not True or
             (parent is not None and (not isinstance(parent, str) or not _GENERATION.fullmatch(parent) or parent == name)) or
-            kind not in _FILES or not isinstance(manifest.get("files"), dict) or
-            set(manifest["files"]) != set(_FILES[kind])):
+            kind not in _FILES or not isinstance(manifest.get("files"), dict)):
         raise ValueError("invalid accepted detached checkpoint manifest")
+    admission = directory/_ADMISSION if _ADMISSION in manifest["files"] else None
+    expected = set(_FILES[kind])
+    if kind == "native" and admission is not None:
+        expected.add(_ADMISSION)
+    if set(manifest["files"]) != expected:
+        raise ValueError("invalid accepted detached checkpoint members")
     for member, digest in manifest["files"].items():
         if _sha(directory/member) != digest:
             raise ValueError(f"detached checkpoint file hash mismatch: {member}")
-    return CheckpointGeneration(name, parent, kind, directory/_PAYLOAD, pointer["manifest_sha256"])
+    return CheckpointGeneration(name, parent, kind, directory/_PAYLOAD, pointer["manifest_sha256"], admission)
 
 
 def resolve_generation(root):
@@ -113,7 +120,14 @@ def resolve_generation(root):
     return _existing_generation(root, pointer)
 
 
-def commit_generation(root, *, expected_parent, kind, write_payload, validate_payload, on_phase=None):
+def reopen_generation(root, generation, manifest_sha256):
+    """Reopen an ancestor using its recorded identity without moving CURRENT."""
+    return _existing_generation(Path(root), dict(schema="vkm.detached-checkpoint-pointer/1",
+                                                  generation=generation, manifest_sha256=manifest_sha256))
+
+
+def commit_generation(root, *, expected_parent, kind, write_payload, validate_payload, on_phase=None,
+                      admission=None):
     """Publish a validated, detached checkpoint. A compare-and-swap checks lineage.
 
     The caller supplies the existing serializer and cold reader for `kind`.
@@ -123,6 +137,8 @@ def commit_generation(root, *, expected_parent, kind, write_payload, validate_pa
     root = Path(root)
     if kind not in _FILES:
         raise ValueError("unsupported detached checkpoint kind")
+    if admission is not None and (kind != "native" or not isinstance(admission, dict)):
+        raise ValueError("only a native generation can carry a structured admission receipt")
     if not root.is_dir():
         raise FileNotFoundError("create a dedicated detached generation directory first")
     notify = on_phase if on_phase is not None else lambda _: None
@@ -140,7 +156,11 @@ def commit_generation(root, *, expected_parent, kind, write_payload, validate_pa
         write_payload(payload, notify)
         validate_payload(payload)
 
-        files = {member: _sha(directory/member) for member in _FILES[kind]}
+        members = _FILES[kind]
+        if admission is not None:
+            _write(directory/_ADMISSION, admission)
+            members = (*members, _ADMISSION)
+        files = {member: _sha(directory/member) for member in members}
         _write(directory/_MANIFEST, dict(schema="vkm.detached-checkpoint-generation/1",
                 generation=name, parent=current_id, kind=kind, accepted=True, files=files))
         _sync_directory(directory)
@@ -160,7 +180,8 @@ def commit_generation(root, *, expected_parent, kind, write_payload, validate_pa
             notify("before_cleaning_pointer_temp")
             pending.unlink(missing_ok=True)
             notify("after_cleaning_pointer_temp")
-        return CheckpointGeneration(name, current_id, kind, payload, manifest_sha)
+        return CheckpointGeneration(name, current_id, kind, payload, manifest_sha,
+                                    directory/_ADMISSION if admission is not None else None)
 
 
 def write_history_generation(model, root, state, *, expected_parent, on_phase=None):

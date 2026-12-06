@@ -100,14 +100,14 @@ def guarded_solver(matrix, digest, dt_s, authority, candidate, calls, *, complet
     return solve
 
 
-def trial_bound(bound, candidates, calls, factor_overrides=None):
+def trial_bound(bound, candidates, calls, factor_overrides=None, *, read_context=False):
     """Shadow only factor.solve on a fresh instance of the production adapter."""
     clone = copy.copy(bound)
     clone.tally = dict(bound.tally)
     factor_cache = {}
     solver_cache = {}
     overrides = factor_overrides or {}
-    needs_context = any(candidate.context_action is not None for candidate in candidates.values())
+    needs_context = read_context or any(candidate.context_action is not None for candidate in candidates.values())
 
     def prepare(dt):
         if dt not in factor_cache:
@@ -149,7 +149,7 @@ def trial_bound(bound, candidates, calls, factor_overrides=None):
 
 
 def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept=None, *,
-                  factor_overrides=None):
+                  factor_overrides=None, read_context=False):
     """Commit accuracy tally only for a guarded trial; retry with native factor if rejected."""
     if candidates and accept is None:
         raise ValueError("A native candidate needs an explicit complete-step admission rule")
@@ -169,7 +169,7 @@ def advance_bound(adopted, bound, fields, begin, end, output, candidates, accept
         setup_started = time.monotonic()
         path = output / tag
         path.mkdir()
-        clone = trial_bound(bound, chosen, calls, factor_overrides=overrides)
+        clone = trial_bound(bound, chosen, calls, factor_overrides=overrides, read_context=read_context)
         snapshot = {name: array.copy() for name, array in fields.items()}
         timing["snapshot_and_setup_s"] = time.monotonic() - setup_started
         started = time.monotonic()

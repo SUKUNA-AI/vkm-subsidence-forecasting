@@ -233,6 +233,7 @@ class BoundInterval:
             require(dict(context.field_sha256) == engine.fields_sha(parent),
                     'Native substep modified its physical parent')
             trace.append({**context.provenance(),
+                          'cohort_tags': list(context.cohort_tags),
                           'parent_field_sha256': dict(context.field_sha256),
                           'result_field_sha256': engine.fields_sha(updated)})
             return updated, summary
