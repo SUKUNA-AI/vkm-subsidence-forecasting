@@ -64,7 +64,10 @@ def retained_tet_forms(
         maxwell = elastic.copy()
         maxwell[:3, :3] -= young_pa / (3.0 * (1.0 - 2.0 * poisson))
 
-    parent_volume, gradient = _tet_geometry(xyz)
+    order = _orient(xyz, np.arange(4))
+    parent_volume, oriented_gradient = _tet_geometry(xyz[order])
+    gradient = np.empty_like(oriented_gradient)
+    gradient[order] = oriented_gradient
     full_moment2 = parent_volume / 20.0 * (np.ones((4, 4)) + np.eye(4))
     retained = np.eye(4)[None]
     expected_moment2 = full_moment2

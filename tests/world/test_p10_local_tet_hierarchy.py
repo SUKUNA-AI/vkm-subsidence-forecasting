@@ -45,3 +45,12 @@ def test_cut_support_uses_frozen_affine_gram_and_retained_volume():
     args['frozen_barycentric_moment2'] = moment2 * 1.01
     with pytest.raises(ValueError, match='differs from frozen affine Gram'):
         retained_tet_forms(VERTICES, [(0, 1)], **PARAMETERS, **args)
+
+
+def test_native_negative_orientation_preserves_physical_node_order():
+    order = [0, 2, 1, 3]
+    old = retained_tet_forms(VERTICES, [(0, 2)], **PARAMETERS)
+    new = retained_tet_forms(VERTICES[order], [(0, 1)], **PARAMETERS)
+    dofs = np.r_[(3 * np.array(order)[:, None] + np.arange(3)).ravel(), np.arange(12, 15)]
+    np.testing.assert_allclose(new.stiffness, old.stiffness[np.ix_(dofs, dofs)], atol=1e-8)
+    np.testing.assert_allclose(new.body_force, old.body_force[dofs], atol=1e-10)
