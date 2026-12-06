@@ -41,6 +41,8 @@ class SurfaceSupport:
     constant_mode: np.ndarray | None = None
     location_digest: str = field(init=False)
     operator_digest: str = field(init=False)
+    trace_digest: str = field(init=False)
+    geometry_digest: str = field(init=False)
 
     def __init__(self, ids, xy_m, frame_id, datum_id, vertical_operator,
                  mask=None, boundary=None, triangles=None, constant_mode=None):
@@ -103,9 +105,13 @@ class SurfaceSupport:
             object.__setattr__(self, name, value)
         object.__setattr__(self, "location_digest",
                            signature(dict(ids=ids, xy=array_digest(xy), frame=frame_id, datum=datum_id)))
-        object.__setattr__(self, "operator_digest",
-                           signature(dict(shape=operator.shape, matrices=[array_digest(x) for x in
-                                          (operator.indptr, operator.indices, operator.data)])))
+        trace_digest = signature([array_digest(x) for x in (operator.indptr, operator.indices, operator.data)])
+        object.__setattr__(self, "trace_digest", trace_digest)
+        object.__setattr__(self, "operator_digest", signature(dict(shape=operator.shape, trace=trace_digest)))
+        object.__setattr__(self, "geometry_digest",
+                           signature(dict(location=self.location_digest,
+                                          triangles=None if triangles is None else array_digest(triangles),
+                                          boundary=None if boundary is None else array_digest(boundary))))
 
     @property
     def vertical_operator(self):
@@ -155,6 +161,11 @@ def bind_c1_surfaces(*, xy_m, triangles, frame_id, vertical_raw_dofs, raw_size,
     field = SurfaceSupport.from_raw_nodes((f"C1:{i}" for i in range(len(nodes))), nodes,
                                           frame_id, datum_id, vertical_raw_dofs, raw_size,
                                           triangles=triangles)
+    stations_xy = np.asarray(station_xy_m)
+    tolerance_m = 32 * np.finfo(np.float64).eps * np.max(np.abs(nodes), initial=1.)
+    if (stations_xy.shape != (len(station_ids), 2)
+            or not np.allclose(trace @ nodes, stations_xy, atol=tolerance_m, rtol=0.)):
+        raise ValueError("Station support must reproduce its declared C1 location")
     operator = sparse.csr_matrix((trace.data, (trace.row, np.asarray(vertical_raw_dofs)[trace.col])),
                                  shape=(len(station_ids), raw_size))
     profile = SurfaceSupport(station_ids, station_xy_m, frame_id, datum_id, operator)
@@ -229,10 +240,13 @@ def _validate_pair(previous, current):
 
 def _difference(current, previous):
     support = current.support
-    if support.operator_digest == previous.support.operator_digest:
+    if support.trace_digest == previous.support.trace_digest:
         # Project the small native increment in FP64 before subtracting interpolated values.
-        delta = -np.asarray(support._vertical_operator @
-                            (current.raw_displacement_m - previous.raw_displacement_m))
+        operator = support._vertical_operator
+        if operator.shape[1] > previous.support._vertical_operator.shape[1]:
+            operator = previous.support._vertical_operator
+        width = operator.shape[1]
+        delta = -np.asarray(operator @ (current.raw_displacement_m[:width] - previous.raw_displacement_m[:width]))
         return np.where(support.mask & previous.support.mask, delta, np.nan)
     return current.model_settlement_m - previous.model_settlement_m
 
@@ -256,12 +270,18 @@ def surface_series(epochs, *, requested_clock_s, stop_reason=None, tie_tolerance
     zero = np.zeros(size)
     physical = np.where(origin.support.mask, 0., np.nan)
     rows = []
+    geometries = {}
     seen = set()
     previous = None
     for current in epochs:
         if current.generation in seen:
             raise ValueError("Repeated generation in a causal surface series")
         seen.add(current.generation)
+        geometry = current.support.geometry_digest
+        if geometry not in geometries:
+            support = current.support
+            geometries[geometry] = dict(triangles=None if support.triangles is None else support.triangles.tolist(),
+                                        boundary_mask=None if support.boundary is None else support.boundary.tolist())
         down = current.model_settlement_m
         rate = jump = transfer = None
         dt = 0
@@ -284,6 +304,7 @@ def surface_series(epochs, *, requested_clock_s, stop_reason=None, tie_tolerance
         rows.append(dict(
             generation=current.generation, parent_generation=current.parent_generation,
             representation_id=current.representation_id, operator_digest=current.support.operator_digest,
+            geometry_digest=geometry,
             clock_s=current.clock_s, dt_s=dt, transition=current.transition,
             coverage_mask=current.support.mask.tolist(), model_settlement_m=_finite_list(down),
             relative_to_origin_m=_finite_list(relative), relative_mean_m=mean,
@@ -299,6 +320,7 @@ def surface_series(epochs, *, requested_clock_s, stop_reason=None, tie_tolerance
                 support_digest=support.location_digest, support_ids=list(support.ids),
                 boundary_mask=None if support.boundary is None else support.boundary.tolist(),
                 triangles=None if support.triangles is None else support.triangles.tolist(),
+                geometries=geometries,
                 centering_mask=centering_mask.tolist(),
                 support_xy_m=support.xy_m.tolist(), requested_clock_s=requested_clock_s,
                 achieved_clock_s=epochs[-1].clock_s, stop_reason=stop_reason, epochs=rows)

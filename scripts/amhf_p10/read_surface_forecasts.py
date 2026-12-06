@@ -106,7 +106,7 @@ def build_supports(geometry_pin, station_pin, trace_pin, raw_size):
         return surface, profile, geometry["geometry_id"].item(), geometry["vertical_frame"].item()
 
 
-def reproduce(p09):
+def reproduce(p09, kr2_forecast=None):
     ordinary = read(p09 / "forecast_01/RESUME_00.json")
     tail = read(p09 / "x15_time_01/RESUME.json")
     require(ordinary["no_field_controls_opened"] is True and ordinary["archived_future_state_opened"] is False
@@ -124,17 +124,20 @@ def reproduce(p09):
     reading = [[], []]
     genealogy = []
 
-    def append(record, native_parent, transition, reporting_parent=None):
-        raw = load_record(record, native_parent)
-        for epochs, support in zip(reading, supports[:2], strict=True):
+    def append(record, native_parent, transition, reporting_parent=None, *, raw=None,
+               selected_supports=None, representation="P09_C1_FIVE_WEDGE_ENRICHMENT", budget=None):
+        if raw is None:
+            raw = load_record(record, native_parent)
+        for epochs, support in zip(reading, selected_supports or supports[:2], strict=True):
             epochs.append(observe_accepted(
                 support, raw, trajectory_id="P09_B23_DETACHED_LOCAL_REFINEMENT",
-                representation_id="P09_C1_FIVE_WEDGE_ENRICHMENT",
+                representation_id=representation,
                 generation=record["generation"], parent_generation=reporting_parent or native_parent,
                 clock_s=record["clock_s"], transition=transition, accepted=True))
         genealogy.append({k: record[k] for k in ("generation", "manifest_sha256", "clock_s", "identity")}
                          | {"native_parent": native_parent, "reporting_parent": reporting_parent or native_parent,
-                            "state_sha256": record["payload"]["sha256"]})
+                            "state_sha256": record["payload"]["sha256"],
+                            "budget_m": dict(budget) if budget is not None else None})
 
     first = read(checked(ordinary["steps"][0]))
     genesis = cloned_origin(p09 / "forecast_01/generations" / first["parent_generation"] / "state.npz", qualified)
@@ -146,7 +149,7 @@ def reproduce(p09):
         require(pair["status"] == "PASS" and pair["parent_generation"] == previous["generation"]
                 and pair["start_s"] == previous["clock_s"] and pair["end_s"] == last["clock_s"],
                 "Forecast series includes a non-admitted or non-causal P09 pair")
-        append(last, previous["generation"], "INTERVAL")
+        append(last, previous["generation"], "INTERVAL", budget=pair["tally_m"])
         previous = last
     alias = tail["cloned_genesis"]
     require(previous == tail["original_frontier"] == ordinary["endpoint"]
@@ -160,7 +163,7 @@ def reproduce(p09):
         require(pair["original_gate"] == "PASS" and pair["parent_generation"] == previous["generation"]
                 and pair["from_s"] == previous["clock_s"] and pair["to_s"] == last["clock_s"],
                 "Forecast series includes a non-admitted or non-causal X15 pair")
-        append(last, previous["generation"], "INTERVAL")
+        append(last, previous["generation"], "INTERVAL", budget=pair["tally_m"])
         previous = last
     require(previous == tail["own_last_accepted"] and previous["clock_s"] == tail["native_epoch_end"],
             "X15 frontier differs from the final admitted state")
@@ -168,7 +171,81 @@ def reproduce(p09):
     refused = tail["refused_original_guard"]
     require(refused["status"] == "HOLD" and refused["clock_s"] == previous["clock_s"] < horizon,
             "Expected the original-guard refused continuation")
-    surface, profile = (surface_series(epochs, requested_clock_s=horizon, stop_reason=refused["reason"])
+    reason = refused["reason"]
+    extra_intervals = 0
+    kr2_evidence = None
+    if kr2_forecast is not None:
+        from vkm_world.representations.world0.forecast_runtime import ForecastRuntime
+
+        assembly_path = kr2_forecast / "ASSEMBLY.json"
+        assembly = read(assembly_path)
+        witness = assembly["physical_support"]
+        width = assembly["raw_dof"]
+        coarse_width = previous["layout"]["U"][0]
+        with np.load(checked(locator["surface"]), allow_pickle=False) as g:
+            idx = g["horizon_names"].tolist().index("SURFACE")
+            top_z = float(np.min(g["z"][:, idx]))
+        require(assembly["state"] == previous["payload"] and assembly["clock_s"] == previous["clock_s"]
+                and assembly["no_added_c4_event"] is True and width == coarse_width + assembly["tail_dof"]
+                and witness["new_edge_basis_has_compact_support"] is True
+                and witness["overlap_with_existing_surface_wedge_tail_count"] == 0
+                and witness["tet_patch_z_range_m"][1] < min(top_z, witness["five_wedge_z_range_m"][0]),
+                "KrII enrichment needs a positive separation from every bound surface support")
+        extended = build_supports(locator["surface"], locator["observation_support"],
+                                  initial["pins"]["trace"], width)
+        require(all(a.trace_digest == b.trace_digest and a.geometry_digest == b.geometry_digest
+                    for a, b in zip(supports[:2], extended[:2], strict=True)),
+                "KrII refinement changed a supported C1 or PL12 trace coefficient")
+        runtime = ForecastRuntime(kr2_forecast / "accepted", trajectory_id="P10/P09-own-PL12-KrII-L1")
+        generations = iter(runtime.accepted_states())
+        alias = next(generations)
+        require(alias.admission["transition"] == "ORIGIN" and alias.admission["source_sha256"] == previous["payload"]["sha256"]
+                and alias.clock_s == previous["clock_s"] and alias.admission["fields"] == previous["fields"],
+                "P10 runtime origin does not restore the full P09 frontier")
+        # The identical runtime ORIGIN is represented as an alias in source provenance, not another sampled epoch.
+        logical_parent = previous["generation"]
+        kr2_evidence = dict(assembly_sha256=digest(assembly_path), aliased_origin=alias.generation,
+                            c1_surface_min_z_m=top_z, local_support=witness)
+        accepted_intervals = []
+        frontier = alias
+        for state in generations:
+            transition = state.admission["transition"]
+            require(state.event_cursor == alias.event_cursor and len(state.fields["U"]) == width
+                    and transition == ("TRANSFER" if logical_parent == previous["generation"] else "INTERVAL"),
+                    "D04 readback must stay on the admitted refined carrier with no calendar event")
+            record = dict(generation=state.generation, manifest_sha256=state.manifest_sha256,
+                          clock_s=state.clock_s, identity=state.admission["identity"],
+                          payload=dict(sha256=digest(kr2_forecast / "accepted" / state.generation / "state.npz")))
+            append(record, state.parent_generation, transition, reporting_parent=logical_parent, raw=state.fields["U"],
+                   selected_supports=extended[:2], representation=state.identity.representation_sha256,
+                   budget=state.budget)
+            logical_parent = state.generation
+            extra_intervals += int(transition == "INTERVAL")
+            if transition == "INTERVAL":
+                accepted_intervals.append(state.generation)
+            frontier = state
+        terminal = kr2_forecast / "D04_RESUME.json"
+        reason = "D04 has no complete admitted terminal receipt"
+        if terminal.is_file():
+            disposition = read(terminal)
+            require(checked(disposition["accepted_pointer"]) == kr2_forecast / "accepted/CURRENT.json"
+                    and disposition["actual_clock_s"] == frontier.clock_s
+                    and disposition["final_generation"] == frontier.generation
+                    and disposition["final_manifest_sha256"] == frontier.manifest_sha256
+                    and disposition["final_field_sha256"] == frontier.admission["fields"]
+                    and disposition["calendar_written"] is False
+                    and disposition["exact_original_strain_gate"] == .05
+                    and [item["generation"] for item in disposition["accepted_steps"]] == accepted_intervals,
+                    "D04 terminal specific to this generation chain is required")
+            kr2_evidence["terminal_receipt"] = digest(terminal)
+            kr2_evidence["terminal_status"] = disposition["status"]
+            if frontier.clock_s == horizon:
+                require(disposition["status"] == "PASS_2010_OWN_P09" and disposition["cold_reopen_all_116_fields"],
+                        "The admitted 2010 endpoint must have a verified cold restart")
+                reason = None
+            else:
+                reason = disposition["stop_reason"] or disposition["status"]
+    surface, profile = (surface_series(epochs, requested_clock_s=horizon, stop_reason=reason)
                         for epochs in reading)
     epoch2007 = read(checked(ordinary["target_years"]["2007"]))
     row2007 = next(row for row in profile["epochs"] if row["generation"] == epoch2007["native"]["generation"])
@@ -178,7 +255,8 @@ def reproduce(p09):
     return dict(surface=surface, profile=profile, provenance=genealogy, c1=supports[2],
                 displacement_gauge=supports[3], origin_source=qualified["payload"]["sha256"],
                 profile_2007_archived_difference_m=error, refused=refused["actual_localized_native_point"],
-                native_intervals=len(ordinary["steps"]) + len(tail["accepted_pairs"]),
+                native_intervals=len(ordinary["steps"]) + len(tail["accepted_pairs"]) + extra_intervals,
+                p10_kr2_intervals=extra_intervals, p10_kr2_binding=kr2_evidence,
                 score_status="NOT_RUN", field_observations_opened=False)
 
 
@@ -268,8 +346,12 @@ def main():
     parser.add_argument("archive", type=Path, help="Local P09 refine directory")
     parser.add_argument("output", type=Path, help="New private JSON output")
     parser.add_argument("--scenario-closure", type=Path, help="Read the separate published H05 scenario")
+    parser.add_argument("--kr2-forecast", type=Path, help="Append an admitted P10 KrII continuation")
     args = parser.parse_args()
-    result = (scenario_final(args.scenario_closure, args.archive) if args.scenario_closure else reproduce(args.archive))
+    if args.scenario_closure and args.kr2_forecast:
+        parser.error("H05 and the P09 forecast are separate trajectories")
+    result = (scenario_final(args.scenario_closure, args.archive) if args.scenario_closure
+              else reproduce(args.archive, args.kr2_forecast))
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, allow_nan=False, ensure_ascii=False)
         stream.write("\n")

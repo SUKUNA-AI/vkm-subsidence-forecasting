@@ -5,7 +5,9 @@ import pytest
 from scipy import sparse
 
 from vkm_world.observations.surface import surface_kinematics
-from vkm_world.representations.world0.forecast_surface import SurfaceSupport, observe_accepted, surface_series
+from vkm_world.representations.world0.forecast_surface import (
+    SurfaceSupport, bind_c1_surfaces, observe_accepted, surface_series,
+)
 from vkm_world.uncertainty.nroy import Rule, verdict_with_bounds
 from vkm_world.uncertainty.p03_inverse import screen_linear_observations
 
@@ -100,6 +102,22 @@ def test_empty_common_mask_and_sparse_mutation_keep_binding():
     assert rows["centering_mask"] == [False] * 4
     for row in rows["epochs"]:
         assert row["relative_mean_m"] is None and row["centered_relative_m"] == [None] * 4
+
+
+def test_c1_station_location_and_exact_zero_extension_on_an_interior_refinement():
+    kwargs = dict(xy_m=XY, triangles=TRIANGLES, frame_id="LOCAL", vertical_raw_dofs=np.arange(4),
+                  station_ids=("center",), station_xy_m=[[.5, .5]], station_weights=[[.5, 0., .5, 0.]])
+    _, s0 = bind_c1_surfaces(raw_size=4, **kwargs)
+    _, s1 = bind_c1_surfaces(raw_size=5, **kwargs)
+    assert s0.trace_digest == s1.trace_digest and s0.operator_digest != s1.operator_digest
+    with pytest.raises(ValueError, match="declared C1 location"):
+        bind_c1_surfaces(raw_size=4, **dict(kwargs, station_xy_m=[[0., 0.]]))
+    changed = np.nextafter(32., np.inf)
+    earlier = epoch(s0, [32., 0., 64., 0.], "a", 0, "ORIGIN")
+    later = epoch(s1, [changed, 0., 64., 0., 5000.], "b", 0, "TRANSFER", parent="a")
+    row = surface_series([earlier, later], requested_clock_s=0)["epochs"][-1]
+    assert row["numerical_transfer_offset_m"] == [-(changed - 32.) / 2]
+    assert row["physical_change_from_origin_m"] == [0.]
 
 
 def test_plane_and_piecewise_bowl_have_signed_slope_and_expected_laplacian():
