@@ -13,7 +13,7 @@ import torch
 from scripts.amhf_p11.run_hybrid_b23 import EquilibratedPcg
 from scripts.amhf_p12.native_bank import load_family, put, sha
 from scripts.amhf_p12.selection import POLICY, TASK_COUNT
-from scripts.amhf_p12.sparse_train import CSRAction
+from scripts.amhf_p12.sparse_train import CSRAction, partition_global_action
 from vkm_world.representations.world0.correction_contract import guarded_correction
 from vkm_world.representations.world0.forecast_learning import (
     FixedPartitionSeed, LocalCorrectionReach, best_residual_line, best_residual_modes, measure_seed_gain,
@@ -86,7 +86,10 @@ def run(args):
         decoder = case.binding.decoder
         a = decoder.matrix
         gpu_operator = CSRAction(a, device)
-        anchor = FixedPartitionSeed(case.mechanics, getattr(family, "global_action", None))
+        global_action = getattr(family, "global_action", None)
+        if global_action is None and weights["run_config"].get("selection_metric") == POLICY:
+            global_action = partition_global_action(case.mechanics, family.capability)
+        anchor = FixedPartitionSeed(case.mechanics, global_action)
         reach = LocalCorrectionReach(decoder)
         pcg = EquilibratedPcg(a, family.capability, args.maxiter, partition_mechanics=case.mechanics,
                               diagnostic_interval=8)

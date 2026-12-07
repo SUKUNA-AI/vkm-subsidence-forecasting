@@ -721,7 +721,7 @@ def train(args, plan, model, device):
     if full_dev:
         selection_metric = FULL_DEV_POLICY
         run_config.update(selection_metric=selection_metric, native_curriculum=CURRICULUM,
-                          scheduler_revision="fixed_cosine_clamped")
+                          scheduler_revision="fixed_cosine_clamped", sampler_revision="native_load_strata_v1")
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -732,9 +732,16 @@ def train(args, plan, model, device):
     best = 1. if full_dev else float("inf")
     completed_epoch = 0
     sizes = [group.n for group in data["train"]]
+    native_strata = [] if full_dev else None
+    if full_dev:
+        for batch in data["train"]:
+            original = batch.family.record.get("original_tasks", batch.n)
+            n_predictor = 0 if batch.family.predictor_u is None else len(batch.family.predictor_u)
+            native_strata.append((original, n_predictor) if original < batch.n else None)
 
     def cursor_at(epoch, steps):
-        order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation)
+        order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation,
+                                        native_strata=native_strata)
         return dict(epoch=epoch, next_update=0, completed_steps=steps, loss_sum=0., loss_count=0,
                     sampler_order=order, sampler_state=sampler)
 
@@ -915,7 +922,9 @@ def train(args, plan, model, device):
                     finish(status)
                     return
                 update = order[cursor["next_update"]]
+                update_start = monotonic()
                 losses = []
+                task_kinds = []
                 optimizer.zero_grad(set_to_none=True)
                 for group, ids in update:
                     if stop_requested():
@@ -924,6 +933,10 @@ def train(args, plan, model, device):
                         finish("PARTIAL_TIMEBOX")
                         return
                     sample_ids = torch.as_tensor(ids, device=device)
+                    if full_dev:
+                        batch = data["train"][group]
+                        task_kinds.extend(dict(family=batch.scope["carrier"], index=index,
+                                               kind=batch.family.sample_class(index)) for index in ids)
                     loss = data["train"][group].loss(model, sample_ids,
                                                      **({"epoch": cursor["epoch"]} if full_dev else {}))
                     if not torch.isfinite(loss).item():
@@ -957,7 +970,9 @@ def train(args, plan, model, device):
                     put(result_path, report)
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
                                   "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm,
-                                  "learning_rate": scheduler.get_last_lr()[0]}), flush=True)
+                                  "learning_rate": scheduler.get_last_lr()[0],
+                                  **({"tasks": task_kinds, "seconds": monotonic()-update_start} if full_dev else {})}),
+                      flush=True)
             if stop_requested():
                 save_boundary()
                 finish("PARTIAL_TIMEBOX")

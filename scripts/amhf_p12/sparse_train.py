@@ -464,17 +464,35 @@ def restore_rng(state, device):
         torch.cuda.set_rng_state_all([item.cpu() for item in cuda])
 
 
-def epoch_schedule(sizes, seed, epoch, batch_size, accumulation):
+def epoch_schedule(sizes, seed, epoch, batch_size, accumulation, *, native_strata=None):
     """Store the reproducible ragged order until the entire epoch is committed."""
     rng = np.random.default_rng(seed + epoch)
     updates = []
+    probes = []
     for group in rng.permutation(len(sizes)):
         group = int(group)
         sample_order = rng.permutation(sizes[group]).tolist()
+        if native_strata is not None and native_strata[group] is not None:
+            original, predictors = native_strata[group]
+            strata = [[], [], []]
+            for index in sample_order:
+                strata[0 if index < original else 1 if index < original + predictors else 2].append(index)
+            # Start each native family with both new load types. Spread the
+            # rest through its full original permutation, once per epoch.
+            leading = [stratum.pop() for stratum in strata[1:] if stratum]
+            new = [index for stratum in strata[1:] for index in stratum]
+            rng.shuffle(new)
+            sample_order = strata[0]
+            for offset, index in enumerate(new, 1):
+                position = offset * original // (len(new) + 1) + offset - 1
+                sample_order.insert(position, index)
+            starters = [leading[i:i+batch_size] for i in range(0, len(leading), batch_size)]
+            probes.extend([[(group, indices) for indices in starters[i:i+accumulation]]
+                           for i in range(0, len(starters), accumulation)])
         batches = [sample_order[i:i+batch_size] for i in range(0, len(sample_order), batch_size)]
         updates.extend([[(group, indices) for indices in batches[i:i+accumulation]]
                         for i in range(0, len(batches), accumulation)])
-    return updates, rng.bit_generator.state
+    return probes + updates, rng.bit_generator.state
 
 
 def write_checkpoint(path, payload):

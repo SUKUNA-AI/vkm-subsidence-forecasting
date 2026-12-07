@@ -26,7 +26,8 @@ FAMILY_GROUP = {"B08": "B08_RETAINED", "B18": "B18_B19_COMMON", "B19": "B18_B19_
 
 
 def pin(path):
-    return {"path": str(Path(path).resolve()), "sha256": sha(path)}
+    resolved = Path(path).resolve()
+    return {"path": str(resolved), "sha256": sha(resolved)}
 
 
 def put(path, data):

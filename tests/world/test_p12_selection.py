@@ -54,10 +54,22 @@ class ToyModel(torch.nn.Linear):
 class TrainRows:
     n = 8
     scope = {"carrier": "B18"}
+    family = SimpleNamespace(record={}, predictor_u=None, sample_class=lambda _: "compatible")
 
     def loss(self, model, ids, *, epoch):
         assert epoch == 1
         return (model.weight - (ids.float().mean() + torch.rand(()) + 1.)).square().mean()
+
+
+def test_native_load_sampler_visits_full_population_and_exercises_both_new_strata():
+    updates, state = training.epoch_schedule([92, 63], 44, 1, 1, 1,
+                                             native_strata=[(80, 5), (51, 5)])
+    assert (updates, state) == training.epoch_schedule([92, 63], 44, 1, 1, 1,
+                                                      native_strata=[(80, 5), (51, 5)])
+    for group, original, total in ((0, 80, 92), (1, 51, 63)):
+        first = [ids[0] for update in updates[:4] for g, ids in update if g == group]
+        assert original <= first[0] < original + 5 <= first[1]
+        assert sorted(ids[0] for update in updates for g, ids in update if g == group) == list(range(total))
 
 
 class DevRows:
