@@ -44,7 +44,7 @@ SHAPES = ((2, 2, 2), (3, 2, 2), (3, 3, 2), (3, 3, 3), (4, 3, 3), (4, 4, 3))
 CONTRASTS = (1., 3., 12., 50., 200., 1000., 5000., 50000.)
 AMPLITUDES = (1e-10, 1e-7, 1e-4, .01, 1., 10., 100., 1000.)
 METRICS = ("residual", "weighted_residual", "motion", "energy", "surface", "ports", "protected")
-EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16")
+EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16", "resident-bf16-static")
 
 
 def digest(path):
@@ -709,7 +709,9 @@ def train(args, plan, model, device):
     optimized = execution_policy != "reference"
     if optimized and not full_dev:
         raise ValueError("Resident precision policies require the whole-domain native curriculum")
-    if execution_policy == "resident-bf16" and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+    if execution_policy.startswith("resident-bf16") and (
+        device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
+    ):
         raise ValueError("BF16 neural execution requires device-native BF16 support")
     initial_sha = digest(args.initial_checkpoint) if args.initial_checkpoint else None
     if full_dev:

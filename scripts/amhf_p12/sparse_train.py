@@ -472,7 +472,8 @@ class NativeSparseBatch:
     def _decoded_modes(self, model, carrier, prepared, physics):
         with torch.autocast(self.device.type, dtype=torch.bfloat16,
                             enabled=self.execution_policy == "resident-bf16"):
-            modes = model(carrier, prepared, separate_overlap=True)
+            precision = {"neural_precision": "bf16-static"} if self.execution_policy == "resident-bf16-static" else {}
+            modes = model(carrier, prepared, separate_overlap=True, **precision)
         if self.resident_hot_path:
             return physics.correction(torch.cat(modes).double()).chunk(2)
         return tuple(physics.correction(mode.double()) for mode in modes)
