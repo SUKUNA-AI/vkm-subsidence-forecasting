@@ -224,13 +224,15 @@ class ResidentFrames:
     residual_amplitude: torch.Tensor | None = None
     carrier_token: object | None = None
     temporal: torch.Tensor | None = None
+    share_signed_context: bool = False
 
     def select(self, rows):
         amplitude = self.residual_amplitude
         return ResidentFrames(tuple(field.index_select(0, rows) for field in self.fields),
                               self.effort.index_select(0, rows),
                               None if amplitude is None else amplitude.index_select(0, rows), self.carrier_token,
-                              None if self.temporal is None else self.temporal.index_select(0, rows))
+                              None if self.temporal is None else self.temporal.index_select(0, rows),
+                              self.share_signed_context)
 
 
 @dataclass(frozen=True)
@@ -490,7 +492,7 @@ class ResidentPSECarrier:
 
         fields = tuple(batch(field) for field in zip(*(frame.fields for frame in frames), strict=True))
         temporal = batch(tuple(frame.temporal for frame in frames)) if self.schema.residual_conditioned else None
-        return ResidentFrames(fields, effort, amplitude, self._frame_token, temporal)
+        return ResidentFrames(fields, effort, amplitude, self._frame_token, temporal, share_signed_context=True)
 
     def pack(self, frames, complement_rhs, *, time_step_s=None):
         frames = tuple(frames)
@@ -658,10 +660,15 @@ class UnifiedPhysicsPSE(nn.Module):
                 raise ValueError("Residual-conditioned frame lacks masked temporal context")
             # Antisymmetrize the complete graph response at fixed physical context.
             # Both signs share one graph invocation and the same weights and masks.
-            fields = tuple(torch.cat((x, x), dim=0) for x in prepared.fields)
-            context = torch.cat((prepared.temporal, prepared.temporal), dim=0)
+            fields = prepared.fields
+            context = prepared.temporal
+            share = prepared.share_signed_context
+            if not share:
+                fields = tuple(torch.cat((x, x), dim=0) for x in fields)
+                context = torch.cat((context, context), dim=0)
             both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
-                                     ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+                                     ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
+                                     share_signed_context=share)
             if separate_overlap:
                 modes = []
                 for mode in both:
@@ -677,16 +684,22 @@ class UnifiedPhysicsPSE(nn.Module):
             return coordinates * self.schema.coordinate_scale_m
         return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
-    def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False):
+    def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False,
+                     share_signed_context=False):
         view = carrier.view
         batch, width_d = effort.shape
         data, edges, ids = carrier.hierarchy(batch)
         nodes = carrier.level_sizes[0]
+        physical_batch = batch // 2 if share_signed_context else batch
+
+        def signed_context(value):
+            return torch.cat((value, value), dim=0) if share_signed_context else value
+
         channels = {spec.name: rows for spec, rows in zip(self.schema.specs, fields, strict=True)}
         latent = []
         for encode, rows, owner in zip(self.fields, fields, carrier._owners, strict=True):
             known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
-            latent.append(pooled_rows(encode(rows), owner, known_or_absent, nodes))
+            latent.append(signed_context(pooled_rows(encode(rows), owner, known_or_absent, nodes)))
         static = view.static_features[None].expand(batch, -1, -1)
         signed_block_action = _graph_spmm(carrier.action, effort.T).T
         residual_port = None
@@ -714,7 +727,7 @@ class UnifiedPhysicsPSE(nn.Module):
             coarse = pooled_rows(local, carrier.kernel_component,
                                  carrier.kernel_owned[None].expand(batch, -1), carrier.component_count)
             coarse = self.coarse_residual(coarse)[:, carrier.kernel_component]
-            latent.extend((local, coarse, temporal))
+            latent.extend((local, coarse, signed_context(temporal)))
             residual_port = _graph_spmm(carrier.residual_to_port, effort.T).T
         kernels = self.kernels(torch.cat((static, *latent), dim=2)).flatten(0, 1)
         aligned = []
@@ -723,6 +736,8 @@ class UnifiedPhysicsPSE(nn.Module):
             left, right = rows[:, carrier.left], rows[:, carrier.right]
             jump = (left[..., :1] - right[..., :1]) * left[..., 1:2] * right[..., 1:2]
             aligned.extend((left, right, jump))
+        if share_signed_context:
+            aligned = [signed_context(torch.cat(aligned, dim=2))]
         tags = carrier.port_tags[None].expand(batch, -1, -1)
         if residual_port is not None:
             left = residual_port[:, carrier.left, None]
@@ -731,6 +746,7 @@ class UnifiedPhysicsPSE(nn.Module):
         pairs = self.edge_port(torch.cat((*aligned, tags), dim=2))
         known = torch.stack([channels[name][:, carrier.left, 1] + channels[name][:, carrier.right, 1] > 0.
                              for name in TRACE_CHANNELS]).any(dim=0)
+        known = signed_context(known)
         if residual_port is not None:
             known = known | (carrier.residual_port_known[carrier.left] | carrier.residual_port_known[carrier.right])
         edge_count = view.edges.shape[1]
@@ -740,10 +756,11 @@ class UnifiedPhysicsPSE(nn.Module):
         coord_latent = message.reshape(batch, nodes, -1)[:, carrier.coefficient_owner]
         physical_port = []
         for name in TRACE_CHANNELS:
-            values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1], batch * 3)
+            values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1],
+                                                                             physical_batch * 3)
             projected = _graph_spmm(carrier.port_map, values)
-            physical_port.append(projected.reshape(width_d, batch, 3).permute(1, 0, 2))
-        u = channels["local_U"][:, :, (0, 1, 3)]
+            physical_port.append(signed_context(projected.reshape(width_d, physical_batch, 3).permute(1, 0, 2)))
+        u = signed_context(channels["local_U"][:, :, (0, 1, 3)])
         inputs = torch.cat((coord_latent, effort[:, :, None], signed_block_action[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
         correction = _mechanical_head(self.decode, inputs).squeeze(-1)

@@ -87,15 +87,20 @@ def test_device_packing_retains_model_actions_and_autograd(physical_domain):
     n = len(domain.permuted_rows)
     coordinates = np.arange(n)
     frame = domain.frame(np.sin(coordinates) * .001, None, dt_s=1000)
+    next_frame = domain.frame(np.cos(coordinates) * .002, np.sin(coordinates) * .01, dt_s=2000)
     r = np.stack((np.cos(coordinates), np.sin(coordinates)))
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(741)
         model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).eval()
     carrier = domain.resident(model, device="cpu", capability=capability)
-    staged = carrier.stage_frame(frame, time_step_s=1000)
-    old = model(carrier, carrier.pack((frame,) * 2, r, time_step_s=1000), separate_overlap=True)
+    staged = (carrier.stage_frame(frame, time_step_s=1000), carrier.stage_frame(next_frame, time_step_s=2000))
+    observed = []
+    hook = model.fields[0].register_forward_pre_hook(lambda module, args: observed.append(args[0].shape[0]))
+    old = model(carrier, carrier.pack((frame, next_frame), r, time_step_s=(1000, 2000)), separate_overlap=True)
     inputs = torch.from_numpy(r).requires_grad_()
-    new = model(carrier, carrier.pack_device((staged,) * 2, inputs), separate_overlap=True)
+    new = model(carrier, carrier.pack_device(staged, inputs), separate_overlap=True)
+    hook.remove()
+    assert observed == [4, 2]
     for left, right in zip(old, new, strict=True):
         torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-11)
     weights = (model.overlap_encoder[0].weight, model.decode[-1].weight)
