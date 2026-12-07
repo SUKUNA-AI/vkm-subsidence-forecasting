@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from shutil import copyfile
+import sys
 from time import perf_counter
 import json
 
@@ -112,6 +114,11 @@ class NativeFamily:
     direct_solution: np.ndarray
     diagonal_scale: np.ndarray
     capability: object
+    material_context: object = None
+    additional_rhs: np.ndarray | None = None
+    additional_solution: np.ndarray | None = None
+    predictor_u: np.ndarray | None = None
+    predictor_q: np.ndarray | None = None
 
     @property
     def task_count(self):
@@ -124,6 +131,9 @@ class NativeFamily:
     def sample(self, index):
         if not 0 <= index < self.task_count:
             raise IndexError("RHS index outside the bound native family")
+        additional = index - self.record.get("original_tasks", self.task_count)
+        if additional >= 0:
+            return self.additional_rhs[additional].copy(), self.additional_solution[additional].copy()
         if index < len(self.direct_rhs):
             return self.direct_rhs[index].copy(), self.direct_solution[index].copy()
         # d is prescribed in scaled solver coordinates. A*d is the exactly
@@ -131,6 +141,12 @@ class NativeFamily:
         profile = pattern(self.xyz, self.raw_addresses, self.U, self.Q, self.record["seed"], index)
         target = self.diagonal_scale * profile
         return self.matrix @ target, target
+
+    def sample_state(self, index):
+        extra = index - self.record.get("original_tasks", self.task_count)
+        if self.predictor_u is not None and 0 <= extra < len(self.predictor_u):
+            return self.predictor_u[extra], self.predictor_q[extra]
+        return self.U, self.Q
 
 
 def load_family(path, split):
@@ -158,9 +174,219 @@ def load_family(path, split):
             raise ValueError("No valid SPD evidence for this native objective")
         with np.load(pin_path, allow_pickle=False) as data:
             arrays = {key: data[key] for key in data.files}
+        context = None
+        if "history_active" in arrays:
+            from vkm_world.representations.world0.pse_full_domain import NativeMaterialContext
+
+            context = NativeMaterialContext(
+                arrays["history_active"], arrays["history_known"], arrays["shear_modulus_pa"],
+                arrays["maxwell_rate_s"])
+        original_tasks = row.get("original_tasks", row["tasks"])
+        new_tasks = row["tasks"] - original_tasks
+        if new_tasks and (
+            split != "train" or row["family"] not in ("B18", "B19")
+            or arrays["additional_rhs"].shape != (new_tasks, matrix.shape[0])
+            or arrays["additional_solution"].shape != arrays["additional_rhs"].shape
+            or arrays["predictor_u"].shape != arrays["predictor_q"].shape
+            or arrays["predictor_u"].shape[1:] != (matrix.shape[0],)
+            or not len(arrays["predictor_u"]) <= new_tasks
+        ):
+            raise ValueError("Additional training tasks do not match the admitted native coordinates")
         yield NativeFamily(row, matrix, arrays["raw"], arrays["D"], arrays["xyz"], arrays["U"], arrays["Q"],
                            arrays["goals"], sparse.csr_matrix(arrays["protected"]), arrays["rhs"],
-                           arrays["reference"], 1. / np.sqrt(matrix.diagonal()), capability)
+                           arrays["reference"], 1. / np.sqrt(matrix.diagonal()), capability, context,
+                           arrays.get("additional_rhs"), arrays.get("additional_solution"),
+                           arrays.get("predictor_u"), arrays.get("predictor_q"))
+
+
+def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
+    """Read the archived rock predictor at accepted interval parents. No state advance."""
+    pre_path = checked(source["state_receipt"])
+    branch = pre_path.parent
+    pre = read(pre_path)
+    ledger_path = checked(pre["interval_ledger"])
+    ledger = read(ledger_path)
+    interval = read(checked(ledger["program"]))
+    entry = checked(interval["program"])
+    dependencies = [checked(ref) for ref in interval["dependencies"]]
+    dt_key = str(dt_s)
+    if ledger["factors"][dt_key] != operator["source"]:
+        raise ValueError("The archived interval uses a different native factor")
+    rate = float(read(dependencies[0])["rate_per_s"])
+    if not np.isclose(rate * interval["tau_s"], 1., atol=0., rtol=1e-12):
+        raise ValueError("Native Maxwell rate changed")
+
+    prior = sys.path.copy()
+    try:
+        sys.path.insert(0, str(entry.parent))
+        modern = __import__(entry.stem)
+        if Path(modern.__file__).resolve() != entry:
+            raise ValueError("The archived physical recipe did not resolve to its pinned implementation")
+        if not any(path.name == "compute_b18_b19_own.py" for path in dependencies):
+            raise ValueError("The accepted rock and fill recipe is not pinned")
+        checkpoint = pre["checkpoint"]["sha256"]
+        end_ref = {"path": branch / (checkpoint + ".json"), "sha256": checkpoint}
+        end = read(checked(end_ref))
+        if (end["lineage"] != "research" or end["historical_cursor"] != 0 or end["clock_s"] != pre["clock_s"]
+                or end["state"]["sha256"] != pre["state"]["sha256"]):
+            raise ValueError("The retained PRE and immutable descriptor disagree")
+        end_state = dict(end["state"], path=branch / end["state"]["path"])
+        with np.load(checked(end_state), allow_pickle=False) as fields:
+            context = modern.actual_post_rock(
+                branch, source["family"], end, {key[6:]: fields[key] for key in fields.files if key.startswith("field_")})
+    finally:
+        sys.path[:] = prior
+
+    if (context["post_cut_operator"] != ledger["rock_operator"]
+            or not np.array_equal(context["active"], raw)
+            or not np.array_equal(context["D"][raw], coordinate_scale)):
+        raise ValueError("The native coordinates or inherited fill register changed")
+    k, s, scale, total = (context[key] for key in ("K", "S", "D", "F_total"))
+    time_ratio = rate * dt_s
+    a = k - s * (time_ratio / (1. + time_ratio))
+    expected = a[raw, :][:, raw].tocsr()
+    if native_operator_digest(expected) != native_operator_digest(matrix):
+        raise ValueError("The physical predictor does not use this exact native operator")
+    eligible = {row["parent_clock_s"]: row["clock_s"] for row in ledger["steps"]
+                if row["status"] == "PASS" and row["clock_s"] - row["parent_clock_s"] in (dt_s, 2 * dt_s)}
+    if not eligible:
+        raise ValueError("No accepted whole or first half steps match this operator")
+    clocks = sorted(eligible)
+    chosen = set(np.array(clocks)[np.linspace(0, len(clocks) - 1, min(6, len(clocks)), dtype=int)])
+    loads, u, q, rows = [], [], [], []
+    current = end
+    while current["clock_s"] >= clocks[0]:
+        if (current["inputs"] != end["inputs"] or current["committed_ids"] != end["committed_ids"]
+                or current["research_cursor"] != int(source["family"][1:])):
+            raise ValueError("An interval parent crosses the accepted physical history")
+        if current["clock_s"] in chosen:
+            state = dict(current["state"], path=str(branch / current["state"]["path"]))
+            with np.load(checked(state), allow_pickle=False) as fields:
+                up, qp = fields["field_U"], fields["field_Q"]
+                np.testing.assert_array_equal(fields["field_D"], scale)
+            loads.append((total + s @ (qp / scale / (1. + time_ratio)) - a @ (up / scale))[raw])
+            u.append(up[raw])
+            q.append(qp[raw])
+            rows.append(dict(parent_clock_s=current["clock_s"], native_state=state, dt_s=dt_s,
+                             descriptor=dict(path=str(branch / (checkpoint + ".json")), sha256=checkpoint),
+                             paired_accepted_row_end_s=eligible[current["clock_s"]]))
+        if current["clock_s"] == clocks[0]:
+            break
+        checkpoint = current["parent_checkpoint_sha256"]
+        current = read(checked({"path": branch / (checkpoint + ".json"), "sha256": checkpoint}))
+    if len(rows) != len(chosen):
+        raise ValueError("The accepted interval parent chain is incomplete")
+    return np.stack(loads), np.stack(u), np.stack(q), rows, context
+
+
+def force_patterns(xyz, raw, scale, exact_xyz, amplitudes, seed):
+    """Prescribe scaled work-conjugate loads independently of the stiffness."""
+    length = max(float(np.max(np.ptp(xyz, axis=0))), 1.)
+    rng = np.random.default_rng(seed)
+    for strength in amplitudes:
+        for axis in range(3):
+            selected = np.flatnonzero(exact_xyz & (raw % 3 == axis))
+            coordinate = xyz[selected]
+            angle = rng.normal(size=3)
+            phase = rng.uniform(-np.pi, np.pi)
+            envelope = np.exp(-np.sum((coordinate-coordinate[rng.integers(len(selected))])**2, axis=1)
+                              / (length * .15)**2)
+            for label, direction in (
+                ("local_dipole", envelope * np.sin(20. * (coordinate @ angle) / length + phase)),
+                ("long_wave", np.sin(3. * (coordinate @ angle) / length + phase)),
+                ("alternating", rng.choice((-1., 1.), size=len(selected))),
+            ):
+                direction = direction - direction.mean()
+                force = np.zeros(len(xyz))
+                force[selected] = strength * direction / np.linalg.norm(direction)
+                yield force * scale, dict(kind=label, nominal_force_l2_N=strength, native_address_slot=axis)
+
+
+def qualified_teacher(matrix, factor, rhs, tolerance=1e-8):
+    rhs = rhs.T
+    norms = np.linalg.norm(rhs, axis=0)
+    if not np.isfinite(norms).all() or np.any(norms <= 0):
+        raise ValueError("The teacher requires finite nonzero native loads")
+    best = factor.solve(rhs)
+    remainder = rhs - matrix @ best
+    errors = np.linalg.norm(remainder, axis=0) / norms
+    for _ in range(4):
+        failing = np.flatnonzero(errors > tolerance)
+        if not len(failing):
+            break
+        trial = best[:, failing] + factor.solve(remainder[:, failing])
+        on_original = rhs[:, failing] - matrix @ trial
+        revised = np.linalg.norm(on_original, axis=0) / norms[failing]
+        improve = revised < errors[failing]
+        keep = failing[improve]
+        best[:, keep] = trial[:, improve]
+        remainder[:, keep] = on_original[:, improve]
+        errors[keep] = revised[improve]
+    return best.T.copy(), errors
+
+
+def augment(bank_path, output):
+    from scripts.amhf_p12.native_material_context import build_material_context
+
+    document = read(bank_path)
+    program = read(checked(document["source_program"]))
+    specs = {row["family"]: row for row in program["families"]}
+    output.mkdir(parents=True, exist_ok=False)
+    records = []
+    for row in document["families"]:
+        for key in ("payload", "evidence"):
+            part = row[key]
+            origin = checked({"path": bank_path.parent / part["name"], "sha256": part["sha256"]})
+            if row["split"] == "independent" or key == "evidence":
+                copyfile(origin, output / part["name"])
+        if row["split"] == "independent":
+            records.append(row)
+            continue
+        spec = specs[row["family"]]
+        archive = read(checked(spec["bank"]))
+        family = next((f for f in archive.get("families", []) if f["id"].startswith(row["family"] + "_")), archive)
+        operator = next(op for op in family["operators"] if op["dt_s"] == row["dt_s"])
+        matrix = sparse.load_npz(checked(row["matrix"])).tocsr()
+        if native_operator_digest(matrix) != row["matrix"]["matrix_digest"] or operator["matrix"] != row["matrix"]:
+            raise ValueError("The augmented bank must use the exact original native operator")
+        with np.load(bank_path.parent / row["payload"]["name"], allow_pickle=False) as payload:
+            arrays = {key: payload[key] for key in payload.files}
+        count, context = 0, None
+        proof = {}
+        if row["split"] == "train":
+            predictor, pu, pq, sources, context = admitted_predictors(
+                row, operator, matrix, arrays["raw"], arrays["D"], row["dt_s"])
+            factor, _, _ = factor_witness(matrix, operator)
+            force, specs_force = zip(*force_patterns(arrays["xyz"], arrays["raw"], arrays["D"],
+                arrays["exact_xyz"], (1e3, 1e5), row["seed"]), strict=True)
+            all_loads = np.concatenate((predictor, force))
+            ref, errors = qualified_teacher(matrix, factor, all_loads)
+            keep = np.isfinite(errors) & (errors <= 1e-8)
+            if not np.all(keep[:len(predictor)]) or not np.any(keep[len(predictor):]):
+                raise ValueError(f"No qualified diversified teacher for {row['family']}: {errors.tolist()}")
+            arrays.update(additional_rhs=all_loads[keep], additional_solution=ref[keep],
+                          predictor_u=pu, predictor_q=pq)
+            count = int(keep.sum())
+            proof.update(original_relative_tolerance=1e-8, max_accepted_original_relative=float(errors[keep].max()),
+                         predictor_rows=sources, predictor_original_relative=errors[:len(predictor)].tolist(),
+                         force_rows=[dict(row, original_relative=float(err), included=bool(valid))
+                                     for row, err, valid in zip(specs_force, errors[len(predictor):],
+                                                                keep[len(predictor):], strict=True)],
+                         predictor_definition="F_total + S Q_n/(D(1+rate*dt)) - A U_n/D (rock predictor, before interface corrector)")
+            del factor
+        material, material_proof = build_material_context(row, operator, row["family"], matrix,
+            arrays["raw"], arrays["D"], row["dt_s"], retained_context=context, geometry=program["geometry"])
+        arrays.update(material)
+        destination = output / row["payload"]["name"]
+        np.savez(destination, **arrays)
+        evidence = output / f"{row['family']}_CORRECTION.json"
+        put(evidence, dict(proof, material=material_proof, old_payload=row["payload"], matrix=row["matrix"]))
+        records.append(dict(row, original_tasks=row["tasks"], tasks=row["tasks"] + count,
+                            payload=dict(name=destination.name, sha256=sha(destination)),
+                            correction=dict(name=evidence.name, sha256=sha(evidence))))
+        print(row["family"], "tasks", row["tasks"] + count, "additional", count, flush=True)
+    put(output / "BANK.json", dict(document, families=records, parent=pin(bank_path), policy="p12-full-dev",
+                                   builder=pin(__file__)))
 
 
 def build(program, output):
@@ -252,5 +478,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("program", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--augment", action="store_true", help="Extend a frozen P12 bank under the correction contract")
     args = cli.parse_args()
-    build(args.program, args.output)
+    (augment if args.augment else build)(args.program, args.output)
