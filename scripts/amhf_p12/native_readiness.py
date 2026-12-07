@@ -73,16 +73,20 @@ def run(args):
     output = []
     for family in load_family(args.bank, args.split):
         begin = perf_counter()
+        material = getattr(family, "material_context", None)
+        context = {} if material is None else {"material_context": material}
         case = build_full_domain(family.matrix, family.raw_addresses, protected=family.protected,
                                  coordinate_scale=family.coordinate_scale, xyz=family.xyz,
-                                 levels=model.signature["levels"], carrier_id=family.record["family"])
+                                 history_mask=getattr(family, "history_mask", None) if material is None else None,
+                                 partition_size=weights["run_config"].get("partition_size", 48),
+                                 levels=model.signature["levels"], carrier_id=family.record["family"], **context)
         resident = case.resident(model, device=device, capability=family.capability)
         frame = case.frame(family.U, family.Q, dt_s=family.dt_s)
         bind_s = perf_counter() - begin
         decoder = case.binding.decoder
         a = decoder.matrix
         gpu_operator = CSRAction(a, device)
-        anchor = FixedPartitionSeed(case.mechanics)
+        anchor = FixedPartitionSeed(case.mechanics, getattr(family, "global_action", None))
         reach = LocalCorrectionReach(decoder)
         pcg = EquilibratedPcg(a, family.capability, args.maxiter, partition_mechanics=case.mechanics,
                               diagnostic_interval=8)
@@ -109,6 +113,9 @@ def run(args):
         rows = []
         for index in range(min(args.count, family.task_count)):
             rhs, target = family.sample(index)
+            if hasattr(family, "sample_state"):
+                u, q = family.sample_state(index)
+                frame = case.frame(u, q, dt_s=family.dt_s)
             oracle_action = a @ target
             native_action = gpu_operator(torch.as_tensor(target[None, :], dtype=torch.float64, device=device))
             sparse_parity = float(np.linalg.norm(native_action[0].cpu().numpy() - oracle_action)
