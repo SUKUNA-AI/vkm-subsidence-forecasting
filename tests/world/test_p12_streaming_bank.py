@@ -8,7 +8,7 @@ import pytest
 from scipy import sparse
 
 from scripts.amhf_p12 import native_bank as bank
-from scripts.amhf_p12.expand_native_bank import spectral_teachers, write_array
+from scripts.amhf_p12.expand_native_bank import spectral_teachers, typed_force_patterns, write_array
 from vkm_world.representations.world0.solver_capability import CholeskyBinding, matrix_fingerprint
 
 
@@ -108,3 +108,66 @@ def test_ritz_bank_uses_full_original_action_and_reports_global_defect():
     np.testing.assert_allclose(targets @ (matrix @ targets.T), np.eye(6), atol=1e-13)
     np.testing.assert_allclose(proof["ritz_values"], np.ones(6), atol=1e-13)
     assert max(proof["full_equilibrated_absolute_ritz_defect"]) < 1e-13
+
+
+def test_typed_trace_uses_physical_rows_and_preserves_virtual_work():
+    # Physical row 2 is signed z despite address 0. Columns 1 and 2 have
+    # disjoint traces. Raw address 8 has no admitted nodal interpretation.
+    trace = sparse.csc_matrix(([1., -.25, -.5, -1.], ([2, 0, 5, 4], [0, 1, 1, 2])), shape=(6, 3))
+    kinematics = bank.NativeKinematics.bind(trace, np.array([1, 8, 2, 0]),
+                                         np.array([2., 3., 4., 5.]), nodes=2)
+    np.testing.assert_array_equal(kinematics.axis, [-1, -1, 1, 2])
+    assert tuple(kinematics.kind) == ("mapped_shape", "algebraic_untraced",
+                                     "signed_unit_nodal", "signed_unit_nodal")
+    force = np.arange(6, dtype=np.float64) + 1.
+    np.testing.assert_array_equal(kinematics.pull(force), [-6.5, 0., -20., 15.])
+    assert kinematics.work_witness(42) < 1e-14
+
+
+def test_physical_force_generator_cannot_excite_untraced_algebraic_slots():
+    xyz = np.array([[0., 0., 0.], [1., 1., 1.], [2., 2., 2.], [3., 3., 3.]])
+    trace = sparse.eye_array(3 * len(xyz), format="csc")
+    active = np.r_[np.arange(trace.shape[1])[::-1], 97]
+    kin = bank.NativeKinematics.bind(trace, active, np.ones(len(active)), nodes=len(xyz))
+    probes = list(typed_force_patterns(kin, xyz, [0, 1], 55, variants=4))
+    assert len(probes) == 72
+    for load, metadata in probes:
+        assert load[-1] == 0.
+        has_work = load != 0
+        assert np.any(has_work)
+        assert np.all(kin.axis[has_work] == metadata["physical_axis"])
+        assert metadata["source_space"] == "physical_nodal"
+
+
+def test_v3_derivatives_reuse_the_same_parent_state_and_guard_split():
+    manifest = row("B06", 2, operator=key("A"), state=key("train"))
+    parents = 2
+    manifest.update(parent_tasks=parents, original_tasks=0, tasks=parents * (1 + len(bank.SOLVER_STAGES)),
+                    solver_stages=bank.SOLVER_STAGES)
+    bank.validate_split(dict(schema=bank.TYPED_SCHEMA, families=[manifest]))
+    with pytest.raises(ValueError):
+        bank.validate_split(dict(schema=bank.TYPED_SCHEMA, families=[dict(manifest, family="B23")]))
+    with pytest.raises(ValueError):
+        bank.validate_split(dict(schema=bank.TYPED_SCHEMA, families=[dict(manifest, family="B20")]))
+    with pytest.raises(ValueError):
+        bank.validate_split(dict(schema=bank.TYPED_SCHEMA, families=[dict(manifest, parent_tasks=3)]))
+    matrix = sparse.diags([2., 4.], format="csr")
+    rhs = np.array([[2., 4.], [6., 8.]])
+    teacher = np.array([[1., 1.], [3., 2.]])
+    predictors = np.array([[1.25, 2.5]])
+    family = bank.NativeFamily(manifest, matrix, np.arange(2), np.ones(2), np.zeros((2, 3)),
+                               np.zeros(2), np.zeros(2), np.eye(2), sparse.eye(2),
+                               np.empty((0, 2)), np.empty((0, 2)), 1. / np.sqrt(matrix.diagonal()),
+                               None, additional_rhs=rhs, additional_solution=teacher,
+                               predictor_u=predictors, predictor_q=-predictors)
+    assert family.sample_solver_stage(0) is None
+    assert family.sample_solver_stage(2) == "protected"
+    assert family.sample_solver_stage(manifest["tasks"] - 1) == 48
+    assert family.sample_class(0) == "accepted_predictor"
+    assert family.sample_class(1) == "prescribed_force"
+    assert family.sample_class(2) == "derived_residual"
+    b, dstar = family.sample(2)
+    np.testing.assert_array_equal(b, rhs[0])
+    np.testing.assert_array_equal(family.sample_state(2)[0], predictors[0])
+    r, e = bank.residual_pair(matrix, b, dstar, np.array([.8, .25]))
+    np.testing.assert_allclose(matrix @ e, r, rtol=0., atol=1e-15)

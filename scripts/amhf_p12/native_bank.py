@@ -22,16 +22,19 @@ from vkm_world.representations.world0.solver_capability import CholeskyBinding, 
 
 SCHEMA = "vkm.amhf.p12.full-native-bank/1"
 STREAMING_SCHEMA = "vkm.amhf.p12.full-native-bank/2"
+TYPED_SCHEMA = "vkm.amhf.p12.full-native-bank/3"
 CUTOFF = 2240589600
 FAMILY_GROUP = {
-    "B08": "B08_RETAINED", "B16": "B16_B17_RETAINED", "B17": "B16_B17_RETAINED",
+    "B06": "B06_B07_RETAINED", "B07": "B06_B07_RETAINED", "B08": "B08_RETAINED",
+    "B16": "B16_B17_RETAINED", "B17": "B16_B17_RETAINED",
     "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED",
 }
 FAMILY_SPLIT = {
-    "B08": "dev", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
+    "B06": "train", "B07": "train", "B08": "dev", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
     "B20": "independent",
 }
 STREAMED_ARRAYS = ("additional_rhs", "additional_solution", "predictor_u", "predictor_q")
+SOLVER_STAGES = ("protected", "global", "local", 0, 4, 12, 24, 48)
 
 
 def pin(path):
@@ -91,7 +94,58 @@ def factor_witness(matrix, record):
     return factor, minimum, defects
 
 
-def pattern(xyz, raw, u, q, seed, index):
+@dataclass(frozen=True)
+class NativeKinematics:
+    """Signed physical nodal trace L = T[:, free] diag(D[free]), in original solver order."""
+
+    lift: sparse.csr_matrix
+    axis: np.ndarray
+    kind: np.ndarray
+
+    @classmethod
+    def bind(cls, trace, raw, scale, nodes):
+        trace = trace.tocsc(copy=True)
+        trace.sum_duplicates()
+        trace.eliminate_zeros()
+        raw, scale = np.asarray(raw), np.asarray(scale, dtype=np.float64)
+        if (trace.shape[0] != 3 * nodes or raw.ndim != 1 or raw.dtype.kind not in "iu"
+                or scale.shape != raw.shape or np.unique(raw).size != len(raw) or np.any(raw < 0)
+                or not np.isfinite(trace.data).all() or not np.isfinite(scale).all() or np.any(scale <= 0.)):
+            raise ValueError("Invalid signed native trace, address map or coordinate scale")
+        n = len(raw)
+        present = np.flatnonzero(raw < trace.shape[1])
+        cols = trace[:, raw[present]].tocoo()
+        lift = sparse.csr_matrix((cols.data * scale[present[cols.col]], (cols.row, present[cols.col])),
+                                 shape=(3 * nodes, n))
+        sizes = np.diff(lift.tocsc().indptr)
+        kind = np.where(sizes == 0, "algebraic_untraced", "mapped_shape")
+        axis = np.full(n, -1, dtype=np.int8)
+        unit = (sizes[present[cols.col]] == 1) & (np.abs(cols.data) == 1.)
+        exactly_one = present[cols.col[unit]]
+        kind[exactly_one] = "signed_unit_nodal"
+        # Modulo uses the physical row codec, never the solver's raw address.
+        axis[exactly_one] = cols.row[unit] % 3
+        return cls(lift, axis, kind)
+
+    def pull(self, forces):
+        forces = np.asarray(forces, dtype=np.float64)
+        if forces.size != self.lift.shape[0] or not np.isfinite(forces).all():
+            raise ValueError("Nodal force must match the signed XYZ row codec")
+        return self.lift.T @ forces.reshape(-1)
+
+    def work_witness(self, seed):
+        rng = np.random.default_rng(seed)
+        q = rng.normal(size=self.lift.shape[1])
+        f = rng.normal(size=self.lift.shape[0])
+        left, right = float(f @ (self.lift @ q)), float(self.pull(f) @ q)
+        error = abs(left - right) / max(np.linalg.norm(f)*np.linalg.norm(self.lift @ q), 1e-300)
+        if error > 2e-14:
+            raise ValueError("Signed native trace violates discrete virtual work")
+        return error
+
+
+def legacy_pattern(xyz, raw, u, q, seed, index):
+    """Replay the frozen V1/V2 algebraic generator. Slot parity is not physical XYZ."""
     rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
     length = max(float(np.max(np.ptp(xyz, axis=0))), 1.)
     angle = rng.normal(size=3)
@@ -138,17 +192,28 @@ class NativeFamily:
     def dt_s(self):
         return self.record["dt_s"]
 
-    def sample(self, index):
+    def sample_parent_index(self, index):
         if not 0 <= index < self.task_count:
             raise IndexError("RHS index outside the bound native family")
-        additional = index - self.record.get("original_tasks", self.task_count)
+        parents = self.record.get("parent_tasks", self.task_count)
+        return index if index < parents else (index - parents) // len(SOLVER_STAGES)
+
+    def sample_solver_stage(self, index):
+        """A child shares the parent's teacher and states. Runtime builds its residual from d_k."""
+        self.sample_parent_index(index)
+        parents = self.record.get("parent_tasks", self.task_count)
+        return None if index < parents else SOLVER_STAGES[(index - parents) % len(SOLVER_STAGES)]
+
+    def sample(self, index):
+        index = self.sample_parent_index(index)
+        additional = index - self.record.get("original_tasks", self.record.get("parent_tasks", self.task_count))
         if additional >= 0:
             return self.additional_rhs[additional].copy(), self.additional_solution[additional].copy()
         if index < len(self.direct_rhs):
             return self.direct_rhs[index].copy(), self.direct_solution[index].copy()
         # d is prescribed in scaled solver coordinates. A*d is the exactly
         # compatible load on the original constrained system.
-        profile = pattern(self.xyz, self.raw_addresses, self.U, self.Q, self.record["seed"], index)
+        profile = legacy_pattern(self.xyz, self.raw_addresses, self.U, self.Q, self.record["seed"], index)
         target = self.diagonal_scale * profile
         return self.matrix @ target, target
 
@@ -161,40 +226,51 @@ class NativeFamily:
         return rhs, target
 
     def sample_state(self, index):
+        index = self.sample_parent_index(index)
         extra = index - self.record.get("original_tasks", self.task_count)
         if self.predictor_u is not None and 0 <= extra < len(self.predictor_u):
             return self.predictor_u[extra], self.predictor_q[extra]
         return self.U, self.Q
 
     def sample_class(self, index):
+        stage = self.sample_solver_stage(index)
+        if stage is not None:
+            return "derived_residual"
         extra = index - self.record.get("original_tasks", self.task_count)
         if extra < 0:
             return "compatible"
-        if self.record.get("spectral_tasks", 0) and index >= self.task_count - self.record["spectral_tasks"]:
+        parents = self.record.get("parent_tasks", self.task_count)
+        if self.record.get("spectral_tasks", 0) and index >= parents - self.record["spectral_tasks"]:
             return "spectral_motion"
         return "accepted_predictor" if extra < len(self.predictor_u) else "prescribed_force"
 
 
 def validate_split(doc):
     schema = doc.get("schema")
-    if schema not in (SCHEMA, STREAMING_SCHEMA):
+    if schema not in (SCHEMA, STREAMING_SCHEMA, TYPED_SCHEMA):
         raise ValueError("Use a registered P12 pre-origin split")
     seen = set()
     provenance_split = {}
     for row in doc["families"]:
         family = row["family"]
         split = row["split"]
-        variant = (family, row["dt_s"]) if schema == STREAMING_SCHEMA and split == "train" else family
+        variant = (family, row["dt_s"]) if schema != SCHEMA and split == "train" else family
         if (variant in seen or FAMILY_SPLIT.get(family) != split or row["clock_s"] >= CUTOFF
                 or FAMILY_GROUP.get(family) != row["group"]
+                or schema != TYPED_SCHEMA and family in {"B06", "B07"}
                 or schema == SCHEMA and family in {"B16", "B17"}):
             raise ValueError("A source family crosses a physical split or origin")
         seen.add(variant)
+        if schema == TYPED_SCHEMA and split == "train":
+            parents = row.get("parent_tasks")
+            if (type(parents) is not int or parents <= 0 or row["tasks"] != parents * (1 + len(SOLVER_STAGES))
+                    or row["original_tasks"] != 0 or tuple(row.get("solver_stages", ())) != SOLVER_STAGES):
+                raise ValueError("Typed derivative recipes do not close on their parent split")
         states = [row["state"]["sha256"], *row.get("predictor_state_sha256", ())]
         related = row.get("related_physical_state")
         if related is not None:
             related_family = related["family"]
-            if (schema != STREAMING_SCHEMA or FAMILY_SPLIT.get(related_family) != split
+            if (schema == SCHEMA or FAMILY_SPLIT.get(related_family) != split
                     or FAMILY_GROUP.get(related_family) != row["group"] or related["clock_s"] >= CUTOFF):
                 raise ValueError("Related physical state crosses a physical split or origin")
             states.append(related["state"]["sha256"])
@@ -257,8 +333,9 @@ def load_family(path, split):
             context = NativeMaterialContext(
                 arrays["history_active"], arrays["history_known"], arrays["shear_modulus_pa"],
                 arrays["maxwell_rate_s"])
-        original_tasks = row.get("original_tasks", row["tasks"])
-        new_tasks = row["tasks"] - original_tasks
+        parents = row.get("parent_tasks", row["tasks"])
+        original_tasks = row.get("original_tasks", parents)
+        new_tasks = parents - original_tasks
         if new_tasks and (
             split != "train"
             or arrays["additional_rhs"].shape != (new_tasks, matrix.shape[0])
@@ -280,14 +357,35 @@ def admitted_interval(source):
     pre_path = checked(source["state_receipt"])
     branch = pre_path.parent
     pre = read(pre_path)
-    ledger_path = checked(pre["interval_ledger"])
+    family = source["family"]
+    early = family in {"B06", "B07"}
+    next_tag = f"B{int(family[1:]) + 1:02d}"
+    ledger_path = (checked(pin(branch / f"{next_tag}_INTERVAL_LEDGER.json")) if early
+                   else checked(pre["interval_ledger"]))
     ledger = read(ledger_path)
-    interval = read(checked(ledger["program"]))
+    if early:
+        # The early archive recorded admitted steps and the B05 recipe, but not
+        # per-factor pins. Fingerprint those originals and prove exact A below.
+        original_rate = pin(branch.parent / "global_causal_adaptive_02" / "RESUME.json")
+        ledger["rock_operator"] = ledger["post_B05_operator"]
+        interval = dict(rock=ledger["rock_operator"], program=pre["program"], dependencies=[original_rate],
+                        fill_bindings={}, tau_s=1. / read(checked(original_rate))["rate_per_s"])
+        dt_s = {step["clock_s"] - step["parent_clock_s"] for step in ledger["steps"]}
+        if len(dt_s) != 1:
+            raise ValueError("The early native step archive is not uniform")
+        full = next(iter(dt_s))
+        ledger["factors"] = {
+            str(dt): {name: pin(branch / f"{next_tag}_{mode}_STEP_FACTORS" / name)
+                      for name in ("MATRIX.mat", "COMPLIANCE.mat", "RESTART_CHOLESKY.mat")}
+            for mode, dt in (("FULL", full), ("HALF", full // 2))
+        }
+        interval["ledger_source"] = pin(ledger_path)
+    else:
+        interval = read(checked(ledger["program"]))
     entry = checked(interval["program"])
     dependencies = [checked(ref) for ref in interval["dependencies"]]
     rate = float(read(dependencies[0])["rate_per_s"])
-    family = source["family"]
-    if (family not in {"B16", "B17", "B18", "B19"} or pre["status"] != "READY_AT_PRE"
+    if (family not in {"B06", "B07", "B16", "B17", "B18", "B19"} or pre["status"] != "READY_AT_PRE"
             or pre["research_cursor"] != int(family[1:]) or pre["clock_s"] >= CUTOFF
             or pre["clock_s"] != source["clock_s"] or pre["state"] != source["state"]
             or interval["rock"] != ledger["rock_operator"]
@@ -311,7 +409,13 @@ def admitted_interval(source):
         end_state = dict(end["state"], path=branch / end["state"]["path"])
         with np.load(checked(end_state), allow_pickle=False) as fields:
             state_fields = {key[6:]: fields[key] for key in fields.files if key.startswith("field_")}
-            if family in {"B16", "B17"}:
+            if early:
+                root, _, _, _, _, d, active, k, s, force, admitted = modern.operator(branch, int(next_tag[1:]))
+                np.testing.assert_array_equal(state_fields["D"], d)
+                np.testing.assert_array_equal(np.flatnonzero(state_fields["active_global"]), active)
+                context = dict(K=k, S=s, D=d, active=active, F_total=force, mesh=root["mesh"],
+                               post_cut_operator=admitted["operator_recipe"], installed_cohort_bindings={})
+            elif family in {"B16", "B17"}:
                 context = modern.installed_context(branch, end, state_fields, family)
                 context["post_cut_operator"] = context["bindings"]["post_B15_operator"]
             else:
@@ -377,8 +481,8 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s, *
     return np.stack(loads), np.stack(u), np.stack(q), rows, context
 
 
-def force_patterns(xyz, raw, scale, exact_xyz, amplitudes, seed):
-    """Prescribe scaled work-conjugate loads independently of the stiffness."""
+def legacy_force_patterns(xyz, raw, scale, exact_xyz, amplitudes, seed):
+    """Recreate frozen V1/V2 algebraic directions and explicitly retain their legacy semantics."""
     length = max(float(np.max(np.ptp(xyz, axis=0))), 1.)
     rng = np.random.default_rng(seed)
     for strength in amplitudes:
@@ -423,6 +527,15 @@ def qualified_teacher(matrix, factor, rhs, tolerance=1e-8):
     return best.T.copy(), errors
 
 
+def residual_pair(matrix, rhs, teacher, iterate):
+    """Derive a correction in the same constrained coordinates without another solve."""
+    residual = np.asarray(rhs, dtype=np.float64) - matrix @ np.asarray(iterate, dtype=np.float64)
+    correction = np.asarray(teacher, dtype=np.float64) - np.asarray(iterate, dtype=np.float64)
+    if not np.isfinite(residual).all() or not np.isfinite(correction).all():
+        raise ValueError("A derived physical residual pair is nonfinite")
+    return residual, correction
+
+
 def augment(bank_path, output):
     from scripts.amhf_p12.native_material_context import build_material_context
 
@@ -457,7 +570,7 @@ def augment(bank_path, output):
             predictor, pu, pq, sources, context = admitted_predictors(
                 row, operator, matrix, arrays["raw"], arrays["D"], row["dt_s"])
             factor, _, _ = factor_witness(matrix, operator)
-            force, specs_force = zip(*force_patterns(arrays["xyz"], arrays["raw"], arrays["D"],
+            force, specs_force = zip(*legacy_force_patterns(arrays["xyz"], arrays["raw"], arrays["D"],
                 arrays["exact_xyz"], (1e3, 1e5), row["seed"]), strict=True)
             all_loads = np.concatenate((predictor, force))
             ref, errors = qualified_teacher(matrix, factor, all_loads)
@@ -523,7 +636,7 @@ def build(program, output):
             interface = objective["interface_free"]
         xyz, exact_xyz = carrier_xyz(trace, raw, coordinates, matrix)
         factor, pivot, defects = factor_witness(matrix, operator)
-        profiles = np.stack([pattern(xyz, raw, u, q, source["seed"], i) for i in range(document["direct_tasks"])])
+        profiles = np.stack([legacy_pattern(xyz, raw, u, q, source["seed"], i) for i in range(document["direct_tasks"])])
         manufactured = profiles / np.sqrt(matrix.diagonal())
         probes = (matrix @ manufactured.T).T
         full_rhs = np.column_stack((goals.T, probes.T, profiles[:4].T))
