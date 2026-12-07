@@ -249,6 +249,22 @@ def _require_resident(valid, message):
         raise ValueError(message)
 
 
+def _graph_spmm(matrix, rhs):
+    """Keep signed graph actions at their declared precision under dense autocast."""
+    with torch.autocast(device_type=rhs.device.type, enabled=False):
+        return torch.sparse.mm(matrix, rhs.to(dtype=matrix.dtype))
+
+
+def _mechanical_head(layers, values):
+    if not torch.is_autocast_enabled(values.device.type):
+        return layers(values)
+    hidden = layers[1](layers[0](values))
+    # Keep the final projection at master precision before subtracting opposite
+    # signed predictions to recover a possibly small mechanical correction.
+    with torch.autocast(device_type=values.device.type, enabled=False):
+        return layers[2](hidden.to(dtype=layers[2].weight.dtype))
+
+
 class ResidentPSECarrier:
     """Prepare tensors once for compatible RHS batches on one immutable physical carrier."""
 
@@ -323,7 +339,8 @@ class ResidentPSECarrier:
         solved = torch.empty_like(effort)
         for rows, inverse in self.partition_inverses:
             packed = effort.T[rows]
-            local = torch.bmm(inverse, packed).flatten(0, 1).T
+            with torch.autocast(device_type=effort.device.type, enabled=False):
+                local = torch.bmm(inverse, packed).flatten(0, 1).T
             solved.index_copy_(1, rows.flatten(), local)
         return solved
 
@@ -562,6 +579,8 @@ class ResidentPSECarrier:
 
 
 def pooled_rows(values, owner, active, groups):
+    if values.dtype in (torch.float16, torch.bfloat16):
+        values = values.float()
     weight = active.to(values.dtype)
     mean = values.new_zeros((values.shape[0], groups, values.shape[-1]))
     count = weight.new_zeros((weight.shape[0], groups))
@@ -669,7 +688,7 @@ class UnifiedPhysicsPSE(nn.Module):
             known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
             latent.append(pooled_rows(encode(rows), owner, known_or_absent, nodes))
         static = view.static_features[None].expand(batch, -1, -1)
-        signed_block_action = torch.sparse.mm(carrier.action, effort.T).T
+        signed_block_action = _graph_spmm(carrier.action, effort.T).T
         residual_port = None
         coarse_correction = None
         if self.schema.residual_conditioned:
@@ -681,13 +700,13 @@ class UnifiedPhysicsPSE(nn.Module):
                 if ablate_overlap:
                     latent.append(static.new_zeros((batch, nodes, self.signature["width"])))
                 else:
-                    dual = torch.sparse.mm(carrier.overlap_dual, effort.T).T
-                    action = torch.sparse.mm(carrier.overlap_action, dual.T).T
+                    dual = _graph_spmm(carrier.overlap_dual, effort.T).T
+                    action = _graph_spmm(carrier.overlap_action, dual.T).T
                     encoded = self.overlap_encoder(torch.stack((dual, action), dim=-1))
-                    weights = self.overlap_decoder(encoded).squeeze(-1).T
-                    coarse_correction = torch.sparse.mm(carrier.overlap_basis, weights).T
+                    weights = _mechanical_head(self.overlap_decoder, encoded).squeeze(-1).T
+                    coarse_correction = _graph_spmm(carrier.overlap_basis, weights).T
                     packed = encoded.transpose(0, 1).reshape(dual.shape[1], -1)
-                    aligned = torch.sparse.mm(carrier.overlap_basis, packed)
+                    aligned = _graph_spmm(carrier.overlap_basis, packed)
                     aligned = aligned.reshape(width_d, batch, -1).transpose(0, 1)
                     latent.append(pooled_rows(aligned, carrier.coefficient_owner, valid, nodes))
             local = self.residual_encoder(torch.stack(local_features, dim=-1))
@@ -696,7 +715,7 @@ class UnifiedPhysicsPSE(nn.Module):
                                  carrier.kernel_owned[None].expand(batch, -1), carrier.component_count)
             coarse = self.coarse_residual(coarse)[:, carrier.kernel_component]
             latent.extend((local, coarse, temporal))
-            residual_port = torch.sparse.mm(carrier.residual_to_port, effort.T).T
+            residual_port = _graph_spmm(carrier.residual_to_port, effort.T).T
         kernels = self.kernels(torch.cat((static, *latent), dim=2)).flatten(0, 1)
         aligned = []
         for name in TRACE_CHANNELS:
@@ -722,12 +741,12 @@ class UnifiedPhysicsPSE(nn.Module):
         physical_port = []
         for name in TRACE_CHANNELS:
             values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1], batch * 3)
-            projected = torch.sparse.mm(carrier.port_map, values)
+            projected = _graph_spmm(carrier.port_map, values)
             physical_port.append(projected.reshape(width_d, batch, 3).permute(1, 0, 2))
         u = channels["local_U"][:, :, (0, 1, 3)]
         inputs = torch.cat((coord_latent, effort[:, :, None], signed_block_action[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
-        correction = self.decode(inputs).squeeze(-1)
+        correction = _mechanical_head(self.decode, inputs).squeeze(-1)
         if separate_overlap:
             return correction, torch.zeros_like(correction) if coarse_correction is None else coarse_correction
         return correction if coarse_correction is None else correction + coarse_correction

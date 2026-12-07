@@ -105,3 +105,27 @@ def test_device_packing_retains_model_actions_and_autograd(physical_domain):
         assert torch.isfinite(right).all() and torch.count_nonzero(right)
         torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-12)
     assert torch.isfinite(gradients[-1]).all() and torch.count_nonzero(gradients[-1])
+
+
+def test_graph_autocast_keeps_original_precision_boundaries(physical_domain):
+    pytest.importorskip("physicsnemo")
+    domain, capability = physical_domain
+    n = len(domain.permuted_rows)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(124)
+        model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).eval()
+    carrier = domain.resident(model, device="cpu", capability=capability)
+    frame = carrier.stage_frame(domain.frame(np.zeros(n), None), time_step_s=20)
+    direction = torch.sin(torch.arange(n, dtype=torch.float64))
+    r = torch.stack((direction, -direction, torch.zeros_like(direction)))
+    prepared = carrier.pack_device((frame,) * 3, r)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        fine, coarse = model(carrier, prepared, separate_overlap=True)
+    for mode in fine, coarse:
+        assert mode.dtype == torch.float64 and torch.isfinite(mode).all() and torch.count_nonzero(mode[0])
+        torch.testing.assert_close(mode[0], -mode[1], rtol=2e-6, atol=1e-10)
+        assert torch.count_nonzero(mode[2]) == 0
+    (fine.square().mean() + coarse.square().mean()).backward()
+    for weight in (model.decode[-1].weight, model.overlap_decoder[-1].weight):
+        assert weight.dtype == torch.float32 and weight.grad.dtype == torch.float32
+        assert torch.isfinite(weight.grad).all() and torch.count_nonzero(weight.grad)
