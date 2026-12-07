@@ -12,7 +12,7 @@ import torch
 
 from scripts.amhf_p11.run_hybrid_b23 import EquilibratedPcg
 from scripts.amhf_p12.native_bank import load_family, put, sha
-from scripts.amhf_p12.selection import POLICY, TASK_COUNT
+from scripts.amhf_p12.selection import POLICY, TASK_COUNT, adjudicate, summarize_development
 from scripts.amhf_p12.sparse_train import CSRAction, partition_global_action
 from vkm_world.representations.world0.correction_contract import guarded_correction
 from vkm_world.representations.world0.forecast_learning import (
@@ -28,12 +28,24 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
+def same_structure(left, right):
+    return left["signature"] == right["signature"] and left["schema"] == right["schema"]
+
+
+def exact_weight_copy(source, wrapper):
+    return (same_structure(source, wrapper) and source["model"].keys() == wrapper["model"].keys() and
+            all(source_tensor.dtype == wrapper["model"][key].dtype and
+                torch.equal(source_tensor, wrapper["model"][key]) for key, source_tensor in source["model"].items()))
+
+
 def verify_incumbent_wrapper(path, weights, bank_sha256):
-    """Allow step zero only when it is the full-bank-selected P12 original weights."""
-    record = weights.get("report", {}).get("incumbent", {})
+    """Bind a step-zero selection to immutable weights and full-bank development evidence."""
+    report = weights.get("report", {})
+    run_config = weights.get("run_config", {})
+    record = report.get("incumbent", {})
     original_path = path.with_name("incumbent.pt")
     receipt_path = path.with_name("incumbent.json")
-    if (weights.get("run_config", {}).get("selection_metric") != POLICY or
+    if (run_config.get("selection_metric") != POLICY or
             not original_path.is_file() or sha(original_path) != record.get("checkpoint_sha256") or
             not receipt_path.is_file() or sha(receipt_path) != record.get("receipt_sha256")):
         raise ValueError("Step-zero assessment requires the exact immutable P12 incumbent and receipt")
@@ -44,12 +56,45 @@ def verify_incumbent_wrapper(path, weights, bank_sha256):
             receipt.get("development") != record.get("development")):
         raise ValueError("Step-zero assessment receipt differs from the frozen full development evaluation")
     original = torch.load(original_path, map_location="cpu", weights_only=True)
-    if (original["cursor"]["completed_steps"] != record.get("source_optimizer_step") or
-            original["signature"] != weights["signature"] or original["schema"] != weights["schema"] or
-            original["model"].keys() != weights["model"].keys() or any(
-                not torch.equal(value, weights["model"][key]) for key, value in original["model"].items()
-            )):
+    if original["cursor"]["completed_steps"] != record.get("source_optimizer_step"):
+        raise ValueError("Step-zero assessment changed the frozen incumbent source step")
+    if run_config.get("initial_selection_revision") == "qualified_warm_v1":
+        if not same_structure(original, weights):
+            raise ValueError("Step-zero assessment changed the frozen incumbent architecture")
+        verify_warm_wrapper(path, weights, receipt)
+    elif report.get("selection_origin") == "qualified_warm_initialization" or not exact_weight_copy(original, weights):
         raise ValueError("Step-zero assessment changed the frozen incumbent weights")
+
+
+def verify_warm_wrapper(path, weights, incumbent_receipt):
+    report = weights["report"]
+    warm = report.get("warm_initialization", {})
+    reference = report["incumbent"]
+    archive_path = path.with_name("warm_initialization.pt")
+    receipt_path = path.with_name("warm_initialization.json")
+    if (report.get("selection_origin") != "qualified_warm_initialization" or
+            warm.get("checkpoint_sha256") == reference["checkpoint_sha256"] or
+            not archive_path.is_file() or sha(archive_path) != warm.get("checkpoint_sha256") or
+            not receipt_path.is_file() or sha(receipt_path) != report.get("warm_development_receipt_sha256")):
+        raise ValueError("Step-zero assessment requires the exact immutable P12 warm initialization and receipt")
+    document = json.loads(receipt_path.read_bytes())
+    expected = dict(status="QUALIFIED_P12_WARM_START", policy=POLICY,
+                    bank_sha256=incumbent_receipt["bank_sha256"], plan_sha256=weights["plan_sha256"],
+                    incumbent_checkpoint_sha256=reference["checkpoint_sha256"],
+                    incumbent_receipt_sha256=reference["receipt_sha256"],
+                    checkpoint_sha256=warm["checkpoint_sha256"], source_optimizer_step=warm["source_optimizer_step"],
+                    development=report.get("initial"), selection=report.get("warm_development_selection"))
+    if document != expected:
+        raise ValueError("Step-zero assessment changed the full-development warm receipt")
+    baseline = summarize_development(incumbent_receipt["development"]["families"])
+    candidate = summarize_development(document["development"]["families"])
+    decision = adjudicate(candidate, baseline, 1.)
+    if (baseline != incumbent_receipt["development"] or candidate != document["development"] or
+            decision != document["selection"] or not decision["improved"] or weights.get("best") != decision["score"]):
+        raise ValueError("Step-zero warm initialization did not improve the full-development incumbent")
+    original = torch.load(archive_path, map_location="cpu", weights_only=True)
+    if original["cursor"]["completed_steps"] != warm["source_optimizer_step"] or not exact_weight_copy(original, weights):
+        raise ValueError("Step-zero assessment changed the qualified warm weights")
 
 
 def run(args):

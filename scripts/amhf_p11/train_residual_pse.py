@@ -779,6 +779,7 @@ def train(args, plan, model, device):
     initial_sha = digest(args.initial_checkpoint) if args.initial_checkpoint else None
     incumbent_source = getattr(args, "incumbent_checkpoint", None)
     incumbent_pin = getattr(args, "incumbent_checkpoint_sha256", None)
+    distinct_warm = incumbent_pin is not None and incumbent_pin != initial_sha
     if bool(incumbent_source) != bool(incumbent_pin) or incumbent_source and not full_dev:
         raise ValueError("A separate frozen incumbent requires its exact SHA and full development selection")
     if incumbent_source and digest(incumbent_source) != incumbent_pin:
@@ -836,6 +837,8 @@ def train(args, plan, model, device):
         run_config.update(selection_metric=selection_metric, native_curriculum=CURRICULUM,
                           objective_revision="GUARDED_ORIGINAL_RESIDUAL_WITH_ROBUST_RAW_AUXILIARY",
                           scheduler_revision="fixed_cosine_clamped", sampler_revision="native_load_strata_v1")
+        if distinct_warm:
+            run_config["initial_selection_revision"] = "qualified_warm_v1"
     if optimized:
         run_config.update(execution_policy=execution_policy, resident_revision="FP64_PHYSICS_V1",
                           batch_ingress="double_buffer_pinned" if device.type == "cuda" else "host",
@@ -868,6 +871,9 @@ def train(args, plan, model, device):
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
     staged_incumbent_receipt = out / ".incumbent_pending.json"
+    warm_path = out / "warm_initialization.pt"
+    warm_receipt = out / "warm_initialization.json"
+    staged_warm_receipt = out / ".warm_initialization_pending.json"
     last_path = out / "last.pt"
     selected_path = out / "selected.pt"
     staged_path = out / ".selection_pending.pt"
@@ -944,6 +950,12 @@ def train(args, plan, model, device):
             raise ValueError("Legacy epoch checkpoints can only continue the original dense training configuration")
         model.load_state_dict(checkpoint["model"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
+        if full_dev:
+            prior_report = checkpoint["report"]
+            distinct_warm = (prior_report["incumbent"]["checkpoint_sha256"] !=
+                             prior_report["initial_checkpoint_sha256"])
+            if distinct_warm:
+                run_config["initial_selection_revision"] = "qualified_warm_v1"
         if not legacy_resume and checkpoint["run_config"] != run_config:
             if full_dev:
                 raise ValueError("Full development resume must retain the exact plan, bank, policy and scheduler")
@@ -973,9 +985,12 @@ def train(args, plan, model, device):
             frozen = report["incumbent"]
             if not incumbent_path.is_file() or digest(incumbent_path) != frozen["checkpoint_sha256"]:
                 raise ValueError("The original immutable incumbent checkpoint is missing or changed")
+            if distinct_warm and (not warm_path.is_file() or digest(warm_path) != report["initial_checkpoint_sha256"]):
+                raise ValueError("The immutable P12 warm initialization checkpoint is missing or changed")
             if cursor["completed_steps"] > 0 and (
                 frozen["development"] is None or frozen.get("receipt_sha256") is None
                 or report.get("selected_checkpoint_sha256") is None
+                or distinct_warm and report.get("warm_development_receipt_sha256") is None
             ):
                 raise ValueError("Optimizer resume has no committed full-bank incumbent")
     else:
@@ -1019,9 +1034,17 @@ def train(args, plan, model, device):
                         raise ValueError("The frozen incumbent changed during registration")
                     if frozen_sha == initial_sha:
                         source = copied
+                    else:
+                        source = staging / warm_path.name
+                        copyfile(args.initial_checkpoint, source)
+                        with source.open("rb+") as stream:
+                            os.fsync(stream.fileno())
                 pinned = torch.load(source, map_location="cpu", weights_only=True)
                 if full_dev and digest(source) != initial_sha:
                     raise ValueError("The warm initialization changed during registration")
+                if distinct_warm and (pinned["signature"] != model.signature or
+                                      pinned["schema"] != model.schema.manifest()):
+                    raise ValueError("A separate qualified warm checkpoint must use the exact model architecture")
                 if pinned["signature"] == model.signature and pinned["schema"] == model.schema.manifest():
                     model.load_state_dict(pinned["model"])
                 elif odd_gated:
@@ -1043,6 +1066,9 @@ def train(args, plan, model, device):
                 if full_dev:
                     original = (pinned if frozen_sha == initial_sha else
                                 torch.load(copied, map_location="cpu", weights_only=True))
+                    if distinct_warm and (original["signature"] != model.signature or
+                                          original["schema"] != model.schema.manifest()):
+                        raise ValueError("A separate frozen incumbent must use the exact model architecture")
                     report["warm_initialization"] = dict(checkpoint_sha256=initial_sha,
                                                          source_optimizer_step=pinned["cursor"]["completed_steps"])
                     report["incumbent"] = dict(checkpoint=incumbent_path.name, checkpoint_sha256=frozen_sha,
@@ -1062,17 +1088,22 @@ def train(args, plan, model, device):
             raise ValueError("The selected checkpoint for this committed optimizer boundary is missing or changed")
         staged_path.replace(selected_path)
 
-    def finish_incumbent():
-        expected = report.get("incumbent", {}).get("receipt_sha256")
+    def finish_development_receipt(receipt, staged, expected, label):
         if expected is None:
             return
-        if incumbent_receipt.exists():
-            if digest(incumbent_receipt) != expected:
-                raise ValueError("The immutable incumbent development receipt changed")
-        elif staged_incumbent_receipt.exists() and digest(staged_incumbent_receipt) == expected:
-            staged_incumbent_receipt.replace(incumbent_receipt)
+        if receipt.exists():
+            if digest(receipt) != expected:
+                raise ValueError(f"The immutable {label} development receipt changed")
+        elif staged.exists() and digest(staged) == expected:
+            staged.replace(receipt)
         else:
-            raise ValueError("The immutable incumbent development receipt is missing")
+            raise ValueError(f"The immutable {label} development receipt is missing")
+
+    def finish_initial_receipts():
+        finish_development_receipt(incumbent_receipt, staged_incumbent_receipt,
+                                   report.get("incumbent", {}).get("receipt_sha256"), "incumbent")
+        finish_development_receipt(warm_receipt, staged_warm_receipt,
+                                   report.get("warm_development_receipt_sha256"), "warm initialization")
 
     def finish_frontier():
         for key, entry in report.get("pareto", {}).items():
@@ -1090,7 +1121,7 @@ def train(args, plan, model, device):
         checkpoint_at(last_path)
         durable_step = cursor["completed_steps"]
         committed_progress = progress
-        finish_incumbent()
+        finish_initial_receipts()
         finish_selection()
         finish_frontier()
 
@@ -1149,7 +1180,7 @@ def train(args, plan, model, device):
         if legacy_resume:
             save_boundary()
         else:
-            finish_incumbent()
+            finish_initial_receipts()
             finish_selection()
             finish_frontier()
             report.update(status="RUNNING", requested_epochs=args.epochs)
@@ -1169,15 +1200,10 @@ def train(args, plan, model, device):
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
             if full_dev:
-                distinct = report["incumbent"]["checkpoint_sha256"] != report["initial_checkpoint_sha256"]
-                original = torch.load(incumbent_path, map_location="cpu", weights_only=True) if distinct else None
-                migrated = "architecture_migration" in report
-                separate_architecture = (original["signature"] != model.signature if distinct else migrated)
-                if separate_architecture:
+                if "architecture_migration" in report:
+                    original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
                     reference_options = {key: value for key, value in plan["model"].items() if key != "odd_gated"}
                     old_model = UnifiedPhysicsPSE(**reference_options).to(device)
-                    if original is None:
-                        original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
                     if original["signature"] != old_model.signature or original["schema"] != old_model.schema.manifest():
                         raise ValueError("Frozen incumbent architecture is incompatible with the physical plan")
                     old_model.load_state_dict(original["model"])
@@ -1185,9 +1211,8 @@ def train(args, plan, model, device):
                                                      ("dev",), native_sources, args=args)
                     incumbent_dev = evaluate_full_development(reference_batches["dev"], old_model, args.batch_size)
                     del old_model, reference_batches
-                elif distinct:
-                    if original["schema"] != model.schema.manifest():
-                        raise ValueError("Frozen incumbent schema is incompatible with the physical plan")
+                elif distinct_warm:
+                    original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
                     old_model = deepcopy(model)
                     old_model.load_state_dict(original["model"])
                     incumbent_dev = evaluate_full_development(data["dev"], old_model, args.batch_size)
@@ -1195,22 +1220,37 @@ def train(args, plan, model, device):
                 else:
                     incumbent_dev = evaluate_full_development(data["dev"], model, args.batch_size)
                 report["initial"] = (evaluate_full_development(data["dev"], model, args.batch_size)
-                                     if distinct else incumbent_dev)
-                if distinct:
+                                     if distinct_warm else incumbent_dev)
+                if distinct_warm:
                     decision = adjudicate(report["initial"], incumbent_dev, 1.)
                     if not decision["improved"]:
                         raise ValueError("Warm weights do not improve the immutable full-bank incumbent")
                     report["warm_development_selection"] = decision
+                    best = decision["score"]
                 report["incumbent"]["development"] = incumbent_dev
                 put(staged_incumbent_receipt, dict(status="FROZEN_P12_INCUMBENT", policy=FULL_DEV_POLICY,
                     bank_sha256=bank_sha, plan_sha256=plan_hash, **report["incumbent"]))
                 report["incumbent"]["receipt_sha256"] = digest(staged_incumbent_receipt)
-                if separate_architecture or distinct:
+                if distinct_warm:
+                    warm = torch.load(warm_path, map_location="cpu", weights_only=True)
+                    put(staged_warm_receipt, dict(status="QUALIFIED_P12_WARM_START", policy=FULL_DEV_POLICY,
+                        bank_sha256=bank_sha, plan_sha256=plan_hash,
+                        incumbent_checkpoint_sha256=report["incumbent"]["checkpoint_sha256"],
+                        incumbent_receipt_sha256=report["incumbent"]["receipt_sha256"],
+                        **report["warm_initialization"], development=report["initial"], selection=decision))
+                    report["warm_development_receipt_sha256"] = digest(staged_warm_receipt)
+                    write_checkpoint(staged_path, dict(
+                        schema=warm["schema"], signature=warm["signature"], model=warm["model"], best=best,
+                        epoch=0, cursor={"completed_steps": 0}, plan_sha256=plan_hash, run_config=run_config,
+                        report={key: report[key] for key in ("incumbent", "initial", "warm_initialization",
+                                "warm_development_receipt_sha256", "warm_development_selection")} |
+                                {"selection_origin": "qualified_warm_initialization"}))
+                    report.update(selected_checkpoint_sha256=digest(staged_path), selected_optimizer_step=0)
+                elif "architecture_migration" in report:
                     write_checkpoint(staged_path, dict(
                         schema=original["schema"], signature=original["signature"], model=original["model"],
                         epoch=0, cursor={"completed_steps": 0}, plan_sha256=plan_hash, run_config=run_config,
-                        report={"incumbent": report["incumbent"], "selection_origin": (
-                            "immutable_v4_incumbent" if separate_architecture else "immutable_incumbent")}))
+                        report={"incumbent": report["incumbent"], "selection_origin": "immutable_v4_incumbent"}))
                     report.update(selected_checkpoint_sha256=digest(staged_path), selected_optimizer_step=0)
                 else:
                     stage_selection()

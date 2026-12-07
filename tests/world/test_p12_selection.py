@@ -83,12 +83,15 @@ def test_native_load_sampler_visits_full_population_and_exercises_both_new_strat
 class DevRows:
     n = 32
     improves = False
+    prefers = None
     scope = {"carrier": "B08", "operator_sha256": "frozen-b08"}
 
     def selection_rows(self, model, indices):
         changed = model.weight.item() != 0.
         raw = [1.] * 32 if not changed else ([.8] * 32 if self.improves else [.4] * 26 + [8.3] * 6)
         quality = {"guarded_energy": .48, "guarded_residual": .55} if changed and self.improves else {}
+        if self.prefers is not None and changed and model.weight.item() != self.prefers:
+            raw, quality = [.9] * 32, {"guarded_energy": .49, "guarded_residual": .57}
         tasks = development(raw, **quality)[0]["tasks"]
         return {key: torch.as_tensor([tasks[i][key] for i in indices],
                                      dtype=torch.bool if key == "resolved_gain" else torch.float64)
@@ -161,6 +164,7 @@ def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tm
 def test_distinct_warm_start_and_positive_floor_continue_exactly(tmp_path, training_case):
     args, plan_data, cpu, dev = training_case
     dev.improves = True
+    dev.prefers = .25
     interrupted, continuous = tmp_path / "warm-interrupted", tmp_path / "warm-continuous"
     warm_path = tmp_path / "warm.pt"
     warm = ToyModel()
@@ -185,13 +189,18 @@ def test_distinct_warm_start_and_positive_floor_continue_exactly(tmp_path, train
     assert initial["report"]["incumbent"]["source_optimizer_step"] == 192
     assert initial["report"]["warm_development_selection"]["improved"]
     selected = torch.load(interrupted / "selected.pt", weights_only=True)
-    assert selected["model"]["weight"].item() == 0.
+    assert selected["model"]["weight"].item() == .25
+    assert initial["best"] == selected["best"] == initial["report"]["warm_development_selection"]["score"]
+    assert (interrupted / "warm_initialization.pt").read_bytes() == warm_path.read_bytes()
     from scripts.amhf_p12.native_readiness import verify_incumbent_wrapper
 
     verify_incumbent_wrapper(interrupted / "selected.pt", selected, "test-bank-digest")
     training.train(request(interrupted, 1, resume=True), plan_data, ToyModel(), cpu)
     partial = torch.load(interrupted / "last.pt", weights_only=True)
     assert partial["scheduler"]["_last_lr"] == pytest.approx([.0001])
+    weaker = partial["report"]["development_steps"][0]["selection"]
+    assert selected["best"] < weaker["score"] < 1. and not weaker["vetoes"] and not weaker["improved"]
+    assert partial["report"]["selected_optimizer_step"] == 0
     training.train(request(interrupted, resume=True), plan_data, ToyModel(), cpu)
     torch.manual_seed(42)
     training.train(request(continuous), plan_data, ToyModel(), cpu)
@@ -199,6 +208,13 @@ def test_distinct_warm_start_and_positive_floor_continue_exactly(tmp_path, train
     assert a["cursor"] == b["cursor"] and a["scheduler"] == b["scheduler"]
     assert a["scheduler"]["_last_lr"] == pytest.approx([.0001])
     assert torch.equal(a["model"]["weight"], b["model"]["weight"])
+    selected["model"]["weight"].fill_(.26)
+    with pytest.raises(ValueError, match="changed the qualified warm weights"):
+        verify_incumbent_wrapper(interrupted / "selected.pt", selected, "test-bank-digest")
+    archive = interrupted / "warm_initialization.pt"
+    archive.write_bytes(archive.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="warm initialization checkpoint is missing or changed"):
+        training.train(request(interrupted, resume=True), plan_data, ToyModel(), cpu)
 
 
 def test_stagnation_requires_flat_full_development_after_complete_epoch():
