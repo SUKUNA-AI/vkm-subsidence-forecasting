@@ -46,6 +46,10 @@ def test_long_resume_reads_exact_incumbent_lineage(tmp_path):
 
     checkpoint(approved, 6656)
     session.check_long_training(command, ready)
+    ready["resume_config"] = {"teacher_admission_sha256": "bound", "optimizer_revision": "adamw-reference"}
+    with pytest.raises(ValueError, match="resume configuration"):
+        session.check_long_training(command, ready)
+    del ready["resume_config"]
     checkpoint(approved, 192)
     with pytest.raises(ValueError, match="different P12 incumbent"):
         session.check_long_training(command, ready)

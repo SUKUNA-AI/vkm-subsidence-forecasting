@@ -109,11 +109,13 @@ def authorize(args):
     return grant
 
 
-def check_resume_lineage(path, initial_sha, source_step):
+def check_resume_lineage(path, initial_sha, source_step, expected_run_config=None):
     """Check the actual optimizer state against the independent readiness pin on CPU."""
     import torch
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if expected_run_config is not None and checkpoint.get("run_config") != expected_run_config:
+        raise ValueError("The exact optimizer resume configuration differs from readiness")
     report = checkpoint.get("report", {})
     incumbent = report.get("incumbent", {})
     if (report.get("initial_checkpoint_sha256") != initial_sha
@@ -165,7 +167,8 @@ def check_long_training(command, ready):
     if len(keys) != len(supplied) or supplied != expected:
         raise ValueError("Requested training options differ from corrected P12 readiness")
     if "--resume" in supplied:
-        check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], record["source_optimizer_step"])
+        check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], record["source_optimizer_step"],
+                             ready.get("resume_config"))
     return [command[0], str(plan_path), str(model_path),
             *(arg for key in keys for arg in (key, supplied[key]))]
 

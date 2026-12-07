@@ -1187,8 +1187,15 @@ def train(args, plan, model, device):
                             staged = current.result()
                     if full_dev:
                         batch = data["train"][group]
-                        task_kinds.extend(dict(family=batch.scope["carrier"], index=index,
-                                               kind=batch.family.sample_class(index)) for index in ids)
+                        family = batch.family
+                        for index in ids:
+                            item = dict(family=batch.scope["carrier"], dt_s=batch.scope.get("dt_s"), index=index,
+                                        kind=family.sample_class(index))
+                            if getattr(batch, "explicit_stages", ()):
+                                parent = family.sample_parent_index(index)
+                                item.update(parent=parent, parent_kind=family.sample_class(parent),
+                                            solver_stage=family.sample_solver_stage(index))
+                            task_kinds.append(item)
                     with ExitStack() as batch_resources:
                         batch_options = {"epoch": cursor["epoch"]} if full_dev else {}
                         if unroll_steps:
