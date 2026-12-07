@@ -96,8 +96,9 @@ def test_comparison_keeps_both_actual_event_sides(projection):
 
 
 def test_parquet_preserves_event_offsets_and_nullable_rates(projection, tmp_path):
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     task = _product([(0, "ORIGIN", [0., 0.]), (2, "INTERVAL", [1., 0.], [.5, 0.]),
                      (2, "EVENT", [1., 0.])])
     path = tmp_path / "surface.parquet"

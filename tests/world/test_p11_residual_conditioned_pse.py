@@ -192,8 +192,8 @@ def test_v3_reuses_canonical_work_conjugation_and_binds_current_carrier(monkeypa
 
 def test_v3_schema_binds_early_residual_and_remains_distinct():
     import json
+    import jsonschema
 
-    jsonschema = pytest.importorskip("jsonschema")
     path = Path(__file__).resolve().parents[2] / "schemas/physical_feature_schema.schema.json"
     verifier = jsonschema.Draft202012Validator(json.loads(path.read_text(encoding="utf-8")))
     manifests = [physical_pse_schema().manifest(), physical_pse_schema(residual_scaled=True).manifest(),

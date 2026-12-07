@@ -81,6 +81,20 @@ as `NOT_RUN`, with their node and exact reason. Deselected `services`, `gpu`,
 tests remain runnable locally with their marker; pure Python QGIS unit tests run
 in the offline corpus job. Two existing GPU parity tests now have GPU markers.
 
+The Linux and Windows world jobs include `requirements/world-extra-cpu.lock.txt`
+with their existing locks. PyArrow, JSON Schema and CPU PyTorch Geometric are
+required for the Parquet, schema and resident packing checks. The narrow
+`amhf_model_runtime` marker accounts for tests constructing the qualified
+PhysicsNeMo graph model and records each case as `NOT_RUN` in the offline job.
+The nominal packing, carrier, and prefetch lifecycle checks remain mandatory.
+Run the marked tests in the prepared AMHF runtime:
+
+```bash
+python -m pytest -q -m amhf_model_runtime tests/world
+```
+
+A missing PhysicsNeMo package or a failed model test fails this explicit run.
+
 Seven function families in `tests/geometry/test_db_adapter.py` carry the
 `duckdb_spatial` boundary, with an independent exact allowlist checked by
 `tests/world/test_offline_checks.py`:

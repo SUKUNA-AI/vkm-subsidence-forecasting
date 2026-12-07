@@ -74,8 +74,8 @@ def test_prefetch_failure_releases_slot_without_returning_partial_input():
         pipe.close()
 
 
+@pytest.mark.amhf_model_runtime
 def test_host_solver_stages_and_prefetched_training_agree_with_original_system(monkeypatch):
-    pytest.importorskip("physicsnemo")
     from vkm_world.representations.world0.forecast_learning import best_residual_line
     from vkm_world.representations.world0.solver_capability import classify
     from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE

@@ -59,15 +59,16 @@ def test_external_deselection_is_not_counted_as_pass():
     assert CHECKS.test_status(stats, 0) == "PASS_WITH_NOT_RUN"
 
 
-def test_ta1_native_cases_are_explicit_not_run_without_weakening_pure_checks(tmp_path):
+@pytest.mark.parametrize("marker", ["ta1_runtime", "amhf_model_runtime"])
+def test_external_runtime_cases_are_explicit_not_run_without_weakening_pure_checks(tmp_path, marker):
     import json
     import subprocess
 
     (tmp_path / "tests/world").mkdir(parents=True)
-    (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\nmarkers=["ta1_runtime: native prerequisite"]\n')
+    (tmp_path / "pyproject.toml").write_text(f'[tool.pytest.ini_options]\nmarkers=["{marker}: native prerequisite"]\n')
     (tmp_path / "tests/world/test_probe.py").write_text(
         'import pytest\ndef test_pure(): pass\n'
-        '@pytest.mark.ta1_runtime\n@pytest.mark.parametrize("case", ["read", "repair"])\n'
+        f'@pytest.mark.{marker}\n@pytest.mark.parametrize("case", ["read", "repair"])\n'
         'def test_native(case): raise AssertionError("explicit native selection must execute")\n')
     output = tmp_path / "output"
     output.mkdir()
@@ -78,8 +79,8 @@ def test_ta1_native_cases_are_explicit_not_run_without_weakening_pure_checks(tmp
     assert report["status"] == "PASS_WITH_NOT_RUN"
     assert report["passed"] == 1 and report["skipped"] == 0 and report["failed"] == 0
     assert len(report["deselected"]) == 2
-    assert all(item["status"] == "NOT_RUN" and item["markers"] == ["ta1_runtime"] for item in report["deselected"])
-    explicit = subprocess.run([sys.executable, "-m", "pytest", "-q", "-m", "ta1_runtime", "tests/world/test_probe.py"],
+    assert all(item["status"] == "NOT_RUN" and item["markers"] == [marker] for item in report["deselected"])
+    explicit = subprocess.run([sys.executable, "-m", "pytest", "-q", "-m", marker, "tests/world/test_probe.py"],
                               cwd=tmp_path, text=True, capture_output=True)
     assert explicit.returncode == 1 and "2 failed" in explicit.stdout
 

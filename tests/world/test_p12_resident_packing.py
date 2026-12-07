@@ -5,7 +5,7 @@ import pytest
 from scipy import sparse
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("torch_geometric")
+
 
 from vkm_world.representations.world0.pse_full_domain import NativeMaterialContext, build_full_domain
 from vkm_world.representations.world0.solver_capability import classify
@@ -81,8 +81,8 @@ def test_device_packing_rejects_mismatched_and_unrepresentable_frames(physical_d
         carrier.pack_device([stage], value)
 
 
+@pytest.mark.amhf_model_runtime
 def test_device_packing_retains_model_actions_and_autograd(physical_domain):
-    pytest.importorskip("physicsnemo")
     domain, capability = physical_domain
     n = len(domain.permuted_rows)
     coordinates = np.arange(n)
@@ -112,8 +112,8 @@ def test_device_packing_retains_model_actions_and_autograd(physical_domain):
     assert torch.isfinite(gradients[-1]).all() and torch.count_nonzero(gradients[-1])
 
 
+@pytest.mark.amhf_model_runtime
 def test_graph_autocast_keeps_original_precision_boundaries(physical_domain):
-    pytest.importorskip("physicsnemo")
     domain, capability = physical_domain
     n = len(domain.permuted_rows)
     with torch.random.fork_rng(devices=[]):
@@ -136,8 +136,8 @@ def test_graph_autocast_keeps_original_precision_boundaries(physical_domain):
         assert torch.isfinite(weight.grad).all() and torch.count_nonzero(weight.grad)
 
 
+@pytest.mark.amhf_model_runtime
 def test_static_only_bf16_excludes_both_signed_paths_from_autocast(physical_domain):
-    pytest.importorskip("physicsnemo")
     domain, capability = physical_domain
     n = len(domain.permuted_rows)
     with torch.random.fork_rng(devices=[]):
@@ -178,8 +178,8 @@ def test_static_only_bf16_excludes_both_signed_paths_from_autocast(physical_doma
         assert torch.count_nonzero(weight.grad)
 
 
+@pytest.mark.amhf_model_runtime
 def test_native_proposal_uses_one_staged_parent_and_exact_decoder(physical_domain, monkeypatch):
-    pytest.importorskip("physicsnemo")
     domain, capability = physical_domain
     n = len(domain.permuted_rows)
     with torch.random.fork_rng(devices=[]):

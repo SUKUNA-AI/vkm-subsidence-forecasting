@@ -98,7 +98,6 @@ def test_full_domain_preserves_independent_ill_scaled_protected_modes():
 
 
 def test_full_domain_quantizes_localized_signed_residual_by_norm(case):
-    pytest.importorskip("torch_geometric")
     matrix, _, carrier = case
     binding, blocks = carrier.binding, carrier.mechanics
     n = matrix.shape[0]
@@ -125,8 +124,8 @@ def test_full_domain_quantizes_localized_signed_residual_by_norm(case):
         legacy.pack((frame, frame), r)
 
 
+@pytest.mark.amhf_model_runtime
 def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(case):
-    pytest.importorskip("physicsnemo")
     import torch
 
     device = os.environ.get("AMHF_P12_TEST_DEVICE", "cpu")
@@ -158,8 +157,8 @@ def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(c
                                            model=model.state_dict()))
 
 
+@pytest.mark.amhf_model_runtime
 def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case):
-    pytest.importorskip("physicsnemo")
     import torch
 
     device = os.environ.get("AMHF_P12_TEST_DEVICE", "cpu")
@@ -200,8 +199,8 @@ def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case):
 
 
 @pytest.mark.parametrize("odd_gated", [False, True])
+@pytest.mark.amhf_model_runtime
 def test_hp_signed_modes_and_composed_coarse_pool(case, odd_gated):
-    pytest.importorskip("physicsnemo")
     import torch
 
     matrix, _, carrier = case

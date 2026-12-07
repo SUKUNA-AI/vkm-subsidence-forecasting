@@ -182,10 +182,10 @@ def test_training_mode_safeguard_matches_original_force_solve():
         assert np.linalg.norm(r - a @ selected) <= np.linalg.norm(r) + 1e-13
 
 
+@pytest.mark.amhf_model_runtime
 def test_native_curriculum_anchors_and_samples_actual_pcg_iterates():
     from types import SimpleNamespace
 
-    pytest.importorskip("physicsnemo")
     from sparse_train import NATIVE_CURRICULUM, NativeSparseBatch, partition_global_action
     from vkm_world.representations.world0.forecast_learning import FixedPartitionSeed, best_residual_modes
     from vkm_world.representations.world0.solver_capability import classify
