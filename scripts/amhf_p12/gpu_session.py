@@ -109,7 +109,8 @@ def authorize(args):
     return grant
 
 
-def check_resume_lineage(path, initial_sha, source_step, expected_run_config=None):
+def check_resume_lineage(path, initial_sha, source_step, expected_run_config=None, *,
+                         immutable_sha=None, warm_source_step=None):
     """Check the actual optimizer state against the independent readiness pin on CPU."""
     import torch
 
@@ -118,11 +119,42 @@ def check_resume_lineage(path, initial_sha, source_step, expected_run_config=Non
         raise ValueError("The exact optimizer resume configuration differs from readiness")
     report = checkpoint.get("report", {})
     incumbent = report.get("incumbent", {})
+    incumbent_sha = initial_sha if immutable_sha is None else immutable_sha
     if (report.get("initial_checkpoint_sha256") != initial_sha
-            or incumbent.get("checkpoint_sha256") != initial_sha
+            or incumbent.get("checkpoint_sha256") != incumbent_sha
             or incumbent.get("source_optimizer_step") != source_step
-            or sha(path.with_name("incumbent.pt")) != initial_sha):
+            or sha(path.with_name("incumbent.pt")) != incumbent_sha):
         raise ValueError("The resume checkpoint descends from a different P12 incumbent")
+    if immutable_sha is not None and report.get("warm_initialization") != {
+        "checkpoint_sha256": initial_sha, "source_optimizer_step": warm_source_step,
+    }:
+        raise ValueError("The resume checkpoint has a different P12 warm initialization")
+
+
+def check_warm_development(ready, initial, frozen, record):
+    """Verify that a separate warm start beat the immutable incumbent on the same B08 tasks."""
+    if __package__:
+        from .selection import adjudicate, summarize_development
+    else:
+        from selection import adjudicate, summarize_development
+
+    pin = ready["warm_development_receipt"]
+    path = Path(pin["path"])
+    if sha(path) != pin["sha256"]:
+        raise ValueError("The warm initialization development receipt changed")
+    warm = read(path)
+    expected = dict(status="QUALIFIED_P12_WARM_START", policy="p12-full-dev",
+                    checkpoint_sha256=initial["sha256"], source_optimizer_step=initial["source_optimizer_step"],
+                    incumbent_checkpoint_sha256=frozen["sha256"],
+                    incumbent_receipt_sha256=ready["incumbent_receipt"]["sha256"],
+                    plan_sha256=ready["plan"]["sha256"], bank_sha256=ready["bank"]["sha256"])
+    if any(warm.get(key) != value for key, value in expected.items()):
+        raise ValueError("The warm initialization evaluation does not bind both P12 checkpoints")
+    candidate = summarize_development(warm["development"]["families"])
+    baseline = summarize_development(record["development"]["families"])
+    if (candidate != warm["development"] or baseline != record["development"]
+            or not adjudicate(candidate, baseline, 1.)["improved"]):
+        raise ValueError("The warm initialization did not improve the full P12 development selection")
 
 
 def check_long_training(command, ready):
@@ -140,35 +172,52 @@ def check_long_training(command, ready):
     expected.update({"--bank": ready["bank"]["path"], "--bank-sha256": ready["bank"]["sha256"], "--device": "cuda"})
     initial = ready["warm_initialization"]
     incumbent = ready["incumbent_receipt"]
+    frozen = ready.get("immutable_incumbent")
+    if frozen is not None and (not ready.get("resume_config") or "max_steps" in launch
+                               or not 0. < float(launch.get("min_lr_ratio", 0.)) < 1.):
+        raise ValueError("The time-limited P12 launch must bind resume settings and a positive scheduler floor")
+    incumbent_sha = initial["sha256"] if frozen is None else frozen["sha256"]
+    source_step = ready.get("source_optimizer_step", 192) if frozen is None else frozen["source_optimizer_step"]
     path = Path(incumbent["path"])
-    if sha(path) != incumbent["sha256"] or sha(Path(initial["path"])) != initial["sha256"]:
+    if (sha(path) != incumbent["sha256"] or sha(Path(initial["path"])) != initial["sha256"]
+            or (frozen is not None and sha(Path(frozen["path"])) != incumbent_sha)):
         raise ValueError("The frozen incumbent and its full development evaluation must match readiness")
     record = read(path)
     if (record.get("status") != "FROZEN_P12_INCUMBENT" or record.get("policy") != "p12-full-dev"
-            or record.get("checkpoint_sha256") != initial["sha256"]
-            or record.get("source_optimizer_step") != ready.get("source_optimizer_step", 192)
+            or record.get("checkpoint_sha256") != incumbent_sha
+            or record.get("source_optimizer_step") != source_step
             or record.get("plan_sha256") != ready["plan"]["sha256"]
             or record.get("bank_sha256") != ready["bank"]["sha256"]
             or record.get("development", {}).get("task_count") != 32):
         raise ValueError("The full B08 evaluation does not bind the exact P12 incumbent")
+    if frozen is not None:
+        if initial["sha256"] != incumbent_sha:
+            check_warm_development(ready, initial, frozen, record)
+        elif initial["source_optimizer_step"] != source_step:
+            raise ValueError("Identical P12 weights must have the same source optimizer step")
     if "--resume" in supplied:
         expected["--resume"] = str(model_path / "last.pt")
     else:
         expected.update({"--initial-checkpoint": initial["path"], "--initial-checkpoint-sha256": initial["sha256"]})
+        if frozen is not None:
+            expected.update({"--incumbent-checkpoint": frozen["path"],
+                             "--incumbent-checkpoint-sha256": incumbent_sha})
     native_library = launch.get("native_library")
     if native_library is not None and sha(Path(native_library)) != launch.get("native_library_sha256"):
         raise ValueError("The qualified native extension changed")
     admission = launch.get("teacher_admission")
     if admission is not None and sha(Path(admission)) != launch.get("teacher_admission_sha256"):
         raise ValueError("The exact teacher admission changed after readiness")
-    for key in ("--bank", "--resume", "--initial-checkpoint", "--native-library", "--teacher-admission"):
+    for key in ("--bank", "--resume", "--initial-checkpoint", "--incumbent-checkpoint",
+                "--native-library", "--teacher-admission"):
         if key in supplied and key in expected:
             supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
     if len(keys) != len(supplied) or supplied != expected:
         raise ValueError("Requested training options differ from corrected P12 readiness")
     if "--resume" in supplied:
-        check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], record["source_optimizer_step"],
-                             ready.get("resume_config"))
+        check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], source_step,
+                             ready.get("resume_config"), immutable_sha=None if frozen is None else incumbent_sha,
+                             warm_source_step=initial.get("source_optimizer_step"))
     return [command[0], str(plan_path), str(model_path),
             *(arg for key in keys for arg in (key, supplied[key]))]
 
@@ -278,6 +327,8 @@ def launch(args):
     child_status = 1
     try:
         with smoke.gpu_lock():
+            if time() + 10 >= state["stop_at"]:
+                raise ValueError("No useful compute window remains after acquiring the GPU lease")
             lease = read(smoke.LOCK)
             state.update(parent_pid=os.getpid(), lease_nonce=lease["owner_nonce"], status="RUNNING",
                          initial=smoke.gpu_inventory())
@@ -294,7 +345,7 @@ def launch(args):
                     write(receipt, state)
                     while True:
                         try:
-                            child_status = process.wait(timeout=10)
+                            child_status = process.wait(timeout=min(10., max(0., cutoff - time())))
                             break
                         except subprocess.TimeoutExpired:
                             pass

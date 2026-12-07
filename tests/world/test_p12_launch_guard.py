@@ -62,6 +62,86 @@ def test_long_resume_reads_exact_incumbent_lineage(tmp_path):
         session.check_long_training(command, ready)
 
 
+def distinct_warm_fixture(tmp_path):
+    pytest.importorskip("numpy")
+    from scripts.amhf_p12.selection import summarize_development
+
+    def development(raw):
+        return summarize_development([dict(operator_sha256="B08", task_count=32, tasks=[
+            dict(index=i, base_residual=1., raw_residual=raw, guarded_residual=.7, base_energy=1.,
+                 raw_energy=.6, guarded_energy=.5, resolved_gain=True) for i in range(32)
+        ])])
+
+    ready = make_ready(tmp_path)
+    ready["immutable_incumbent"] = {**ready["warm_initialization"], "source_optimizer_step": 6656}
+    incumbent_path = Path(ready["incumbent_receipt"]["path"])
+    incumbent = session.read(incumbent_path)
+    session.write(incumbent_path, {**incumbent, "development": development(.9)})
+    ready["incumbent_receipt"]["sha256"] = session.sha(incumbent_path)
+    warm_path = tmp_path / "warm.pt"
+    warm_path.write_bytes(b"new selected weights")
+    ready["warm_initialization"] = dict(path=str(warm_path), sha256=session.sha(warm_path), source_optimizer_step=48)
+    warm_receipt = tmp_path / "warm.json"
+    record = dict(status="QUALIFIED_P12_WARM_START", policy="p12-full-dev", checkpoint_sha256=session.sha(warm_path),
+                  source_optimizer_step=48, incumbent_checkpoint_sha256=incumbent["checkpoint_sha256"],
+                  incumbent_receipt_sha256=session.sha(incumbent_path), plan_sha256="plan", bank_sha256="bank",
+                  development=development(.8))
+    session.write(warm_receipt, record)
+    ready["warm_development_receipt"] = dict(path=str(warm_receipt), sha256=session.sha(warm_receipt))
+    ready["launch"]["min_lr_ratio"] = .1
+    ready["resume_config"] = {"min_lr_ratio": .1}
+    command = ["train", ready["plan"]["path"], str(tmp_path / "model"), "--selection-policy", "p12-full-dev",
+               "--bank", ready["bank"]["path"], "--bank-sha256", "bank", "--device", "cuda", "--min-lr-ratio", "0.1"]
+    return ready, command, development
+
+
+def test_distinct_warm_start_requires_full_development_improvement(tmp_path):
+    ready, command, development = distinct_warm_fixture(tmp_path)
+    warm, frozen = ready["warm_initialization"], ready["immutable_incumbent"]
+    fresh = command + ["--initial-checkpoint", warm["path"], "--initial-checkpoint-sha256", warm["sha256"],
+                       "--incumbent-checkpoint", frozen["path"], "--incumbent-checkpoint-sha256", frozen["sha256"]]
+    assert session.check_long_training(fresh, ready) == fresh
+    with pytest.raises(ValueError, match="options differ"):
+        session.check_long_training(fresh[:-4], ready)
+    pin = ready["warm_development_receipt"]
+    path = Path(pin["path"])
+    record = session.read(path)
+    session.write(path, {**record, "development": development(.95)})
+    with pytest.raises(ValueError, match="development receipt changed"):
+        session.check_long_training(fresh, ready)
+    pin["sha256"] = session.sha(path)
+    with pytest.raises(ValueError, match="did not improve"):
+        session.check_long_training(fresh, ready)
+
+
+def test_distinct_warm_resume_checks_both_exact_checkpoints(tmp_path):
+    torch = pytest.importorskip("torch")
+    ready, command, _ = distinct_warm_fixture(tmp_path)
+    model = Path(command[2])
+    model.mkdir()
+    last = model / "last.pt"
+    command += ["--resume", str(last)]
+    warm, frozen = ready["warm_initialization"], ready["immutable_incumbent"]
+    resumed_incumbent = model / "incumbent.pt"
+    resumed_incumbent.write_bytes(Path(frozen["path"]).read_bytes())
+    report = dict(initial_checkpoint_sha256=warm["sha256"],
+                  incumbent=dict(checkpoint_sha256=frozen["sha256"], source_optimizer_step=6656),
+                  warm_initialization=dict(checkpoint_sha256=warm["sha256"], source_optimizer_step=48))
+    torch.save(dict(report=report, run_config=ready["resume_config"]), last)
+    assert session.check_long_training(command, ready) == command
+    with pytest.raises(ValueError, match="options differ"):
+        session.check_long_training(command + ["--incumbent-checkpoint", frozen["path"]], ready)
+    report["warm_initialization"]["source_optimizer_step"] = 6656
+    torch.save(dict(report=report, run_config=ready["resume_config"]), last)
+    with pytest.raises(ValueError, match="different P12 warm initialization"):
+        session.check_long_training(command, ready)
+    report["warm_initialization"]["source_optimizer_step"] = 48
+    torch.save(dict(report=report, run_config=ready["resume_config"]), last)
+    resumed_incumbent.write_bytes(Path(warm["path"]).read_bytes())
+    with pytest.raises(ValueError, match="different P12 incumbent"):
+        session.check_long_training(command, ready)
+
+
 def test_ten_hour_alternate_lock_provider_never_creates_grant(tmp_path, monkeypatch):
     approved = tmp_path / "lock.py"
     alternate = tmp_path / "different_lock.py"
@@ -120,6 +200,33 @@ def test_long_training_normalizes_paths_before_changing_cwd(tmp_path, monkeypatc
     command[1] = "different.json"
     with pytest.raises(ValueError, match="positional training plan"):
         session.check_long_training(command, ready)
+
+
+def test_lease_acquired_after_compute_window_does_not_start_worker(tmp_path, monkeypatch):
+    args = SimpleNamespace(grant=tmp_path / "grant.json", attempt=tmp_path / "attempt", smoke=tmp_path / "smoke.py",
+                           wall_s=36000, smoke_sha256="smoke hash", job="train", command=["train"], extra_site=None)
+    args.grant.write_bytes(b"{}")
+    start = datetime.now(timezone.utc)
+    now = start.timestamp()
+    grants = dict(wall_s=36000, scope="TEN_HOUR", deadline=(start + timedelta(seconds=36000)).isoformat(),
+                  max_reservation_mib=15360, reserve_mib=1024)
+
+    @contextmanager
+    def lock():
+        nonlocal now
+        now += 35800
+        yield
+
+    def unexpected_child(*args, **kwargs):
+        pytest.fail("Worker launched after the checkpoint reserve began")
+
+    monkeypatch.setattr(session, "authorize", lambda _: grants)
+    monkeypatch.setattr(session, "time", lambda: now)
+    monkeypatch.setattr(session, "load_smoke", lambda *_: SimpleNamespace(gpu_lock=lock))
+    monkeypatch.setattr(session.subprocess, "Popen", unexpected_child)
+    with pytest.raises(ValueError, match="after acquiring the GPU lease"):
+        session.launch(args)
+    assert not (args.attempt / "PROGRAM.json").exists()
 
 
 @pytest.mark.parametrize("stop_writable", [False, True])

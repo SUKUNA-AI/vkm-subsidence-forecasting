@@ -39,7 +39,7 @@ if ($ready.launch.execution_policy) {
     $trainingArguments += @('--execution-policy', $ready.launch.execution_policy)
 }
 foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'warmup_steps', 'unroll_steps',
-        'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps')) {
+        'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps', 'min_lr_ratio')) {
     if ($ready.launch.PSObject.Properties.Name -contains $key) {
         $trainingArguments += @("--$($key.Replace('_', '-'))", [string]$ready.launch.$key)
     }
@@ -59,6 +59,11 @@ if ($Resume) {
         throw 'Хеш весов пилота отличается от квитанции.'
     }
     $trainingArguments += @('--initial-checkpoint', $initial, '--initial-checkpoint-sha256', $ready.warm_initialization.sha256)
+    if ($ready.immutable_incumbent) {
+        $incumbent = (Resolve-Path -LiteralPath $ready.immutable_incumbent.path).Path
+        $trainingArguments += @('--incumbent-checkpoint', $incumbent,
+            '--incumbent-checkpoint-sha256', $ready.immutable_incumbent.sha256)
+    }
 }
 
 $launcher = Join-Path $PSScriptRoot 'gpu_session.py'
