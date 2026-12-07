@@ -516,6 +516,8 @@ class NativeSparseBatch:
         for name, value in candidates.items():
             result.update({f"{name}_{metric}": values.sqrt().cpu()
                            for metric, values in physics.errors(value, rhs, target).items()})
+        if self.resident_hot_path and physics.goals is not None:
+            result["guarded_surface_m"] = physics.goals(candidates["guarded"] - target).abs().amax(1).cpu()
         return result
 
 

@@ -24,6 +24,7 @@ def summarize_development(families):
     arrays = {key: [] for key in REQUIRED}
     population = set()
     count = 0
+    guarded_surface_m = []
     for family in families:
         sha = family["operator_sha256"]
         rows = family["tasks"]
@@ -39,15 +40,25 @@ def summarize_development(families):
                 if not math.isfinite(value) or value < 0.:
                     raise ValueError("Development metrics must be finite and nonnegative")
                 arrays[key].append(value)
+            if "guarded_surface_m" in row:
+                goal_error = row["guarded_surface_m"]
+                if not math.isfinite(goal_error) or goal_error < 0.:
+                    raise ValueError("Surface goal error must be finite and nonnegative")
+                guarded_surface_m.append(goal_error)
     if count != TASK_COUNT:
         raise ValueError(f"P12 development requires all {TASK_COUNT} frozen tasks, received {count}")
     baseline = np.asarray(arrays["base_residual"])
     gains = baseline - np.asarray(arrays["guarded_residual"])
     gain_fraction = np.divide(gains, baseline, out=np.zeros_like(gains), where=baseline > 0.)
-    return dict(task_count=count, families=families,
+    result = dict(task_count=count, families=families,
                 metrics={key: describe(values) for key, values in arrays.items() if key != "resolved_gain"},
                 original_residual_gain=describe(gains), original_residual_gain_fraction=describe(gain_fraction),
                 resolved_useful_count=int(sum(arrays["resolved_gain"])))
+    if guarded_surface_m:
+        if len(guarded_surface_m) != count:
+            raise ValueError("Every development case needs the same surface goal metric")
+        result["guarded_surface_m"] = describe(guarded_surface_m)
+    return result
 
 
 def _scaled(value, reference):
@@ -91,3 +102,20 @@ def adjudicate(candidate, incumbent, best_score):
         vetoes.append("resolved_useful_count")
     return dict(score=score, components=components, vetoes=vetoes,
                 improved=not vetoes and score < best_score - RELATIVE_TOLERANCE)
+
+
+def frontier_scores(candidate, incumbent):
+    """Track three bounded, predeclared candidate families in addition to the selected checkpoint."""
+    decision = adjudicate(candidate, incumbent, math.inf)
+    if decision["vetoes"]:
+        return {}
+    c, old = candidate["metrics"], incumbent["metrics"]
+    ratio = lambda arm, stat: _scaled(c[arm][stat], old[arm][stat])
+    goal_cost = (0. if "guarded_surface_m" not in candidate else
+                 _scaled(candidate["guarded_surface_m"]["p95"], incumbent["guarded_surface_m"]["p95"]) - 1.)
+    return dict(
+        typical=(ratio("raw_residual", "p50") + ratio("raw_residual", "p90")) / 2.,
+        stability=(ratio("raw_residual", "p95") + ratio("raw_residual", "max")
+                   + ratio("raw_residual", "mean")) / 3.,
+        mechanics=(ratio("guarded_energy", "p95") + decision["components"]["guarded_original_gain"] + goal_cost) / 2.,
+    )

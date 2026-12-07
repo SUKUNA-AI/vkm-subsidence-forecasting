@@ -24,7 +24,7 @@ _SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parents[1]), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12"),
                 str(_SCRIPTS.parent / "amhf_p04")]
 from pse_elastic_fixture import DT_S, make_elastic_case
-from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, summarize_development
+from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, frontier_scores, summarize_development
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 
@@ -736,7 +736,8 @@ def train(args, plan, model, device):
     if optimized:
         run_config.update(execution_policy=execution_policy, resident_revision="FP64_PHYSICS_V1",
                           batch_ingress="double_buffer_pinned" if device.type == "cuda" else "host",
-                          optimizer_revision="fused_adamw" if device.type == "cuda" else "adamw")
+                          optimizer_revision="fused_adamw" if device.type == "cuda" else "adamw",
+                          pareto_policy="typical_stability_mechanics_v1")
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -865,12 +866,23 @@ def train(args, plan, model, device):
         else:
             raise ValueError("The immutable incumbent development receipt is missing")
 
+    def finish_frontier():
+        for key, entry in report.get("pareto", {}).items():
+            path = out / f"best_{key}.pt"
+            staging = out / f".best_{key}_pending.pt"
+            if path.exists() and digest(path) == entry["sha256"]:
+                continue
+            if not staging.exists() or digest(staging) != entry["sha256"]:
+                raise ValueError(f"Missing selected {key} checkpoint in the committed optimizer boundary")
+            staging.replace(path)
+
     def save_boundary():
         nonlocal durable_step
         checkpoint_at(last_path)
         durable_step = cursor["completed_steps"]
         finish_incumbent()
         finish_selection()
+        finish_frontier()
 
     def finish(status, **notes):
         report.update(status=status, requested_epochs=args.epochs, elapsed_s=monotonic()-started,
@@ -897,6 +909,19 @@ def train(args, plan, model, device):
                                                  development=dev_metrics, best=improved, **details))
         return dev_metrics, quality, improved
 
+    def stage_frontier(metrics):
+        if not optimized:
+            return
+        frontier = report.setdefault("pareto", {})
+        incumbent_dev = report["incumbent"]["development"]
+        baselines = frontier_scores(incumbent_dev, incumbent_dev)
+        for key, score in frontier_scores(metrics, incumbent_dev).items():
+            if score >= frontier.get(key, {}).get("score", baselines[key]) - 1e-12:
+                continue
+            staging = out / f".best_{key}_pending.pt"
+            checkpoint_at(staging)
+            frontier[key] = dict(score=score, step=cursor["completed_steps"], sha256=digest(staging))
+
     def stage_selection():
         checkpoint_at(staged_path)
         report["selected_checkpoint_sha256"] = digest(staged_path)
@@ -907,6 +932,7 @@ def train(args, plan, model, device):
     else:
         finish_incumbent()
         finish_selection()
+        finish_frontier()
         report.update(status="RUNNING", requested_epochs=args.epochs)
         if selection_migration is not None:
             save_boundary()
@@ -993,9 +1019,10 @@ def train(args, plan, model, device):
                              and cursor["next_update"] < len(order) and not stop_requested())
                 selected = False
                 if validated:
-                    _, _, selected = validate_candidate()
+                    dev_metrics, _, selected = validate_candidate()
                     if selected:
                         stage_selection()
+                    stage_frontier(dev_metrics)
                     model.train()
                 if selected or (full_dev and validated) or cursor["completed_steps"] % args.checkpoint_every == 0:
                     save_boundary()
@@ -1011,6 +1038,7 @@ def train(args, plan, model, device):
                 finish("PARTIAL_TIMEBOX")
                 return
             dev_metrics, quality, improved = validate_candidate()
+            stage_frontier(dev_metrics)
             completed_epoch = cursor["epoch"]
             report["epochs"].append(dict(epoch=completed_epoch, optimizer_steps=cursor["next_update"],
                 mean_loss=cursor["loss_sum"]/cursor["loss_count"], development=dev_metrics, best=improved,
