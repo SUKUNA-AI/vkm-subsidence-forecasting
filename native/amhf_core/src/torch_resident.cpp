@@ -3,6 +3,7 @@
 #include "trial_primitives.hpp"
 
 #include <ATen/Parallel.h>
+#include <ATen/Dispatch.h>
 #include <ATen/ops/_sparse_mm.h>
 #include <ATen/ops/all.h>
 #include <ATen/ops/bmm.h>
@@ -53,6 +54,53 @@ void check_residual(const at::Tensor& residual, const at::Tensor& order,
                 "AMHF lift and physical whitening are immutable");
 }
 
+namespace {
+
+bool owner_dtype(at::ScalarType dtype) {
+    return dtype == at::kFloat || dtype == at::kBFloat16 || dtype == at::kHalf;
+}
+
+void check_owner_inputs(const at::Tensor& values, const at::Tensor& active) {
+    constexpr auto capacity = std::numeric_limits<std::int32_t>::max();
+    TORCH_CHECK(values.layout() == at::kStrided && values.dim() == 3 && values.size(2) > 0
+                && values.size(2) <= capacity && values.size(1) <= capacity
+                && active.layout() == at::kStrided && active.dim() == 2 && active.size(0) == values.size(0)
+                && active.size(1) <= capacity && active.device() == values.device() && active.scalar_type() == at::kBool,
+                "AMHF owner mean needs same-device [batch, rows, width] and a Boolean mask");
+}
+
+void check_owner_index(const at::Tensor& t, const at::Tensor& anchor, std::int64_t dim) {
+    TORCH_CHECK(t.device() == anchor.device() && t.layout() == at::kStrided && t.is_contiguous()
+                && t.dim() == dim && t.scalar_type() == at::kInt,
+                "AMHF owner metadata requires contiguous same-device int32");
+}
+
+}  // namespace
+
+void check_owner_mean(const at::Tensor& values, const at::Tensor& active,
+                      const at::Tensor& offsets, const at::Tensor& order, const at::Tensor& owners) {
+    check_owner_inputs(values, active);
+    check_owner_index(offsets, values, 1);
+    check_owner_index(order, values, 1);
+    check_owner_index(owners, values, 1);
+    TORCH_CHECK(owner_dtype(values.scalar_type()), "AMHF owner mean encodes FP32, BF16 or FP16 input");
+    TORCH_CHECK(active.size(1) == values.size(1) && owners.numel() == values.size(1) && offsets.numel() >= 1
+                && offsets.numel() - 1 <= std::numeric_limits<std::int32_t>::max()
+                && (order.numel() == 0 || order.numel() == values.size(1)),
+                "AMHF owner mean offsets and optional order differ from the input rows");
+}
+
+void check_owner_backward(const at::Tensor& gradient, const at::Tensor& active,
+                          const at::Tensor& owners, const at::Tensor& counts, at::ScalarType dtype) {
+    check_owner_inputs(gradient, active);
+    check_owner_index(owners, gradient, 1);
+    check_owner_index(counts, gradient, 2);
+    TORCH_CHECK(gradient.scalar_type() == at::kFloat && owner_dtype(dtype)
+                && owners.numel() == active.size(1)
+                && counts.size(0) == gradient.size(0) && counts.size(1) == gradient.size(1),
+                "AMHF owner mean backward requires paired FP32 gradient, counts and original owners");
+}
+
 void check_be(const at::Tensor& old, const at::Tensor& drive, const at::Tensor& ratios) {
     resident_fp64(old, old);
     resident_fp64(drive, old);
@@ -93,6 +141,108 @@ void check_work(const at::Tensor& elastic, const at::Tensor& stiffness, const at
 }
 
 namespace {
+
+template <typename Scalar>
+void owner_mean_cpu_apply(const at::Tensor& values, const at::Tensor& active,
+                          const std::int32_t* starts, const std::int32_t* mapped, const bool* mask,
+                          float* out, std::int32_t* count, std::int64_t rows, std::int64_t width,
+                          std::int64_t groups, const Scalar* source) {
+    const auto vs = values.strides();
+    const auto ms = active.strides();
+    at::parallel_for(0, values.size(0) * groups, 8, [&](std::int64_t begin, std::int64_t end) {
+        for (auto k = begin; k < end; ++k) {
+            const auto group = k % groups;
+            const auto batch = k / groups;
+            auto* result = out + k * width;
+            std::fill_n(result, width, 0.f);
+            std::int32_t used = 0;
+            bool valid = starts[group] >= 0 && starts[group] <= starts[group+1] && starts[group+1] <= rows;
+            if (valid) {
+                for (auto j = starts[group]; j < starts[group+1]; ++j) {
+                    const auto row = mapped ? mapped[j] : j;
+                    if (row < 0 || row >= rows) {
+                        valid = false;
+                        break;
+                    }
+                    if (!mask[batch * ms[0] + row * ms[1]]) {
+                        continue;
+                    }
+                    const auto* entry = source + batch * vs[0] + row * vs[1];
+                    for (std::int64_t col = 0; col < width; ++col) {
+                        result[col] += static_cast<float>(entry[col * vs[2]]);
+                    }
+                    ++used;
+                }
+            }
+            count[k] = valid ? used : 0;
+            if (!valid) {
+                std::fill_n(result, width, std::numeric_limits<float>::quiet_NaN());
+            } else if (used > 0) {
+                for (std::int64_t col = 0; col < width; ++col) {
+                    result[col] /= static_cast<float>(used);
+                }
+            }
+        }
+    });
+}
+
+std::tuple<at::Tensor, at::Tensor> owner_mean_cpu(
+        const at::Tensor& values, const at::Tensor& active, const at::Tensor& offsets, const at::Tensor& order,
+        const at::Tensor& owners) {
+    check_owner_mean(values, active, offsets, order, owners);
+    const auto rows = values.size(1);
+    const auto width = values.size(2);
+    const auto groups = offsets.numel() - 1;
+    auto output = at::empty({values.size(0), groups, width}, values.options().dtype(at::kFloat));
+    auto counts = at::empty({values.size(0), groups}, offsets.options());
+    const auto* starts = offsets.const_data_ptr<std::int32_t>();
+    const auto* mapped = order.numel() == 0 ? nullptr : order.const_data_ptr<std::int32_t>();
+    const auto* mask = active.const_data_ptr<bool>();
+    auto* out = output.mutable_data_ptr<float>();
+    auto* count = counts.mutable_data_ptr<std::int32_t>();
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, values.scalar_type(), "amhf_owner_mean_cpu", [&] {
+        owner_mean_cpu_apply(values, active, starts, mapped, mask, out, count, rows, width, groups,
+                             values.const_data_ptr<scalar_t>());
+    });
+    return {output, counts};
+}
+
+at::Tensor owner_mean_backward_cpu(const at::Tensor& gradient, const at::Tensor& active,
+                                   const at::Tensor& owners, const at::Tensor& counts, at::ScalarType dtype) {
+    check_owner_backward(gradient, active, owners, counts, dtype);
+    const auto rows = active.size(1);
+    const auto groups = gradient.size(1);
+    const auto width = gradient.size(2);
+    const auto gs = gradient.strides();
+    const auto ms = active.strides();
+    auto answer = at::empty({active.size(0), rows, width}, gradient.options().dtype(dtype));
+    const auto* mask = active.const_data_ptr<bool>();
+    const auto* map = owners.const_data_ptr<std::int32_t>();
+    const auto* count = counts.const_data_ptr<std::int32_t>();
+    const auto* grad = gradient.const_data_ptr<float>();
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "amhf_owner_mean_backward_cpu", [&] {
+        auto* out = answer.mutable_data_ptr<scalar_t>();
+        at::parallel_for(0, active.size(0) * rows, 128, [&](std::int64_t begin, std::int64_t end) {
+            for (auto i = begin; i < end; ++i) {
+                const auto row = i % rows;
+                const auto batch = i / rows;
+                const auto group = map[row];
+                const auto n = mask[batch * ms[0] + row * ms[1]] && group >= 0 && group < groups
+                               ? count[batch * groups + group] : 0;
+                auto* dest = out + i * width;
+                if (n <= 0) {
+                    std::fill_n(dest, width, static_cast<scalar_t>(0.f));
+                } else {
+                    const auto* grad_row = grad + batch * gs[0] + group * gs[1];
+                    for (std::int64_t col = 0; col < width; ++col) {
+                        dest[col] = static_cast<scalar_t>(grad_row[col * gs[2]] / static_cast<float>(n));
+                    }
+                }
+            }
+        });
+    });
+    return answer;
+}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> prepare_residual_cpu(
         const at::Tensor& residual, const at::Tensor& order,
@@ -310,6 +460,8 @@ TORCH_LIBRARY(amhf_native, m) {
     m.def("affine_prefix(Tensor a, Tensor b, Tensor initial) -> (Tensor, Tensor)");
     m.def("prepare_residual(Tensor residual, Tensor order, Tensor lift, Tensor inverse_root)"
           " -> (Tensor, Tensor, Tensor)");
+    m.def("owner_mean(Tensor values, Tensor active, Tensor offsets, Tensor order, Tensor owners) -> (Tensor, Tensor)");
+    m.def("owner_mean_backward(Tensor gradient, Tensor active, Tensor owners, Tensor counts, ScalarType dtype) -> Tensor");
 #ifdef AMHF_NATIVE_HAS_CUTE
     m.def("cute_port_apply(Tensor matrix, Tensor displacement, Tensor affine) -> Tensor");
 #endif
@@ -322,6 +474,8 @@ TORCH_LIBRARY_IMPL(amhf_native, CPU, m) {
     m.impl("schur_affine", schur_affine);
     m.impl("affine_prefix", affine_resident_cpu);
     m.impl("prepare_residual", prepare_residual_cpu);
+    m.impl("owner_mean", owner_mean_cpu);
+    m.impl("owner_mean_backward", owner_mean_backward_cpu);
 }
 
 #ifdef AMHF_NATIVE_HAS_CUDA
@@ -331,6 +485,8 @@ TORCH_LIBRARY_IMPL(amhf_native, CUDA, m) {
     m.impl("maxwell_work", work_resident_cuda);
     m.impl("schur_affine", schur_affine);
     m.impl("prepare_residual", prepare_residual_cuda);
+    m.impl("owner_mean", owner_mean_cuda);
+    m.impl("owner_mean_backward", owner_mean_backward_cuda);
 #ifdef AMHF_NATIVE_HAS_CUB_SCAN
     m.impl("affine_prefix", affine_resident_cuda);
 #endif

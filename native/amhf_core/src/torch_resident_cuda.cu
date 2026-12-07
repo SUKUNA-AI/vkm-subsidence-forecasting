@@ -1,6 +1,7 @@
 #include "torch_resident.hpp"
 #include "trial_primitives.hpp"
 
+#include <ATen/Dispatch.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -16,9 +17,96 @@ namespace {
 
 constexpr std::int64_t threads = 128;
 constexpr std::int64_t residual_tile = 8 * threads;
+constexpr std::int64_t owner_columns = 32;
+constexpr std::int64_t owner_rows = threads / owner_columns;
 
 unsigned blocks_for(std::int64_t count) {
     return static_cast<unsigned>(std::min<std::int64_t>(65535, (count + threads - 1) / threads));
+}
+
+struct Strides {
+    std::int64_t batch;
+    std::int64_t row;
+    std::int64_t column = 0;
+};
+
+Strides strides(const at::Tensor& tensor) {
+    return {tensor.stride(0), tensor.stride(1), tensor.dim() == 3 ? tensor.stride(2) : 0};
+}
+
+template <typename Scalar>
+__global__ void owner_mean_kernel(
+        const Scalar* values, const bool* active, const std::int32_t* offsets, const std::int32_t* order,
+        float* output, std::int32_t* counts, Strides vs, Strides ms, std::int64_t rows, std::int64_t width,
+        std::int64_t groups, std::int64_t channel_tiles, std::int64_t tasks) {
+    __shared__ float partial_sums[owner_rows][owner_columns];
+    __shared__ std::int32_t partial_counts[owner_rows];
+    const auto lane = threadIdx.x % owner_columns;
+    const auto stripe = threadIdx.x / owner_columns;
+    for (std::int64_t job = blockIdx.x; job < tasks; job += gridDim.x) {
+        const auto tile = job % channel_tiles;
+        const auto key = job / channel_tiles;
+        const auto group = key % groups;
+        const auto batch = key / groups;
+        const auto column = tile * owner_columns + lane;
+        const std::int64_t begin = offsets[group];
+        const std::int64_t end = offsets[group + 1];
+        float sum = 0.f;
+        std::int32_t count = 0;
+        if (begin < 0 || end < begin || end > rows) {
+            sum = nanf("");
+        } else {
+            for (auto k = begin + stripe; k < end; k += owner_rows) {
+                const auto row = order ? static_cast<std::int64_t>(order[k]) : k;
+                if (row < 0 || row >= rows) {
+                    sum = nanf("");
+                } else if (active[batch * ms.batch + row * ms.row]) {
+                    if (column < width) {
+                        sum += static_cast<float>(values[batch * vs.batch + row * vs.row + column * vs.column]);
+                    }
+                    ++count;
+                }
+            }
+        }
+        partial_sums[stripe][lane] = sum;
+        if (lane == 0) {
+            partial_counts[stripe] = count;
+        }
+        __syncthreads();
+        if (stripe == 0) {
+            std::int32_t total = 0;
+            float aggregate = 0.f;
+            for (auto i = 0; i < owner_rows; ++i) {
+                total += partial_counts[i];
+                aggregate += partial_sums[i][lane];
+            }
+            if (column < width) {
+                output[key * width + column] = total > 0 ? aggregate / static_cast<float>(total) : aggregate;
+            }
+            if (tile == 0 && lane == 0) {
+                counts[key] = total;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename Scalar>
+__global__ void owner_mean_backward_kernel(
+        const float* gradient, const bool* active, const std::int32_t* owners, const std::int32_t* counts,
+        Scalar* answer, Strides gs, Strides ms, std::int64_t rows, std::int64_t width, std::int64_t groups,
+        std::int64_t elements) {
+    for (std::int64_t k = blockIdx.x * blockDim.x + threadIdx.x; k < elements; k += blockDim.x * gridDim.x) {
+        const auto key = k / width;
+        const auto batch = key / rows;
+        const auto row = key % rows;
+        const auto group = owners[row];
+        const auto count = active[batch * ms.batch + row * ms.row] && group >= 0 && group < groups
+                           ? counts[batch * groups + group] : 0;
+        const auto value = count > 0 ? gradient[batch * gs.batch + group * gs.row + (k % width) * gs.column]
+                                       / static_cast<float>(count) : 0.f;
+        answer[k] = static_cast<Scalar>(value);
+    }
 }
 
 struct ScaledNorm {
@@ -179,6 +267,51 @@ void record_resident_inputs(const c10::Device& device, std::initializer_list<at:
     for (const auto& input : inputs) {
         c10::cuda::CUDACachingAllocator::recordStream(input.storage().data_ptr(), stream);
     }
+}
+
+std::tuple<at::Tensor, at::Tensor> owner_mean_cuda(
+        const at::Tensor& values, const at::Tensor& active, const at::Tensor& offsets, const at::Tensor& order,
+        const at::Tensor& owners) {
+    check_owner_mean(values, active, offsets, order, owners);
+    const c10::cuda::CUDAGuard guard(values.device());
+    const auto groups = offsets.numel() - 1;
+    const auto width = values.size(2);
+    const auto channel_tiles = (width + owner_columns - 1) / owner_columns;
+    const auto tasks = values.size(0) * groups * channel_tiles;
+    auto output = at::empty({values.size(0), groups, width}, values.options().dtype(at::kFloat));
+    auto counts = at::empty({values.size(0), groups}, offsets.options());
+    if (tasks != 0) {
+        record_resident_inputs(values.device(), {values, active, offsets, order});
+        const auto stream = c10::cuda::getCurrentCUDAStream(values.get_device()).stream();
+        AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, values.scalar_type(), "amhf_owner_mean_cuda", [&] {
+            owner_mean_kernel<scalar_t><<<static_cast<unsigned>(std::min<std::int64_t>(65535, tasks)), threads, 0, stream>>>(
+                values.const_data_ptr<scalar_t>(), active.const_data_ptr<bool>(), offsets.const_data_ptr<std::int32_t>(),
+                order.numel() == 0 ? nullptr : order.const_data_ptr<std::int32_t>(),
+                output.mutable_data_ptr<float>(), counts.mutable_data_ptr<std::int32_t>(),
+                strides(values), strides(active), values.size(1), width, groups, channel_tiles, tasks);
+        });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {output, counts};
+}
+
+at::Tensor owner_mean_backward_cuda(const at::Tensor& gradient, const at::Tensor& active,
+                                    const at::Tensor& owners, const at::Tensor& counts, at::ScalarType dtype) {
+    check_owner_backward(gradient, active, owners, counts, dtype);
+    const c10::cuda::CUDAGuard guard(gradient.device());
+    auto answer = at::empty({active.size(0), active.size(1), gradient.size(2)}, gradient.options().dtype(dtype));
+    if (answer.numel() != 0) {
+        record_resident_inputs(gradient.device(), {gradient, active, owners, counts});
+        const auto stream = c10::cuda::getCurrentCUDAStream(gradient.get_device()).stream();
+        AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "amhf_owner_mean_backward_cuda", [&] {
+            owner_mean_backward_kernel<scalar_t><<<blocks_for(answer.numel()), threads, 0, stream>>>(
+                gradient.const_data_ptr<float>(), active.const_data_ptr<bool>(), owners.const_data_ptr<std::int32_t>(),
+                counts.const_data_ptr<std::int32_t>(), answer.mutable_data_ptr<scalar_t>(), strides(gradient),
+                strides(active), active.size(1), gradient.size(2), gradient.size(1), answer.numel());
+        });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return answer;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> prepare_residual_cuda(

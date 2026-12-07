@@ -1,21 +1,31 @@
-"""Bindings for the optional native full-domain work-dual residual primitive."""
+"""Bindings for native full-domain residual preparation and physical pooling."""
 
 from threading import RLock
 
 
 _lock = RLock()
 _registered = False
+_owner_registered = False
 
 
-def available(device):
-    """Report a registered CPU or CUDA kernel without loading a library."""
+def _available(device, operator):
     import torch
 
     kind = torch.device(device).type
     dispatch = {"cpu": "CPU", "cuda": "CUDA"}.get(kind)
-    if dispatch is None or not hasattr(torch.ops.amhf_native, "prepare_residual"):
+    if dispatch is None or not hasattr(torch.ops.amhf_native, operator):
         return False
-    return torch._C._dispatch_has_kernel_for_dispatch_key("amhf_native::prepare_residual", dispatch)
+    return torch._C._dispatch_has_kernel_for_dispatch_key(f"amhf_native::{operator}", dispatch)
+
+
+def available(device):
+    """Report the registered CPU or CUDA residual kernel without loading a library."""
+    return _available(device, "prepare_residual")
+
+
+def owner_pool_available(device):
+    """Report the registered CPU or CUDA owner pooling kernels."""
+    return _available(device, "owner_mean") and _available(device, "owner_mean_backward")
 
 
 def _register():
@@ -79,3 +89,82 @@ def prepare_residual(residual, row_indices, lift_weights, inverse_root):
         raise RuntimeError("The AMHF preparation kernel is absent on this device")
     _register()
     return torch.ops.amhf_native.prepare_residual.default(residual, row_indices, lift_weights, inverse_root)
+
+
+def _register_owner_pool():
+    import torch
+
+    global _owner_registered
+    with _lock:
+        if _owner_registered:
+            return
+
+        @torch.library.register_fake("amhf_native::owner_mean")
+        def fake_mean(values, active, offsets, order, owners):
+            batch, groups = values.shape[0], offsets.shape[0] - 1
+            return (values.new_empty((batch, groups, values.shape[2]), dtype=torch.float32),
+                    offsets.new_empty((batch, groups)))
+
+        @torch.library.register_fake("amhf_native::owner_mean_backward")
+        def fake_mean_backward(gradient, active, owners, counts, dtype):
+            return gradient.new_empty((active.shape[0], active.shape[1], gradient.shape[2]), dtype=dtype)
+
+        def setup_context(ctx, inputs, output):
+            values, active, _, _, owners = inputs
+            _, counts = output
+            ctx.set_materialize_grads(False)
+            ctx.mark_non_differentiable(counts)
+            ctx.input_dtype = values.dtype
+            ctx.save_for_backward(active, owners, counts)
+
+        def backward(ctx, mean_gradient, count_gradient):
+            if mean_gradient is None:
+                return None, None, None, None, None
+            active, owners, counts = ctx.saved_tensors
+            gradient = torch.ops.amhf_native.owner_mean_backward.default(
+                mean_gradient, active, owners, counts, ctx.input_dtype)
+            return gradient, None, None, None, None
+
+        torch.library.register_autograd("amhf_native::owner_mean", backward, setup_context=setup_context)
+        _owner_registered = True
+
+
+class OwnerSegments:
+    """Fixed owner map for masked physical-field pooling in FP32.
+
+    The original row order and a stable segmented order are resident. Each
+    active row contributes once, inactive rows have zero value and zero
+    gradient, and a group with no active rows is zero. Nonfinite active
+    entries propagate for the caller's existing numerical guards.
+    """
+
+    def __init__(self, offsets, order, owners):
+        self._offsets, self._order, self._owners = offsets, order, owners
+
+    @classmethod
+    def from_owner(cls, owner, groups, *, device):
+        """Validate and upload the immutable CSR offsets once from a host owner vector."""
+        import numpy as np
+        import torch
+
+        raw = np.asarray(owner)
+        limit = np.iinfo(np.int32).max
+        if (type(groups) is not int or not 0 <= groups <= limit or raw.ndim != 1
+                or raw.dtype.kind not in "iu" or len(raw) > limit
+                or np.any(raw < 0) or np.any(raw >= groups)):
+            raise ValueError("Owner rows require a bounded integer assignment to the declared groups")
+        if not owner_pool_available(device):
+            raise RuntimeError("The AMHF owner pooling kernels are absent on this device")
+        _register_owner_pool()
+        owners = raw.astype(np.int32, copy=False)
+        count = np.bincount(owners, minlength=groups)
+        offsets = np.r_[0, np.cumsum(count, dtype=np.int64)].astype(np.int32)
+        order = np.argsort(owners, kind="stable").astype(np.int32) if np.any(owners[1:] < owners[:-1]) else np.empty(0, np.int32)
+        return cls(*(torch.tensor(x, device=device) for x in (offsets, order, owners)))
+
+    def mean(self, values, active):
+        """Pool FP32, BF16 or FP16 rows through an on-device Boolean mask."""
+        import torch
+
+        output, _ = torch.ops.amhf_native.owner_mean.default(values, active, self._offsets, self._order, self._owners)
+        return output
