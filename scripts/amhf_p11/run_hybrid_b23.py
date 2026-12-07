@@ -75,6 +75,15 @@ class EquilibratedPcg:
         self.last_run = None
 
     def __call__(self, rhs, initial):
+        return self._solve(rhs, initial, self.maxiter, require_convergence=True)
+
+    def bounded_iterate(self, rhs, initial, iterations):
+        """Return a training iterate from the fixed corrector without granting acceptance."""
+        if type(iterations) is not int or not 1 <= iterations <= self.maxiter:
+            raise ValueError("A training iterate must be within the fixed PCG cap")
+        return self._solve(rhs, initial, iterations, require_convergence=False)
+
+    def _solve(self, rhs, initial, cap, *, require_convergence):
         import numpy as np
         from scipy.sparse.linalg import cg
 
@@ -90,14 +99,14 @@ class EquilibratedPcg:
                 trace[work] = float(np.linalg.norm(self.original @ (value / self.scale) - rhs) / norm_rhs)
 
         value, info = cg(self.matrix, rhs / self.scale, x0=initial * self.scale,
-                         M=self.preconditioner, rtol=2e-12, atol=0., maxiter=self.maxiter, callback=iteration)
+                         M=self.preconditioner, rtol=2e-12, atol=0., maxiter=cap, callback=iteration)
         answer = value / self.scale
         original_remainder = np.linalg.norm(self.original @ answer - rhs) / norm_rhs
         self.last_run = dict(iterations=work, status=int(info), seconds=perf_counter()-started,
                              scaling_symmetry_defect=self.symmetry_defect,
                              preconditioner="NONE" if self.preconditioner is None else "FIXED_SPD_BLOCK_JACOBI",
                              original_relative_residual=float(original_remainder), diagnostic_original_residual=trace)
-        if info or not np.isfinite(value).all():
+        if info < 0 or (require_convergence and info) or not np.isfinite(value).all():
             raise ValueError("The fixed original-compatible PCG did not converge within its trial cap")
         return answer
 

@@ -153,3 +153,79 @@ def test_original_residual_selection_migrates_only_incumbent_metric():
     checkpoint["report"]["selected_optimizer_step"] = 15
     with pytest.raises(ValueError, match="not uniquely bound"):
         migrate_selection_metric(checkpoint, requested, "old_sha256")
+
+
+def test_training_mode_safeguard_matches_original_force_solve():
+    from sparse_train import _mode_scales
+    from vkm_world.representations.world0.forecast_learning import best_residual_modes
+
+    a = sparse.diags([2., 4., 7.], format="csr")
+    physics = type("Physics", (), {"operator": CSRAction(a, torch.device("cpu"))})()
+    fine = torch.tensor([[2., 3., 1.], [1., 2., 3.], [0., 0., 0.], [1., 0., 0.]], dtype=torch.float64)
+    coarse = torch.tensor([[1., -1., 0.], [2., 4., 6.], [0., 1., 3.], [0., 1., 0.]], dtype=torch.float64)
+    rhs = torch.tensor([[9., 7., 2.], [4., 2., 5.], [8., 7., 2.], [-1., -1., 4.]], dtype=torch.float64)
+    scales = _mode_scales(physics, rhs, fine, coarse)
+    actual = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+    for r, f, c, selected in zip(rhs.numpy(), fine.numpy(), coarse.numpy(), actual.numpy(), strict=True):
+        expected, _ = best_residual_modes(a, r, np.zeros(len(r)), (f, c))
+        np.testing.assert_allclose(selected, expected, atol=1e-13)
+        assert np.linalg.norm(r - a @ selected) <= np.linalg.norm(r) + 1e-13
+
+
+def test_native_curriculum_anchors_and_samples_actual_pcg_iterates():
+    from types import SimpleNamespace
+
+    pytest.importorskip("physicsnemo")
+    from sparse_train import NATIVE_CURRICULUM, NativeSparseBatch
+    from vkm_world.representations.world0.forecast_learning import FixedPartitionSeed, best_residual_modes
+    from vkm_world.representations.world0.solver_capability import classify
+    from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
+
+    sys.path.insert(0, str(SCRIPTS / "amhf_p11"))
+    n = 36
+    a = sparse.diags([-np.ones(n - 1), np.linspace(2.1, 3.1, n), -np.ones(n - 1)],
+                     [-1, 0, 1], format="csr")
+    u, q = np.zeros(n), np.zeros(n)
+    observed_state = []
+
+    def sample(index):
+        reference = np.sin(np.arange(n) + index)
+        return a @ reference, reference
+
+    def state(index):
+        observed_state.append(index)
+        return u, q
+
+    family = SimpleNamespace(matrix=a, capability=classify(a), task_count=4, dt_s=10,
+                             raw_addresses=np.arange(n), coordinate_scale=1. / np.sqrt(a.diagonal()),
+                             xyz=np.column_stack((np.arange(n), u, q)), protected=np.ones((n, 1)),
+                             U=u, Q=q, sample=sample, sample_state=state)
+    model = UnifiedPhysicsPSE(width=8, levels=2, processor_size=2, residual_conditioned=True,
+                              full_domain=True).eval()
+    batch = NativeSparseBatch(family, model, torch.device("cpu"), {"loss": {"residual": 1.}},
+                              ResidentCache(1024**2), partition_size=6, goal_floor_m=1e-8,
+                              native_curriculum=NATIVE_CURRICULUM)
+    indices = torch.arange(4)
+    carrier, packed, target, rhs, anchor, _, physics = batch.prepare(model, indices)
+    seed = FixedPartitionSeed(carrier.blocks)
+    expected_anchor = np.stack([seed(row, operator_sha256=family.capability.matrix_sha256)
+                                for row in rhs.numpy()])
+    np.testing.assert_allclose(anchor.numpy(), expected_anchor)
+    _, _, _, _, iterate, r_k, _ = batch.prepare(model, indices, epoch=0)
+    torch.testing.assert_close(iterate[::2], anchor[::2])
+    assert torch.all(torch.linalg.vector_norm((iterate - anchor)[1::2], dim=1) > 1e-4)
+    torch.testing.assert_close(physics.operator(target - iterate), r_k, atol=2e-15, rtol=2e-13)
+    torch.testing.assert_close(physics.protected.transpose(r_k), torch.zeros((4, 1), dtype=torch.float64),
+                               atol=2e-15, rtol=0.)
+    fine, coarse = (physics.correction(mode).detach().numpy()
+                    for mode in model(carrier, packed, separate_overlap=True))
+    expected_residual = [best_residual_modes(a, load, base, modes)[1]["original_relative_residual"]
+                         for load, base, modes in zip(rhs.numpy(), anchor.numpy(), zip(fine, coarse), strict=True)]
+    rows = batch.selection_rows(model, indices)
+    np.testing.assert_allclose(rows["guarded_residual"].numpy(), expected_residual, rtol=1e-12)
+    assert observed_state == list(range(4)) * 3
+    loss = batch.loss(model, indices, epoch=0)
+    loss.backward()
+    gradients = [module.grad for module in model.parameters() if module.grad is not None]
+    assert gradients and all(torch.isfinite(grad).all() for grad in gradients)
+    assert any(torch.count_nonzero(grad) for grad in gradients)

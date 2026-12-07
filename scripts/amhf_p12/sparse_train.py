@@ -10,6 +10,11 @@ from scipy import sparse
 import torch
 
 
+NATIVE_CURRICULUM = "full_domain_fixed_partition_v1"
+# Keep half the tasks on the inference anchor; alternate short and later PCG iterates.
+NATIVE_ITERATIONS = (0, 2, 0, 6)
+
+
 class NonfiniteTraining(FloatingPointError):
     """A minibatch cannot be committed to the training state."""
 
@@ -151,6 +156,48 @@ class SparseObjective:
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
 
+@torch.no_grad()
+def _mode_scales(physics, residual, fine, coarse):
+    """Nonnegative original-force least squares, with zero and rank-one boundaries."""
+    images = torch.stack((physics.operator(fine), physics.operator(coarse)), dim=1)
+    norms = torch.linalg.vector_norm(images, dim=2)
+    usable = (norms > 0) & torch.isfinite(norms)
+    safe_norms = torch.where(usable, norms, 1.)
+    units = torch.where(usable[..., None], images / safe_norms[..., None], 0.)
+    u, v = units.unbind(1)
+    correlation = (u * v).sum(1).clamp(-1., 1.)
+    orthogonal = v - correlation[:, None] * u
+    orthogonal2 = orthogonal.square().sum(1)
+    right = (units * residual[:, None]).sum(2)
+    first, second = right.unbind(1)
+    # For normalized columns, the smaller/larger singular-value ratio is
+    # sin(angle) / (1 + |cos(angle)|). Match the runtime rank threshold.
+    rank_two = usable.all(1) & (orthogonal2.sqrt() > 1e-10 * (1. + correlation.abs()))
+    b = (orthogonal * residual).sum(1) / torch.where(rank_two, orthogonal2, 1.)
+    a = first - correlation * b
+    joint = torch.stack((a, b), dim=1)
+    zeros = torch.zeros_like(first)
+    candidates = torch.stack((
+        torch.zeros_like(right),
+        torch.stack((first.clamp_min(0.), zeros), dim=1),
+        torch.stack((zeros, second.clamp_min(0.)), dim=1),
+        joint,
+    ), dim=1)
+    scales = candidates / safe_norms[:, None]
+    valid = torch.isfinite(scales).all(2)
+    valid[:, 3] &= rank_two & (joint > 0.).all(1)
+    candidates = torch.where(valid[..., None], candidates, 0.)
+    first_coeff, second_coeff = candidates.unbind(2)
+    # Evaluate the explicit residual per option to avoid catastrophic
+    # cancellation of the quadratic form for nearly parallel columns.
+    errors = torch.stack([
+        torch.linalg.vector_norm(residual - x[:, None] * u - y[:, None] * v, dim=1)
+        for x, y in zip(first_coeff.unbind(1), second_coeff.unbind(1), strict=True)
+    ], dim=1)
+    choice = errors.masked_fill(~valid, torch.inf).argmin(1)
+    return scales[torch.arange(len(choice), device=choice.device), choice]
+
+
 class ResidentCache:
     """Bound cache admission by explicit per-workset reservations."""
 
@@ -188,10 +235,13 @@ class ResidentCache:
 class NativeSparseBatch:
     """Recreate only the requested teacher rows on a certified whole-domain carrier."""
 
-    def __init__(self, family, model, device, plan, cache, *, partition_size, goal_floor_m):
+    def __init__(self, family, model, device, plan, cache, *, partition_size, goal_floor_m, native_curriculum=None):
         from vkm_world.representations.world0.solver_capability import matrix_fingerprint
 
         self.family, self.device, self.cache = family, device, cache
+        if native_curriculum not in (None, NATIVE_CURRICULUM):
+            raise ValueError("Unknown native residual curriculum")
+        self.native_curriculum = native_curriculum
         self.partition_size = partition_size
         self.goal_floor_m = goal_floor_m
         self.n = family.task_count
@@ -208,10 +258,15 @@ class NativeSparseBatch:
                           full_domain=True, lazy_physical_samples=True, reference_operator="ORIGINAL_CSR",
                           train_goal_floor_m=goal_floor_m,
                           metrics_supported={"surface": getattr(family, "goals", None) is not None, "ports": False})
+        if self.native_curriculum:
+            self.scope.update(native_curriculum=native_curriculum, pcg_iteration_stages=NATIVE_ITERATIONS,
+                              global_partition_seed=getattr(family, "global_action", None) is not None)
         if not self.scope["metrics_supported"]["surface"]:
             self.weights.pop("surface", None)
         self.weights.pop("ports", None)
         self.reservation = int(family.matrix.nnz * 64 + n * 640)
+        if self.native_curriculum:
+            self.reservation += int(family.matrix.nnz * 16 + n * 128)
         self.model_signature = model.signature
 
     def workset(self, model):
@@ -222,10 +277,13 @@ class NativeSparseBatch:
 
         def build():
             case = self.family
+            material = getattr(case, "material_context", None)
+            context = {} if material is None else {"material_context": material}
             domain = build_full_domain(case.matrix, case.raw_addresses, protected=case.protected,
                                        coordinate_scale=case.coordinate_scale, xyz=case.xyz,
-                                       history_mask=getattr(case, "history_mask", None), partition_size=self.partition_size, levels=model.signature["levels"],
-                                       carrier_id=self.scope["carrier"])
+                                       history_mask=getattr(case, "history_mask", None) if material is None else None,
+                                       partition_size=self.partition_size, levels=model.signature["levels"],
+                                       carrier_id=self.scope["carrier"], **context)
             resident = domain.resident(model, device=self.device, capability=case.capability)
             frame = domain.frame(case.U, case.Q, dt_s=case.dt_s)
             goals = getattr(case, "goals", None)
@@ -233,28 +291,99 @@ class NativeSparseBatch:
                 goals = goals.T
             objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
                                         goal_floor_m=self.goal_floor_m)
-            return resident, frame, objective
+            return resident, frame, objective, self._curriculum_operators(domain.mechanics), domain
 
-        key = self.scope["operator_sha256"], id(self.family), model.schema.digest
+        key = self.scope["operator_sha256"], id(self.family), model.schema.digest, self.native_curriculum
         return self.cache.get(key, self.reservation, build)
 
-    def prepare(self, model, indices):
-        carrier, frame, physics = self.workset(model)
-        rows = [self.family.sample(int(i)) for i in indices.cpu().tolist()]
+    def _curriculum_operators(self, mechanics):
+        if not self.native_curriculum:
+            return None
+        from run_hybrid_b23 import EquilibratedPcg
+        from vkm_world.representations.world0.forecast_learning import FixedPartitionSeed
+
+        seed = FixedPartitionSeed(mechanics, getattr(self.family, "global_action", None))
+        pcg = EquilibratedPcg(self.family.matrix, self.family.capability, max(NATIVE_ITERATIONS),
+                              partition_mechanics=mechanics)
+        return seed, pcg
+
+    def prepare(self, model, indices, *, epoch=None):
+        carrier, frame, physics, curriculum, domain = self.workset(model)
+        selected = indices.cpu().tolist()
+        rows = [self.family.sample(int(i)) for i in selected]
         rhs, teacher = [np.stack(arm) for arm in zip(*rows, strict=True)]
         if not all(np.isfinite(arr).all() for arr in (rhs, teacher)):
             raise NonfiniteTraining("A generated native teacher or load is nonfinite")
         r = torch.as_tensor(rhs, dtype=torch.float64, device=self.device)
         target = torch.as_tensor(teacher, dtype=torch.float64, device=self.device)
-        base = physics.protected_base(r)
+        if curriculum is None:
+            base = physics.protected_base(r)
+        else:
+            seed, pcg = curriculum
+            baselines = []
+            for index, load in zip(selected, rhs, strict=True):
+                initial = seed(load, operator_sha256=self.scope["operator_sha256"])
+                iterations = 0 if epoch is None else NATIVE_ITERATIONS[(index + epoch) % len(NATIVE_ITERATIONS)]
+                if iterations:
+                    trial = pcg.bounded_iterate(load, initial, iterations)
+                    if pcg.last_run["status"] > 0:
+                        # Recover protected work after truncation. Once PCG has
+                        # converged, use the anchor rather than fitting its noise.
+                        initial, _ = seed.mechanics.complement_rhs(load, trial)
+                baselines.append(initial)
+            base = torch.as_tensor(np.stack(baselines), dtype=torch.float64, device=self.device)
         residual = r - physics.operator(base)
-        prepared = carrier.pack((frame,) * len(rows), residual.cpu().numpy(), time_step_s=self.family.dt_s)
+        frames = (frame,) * len(rows)
+        if self.native_curriculum and hasattr(self.family, "sample_state"):
+            frames = []
+            for index in selected:
+                U, Q = self.family.sample_state(index)
+                frames.append(frame if U is self.family.U and Q is self.family.Q
+                              else domain.frame(U, Q, dt_s=self.family.dt_s))
+        prepared = carrier.pack(frames, residual.cpu().numpy(), time_step_s=self.family.dt_s)
         return carrier, prepared, target, r, base, residual, physics
 
-    def loss(self, model, indices):
+    def _decoded_modes(self, model, carrier, prepared, physics):
+        return tuple(physics.correction(mode.double())
+                     for mode in model(carrier, prepared, separate_overlap=True))
+
+    def loss(self, model, indices, *, epoch=0):
+        carrier, prepared, target, rhs, base, residual, physics = self.prepare(model, indices, epoch=epoch)
+        if not self.native_curriculum:
+            return physics.loss(base + physics.correction(model(carrier, prepared).double()), rhs, target)
+        fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
+        scales = _mode_scales(physics, residual, fine, coarse)
+        trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+        correction_target = target - base
+        # Train both deployed directions and calibrated raw action. A zero
+        # nonnegative step remains learnable through the raw objective.
+        return .5 * (physics.loss(fine + coarse, residual, correction_target)
+                     + physics.loss(trial, residual, correction_target))
+
+    @torch.no_grad()
+    def selection_rows(self, model, indices):
+        """Pair all development metrics with the same deterministic original-force anchor."""
+        from vkm_world.representations.world0.forecast_learning import best_residual_modes, measure_seed_gain
+
+        if not self.native_curriculum:
+            raise ValueError("Full development selection requires the fixed-partition anchor")
         carrier, prepared, target, rhs, base, _, physics = self.prepare(model, indices)
-        value = base + physics.correction(model(carrier, prepared).double())
-        return physics.loss(value, rhs, target)
+        fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
+        matrix = self.family.matrix
+        guarded, resolved = [], []
+        for load, anchor, f, c in zip(rhs.cpu().numpy(), base.cpu().numpy(),
+                                      fine.cpu().numpy(), coarse.cpu().numpy(), strict=True):
+            update, _ = best_residual_modes(matrix, load, anchor, (f, c))
+            candidate = anchor + update
+            resolved.append(measure_seed_gain(matrix, load, anchor, candidate, min_gain=1e-8)["accepted"])
+            guarded.append(candidate)
+        result = {"resolved_gain": torch.as_tensor(resolved, dtype=torch.bool)}
+        candidates = {"base": base, "raw": base + fine + coarse,
+                      "guarded": torch.as_tensor(np.stack(guarded), dtype=torch.float64, device=self.device)}
+        for name, value in candidates.items():
+            result.update({f"{name}_{metric}": values.sqrt().cpu()
+                           for metric, values in physics.errors(value, rhs, target).items()})
+        return result
 
 
 def clip_fp64_gradients(model, max_norm=1.):
