@@ -660,6 +660,20 @@ def stop_requested():
     return False
 
 
+def flat_development_window(history, limit):
+    if not limit or len(history) < limit:
+        return None
+    window = history[-limit:]
+    if any(row["epoch"] <= 1 or row["best"] for row in window):
+        return None
+    scores = [row["selection"]["score"] for row in window]
+    relative_spread = (max(scores) - min(scores)) / max(abs(float(np.median(scores))), 1e-12)
+    if relative_spread < .002:
+        return dict(full_development_checks=limit, relative_spread=relative_spread,
+                    first_step=window[0]["step"], last_step=window[-1]["step"])
+    return None
+
+
 def device_check(name):
     device = torch.device(name)
     if device.type == "cuda":
@@ -736,6 +750,7 @@ def train(args, plan, model, device):
     teacher_admission_sha = getattr(args, "teacher_admission_sha256", None)
     warmup_steps = getattr(args, "warmup_steps", 0)
     min_lr_ratio = getattr(args, "min_lr_ratio", 0.)
+    stale_validation_limit = getattr(args, "stale_validation_limit", 0)
     reuse_actions = getattr(args, "reuse_actions", False)
     unroll_steps = getattr(args, "unroll_steps", 0)
     mechanical_prefetch = getattr(args, "prefetch_policy", None) == "mechanical"
@@ -745,7 +760,7 @@ def train(args, plan, model, device):
     if optimized and not full_dev:
         raise ValueError("Resident precision policies require the whole-domain native curriculum")
     if (sampler_policy or warmup_steps or optimizer_route or unroll_steps or mechanical_prefetch or odd_gated
-            or manufactured or min_lr_ratio or reuse_actions) and not full_dev:
+            or manufactured or min_lr_ratio or reuse_actions or stale_validation_limit) and not full_dev:
         raise ValueError("HP optimization routes require full-bank selection and an exact incumbent")
     if (unroll_steps or mechanical_prefetch or reuse_actions) and not hp:
         raise ValueError("Mechanical prefetch and residual unroll require an explicit HP policy")
@@ -755,6 +770,8 @@ def train(args, plan, model, device):
         raise ValueError("The fixed scheduler horizon must exceed a nonnegative warmup")
     if not 0. <= min_lr_ratio < 1.:
         raise ValueError("The scheduler floor must be a fraction in [0, 1)")
+    if stale_validation_limit != 0 and stale_validation_limit < 2:
+        raise ValueError("Stagnation requires repeated full development measurements")
     if execution_policy.startswith("resident-bf16") and (
         device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
     ):
@@ -836,6 +853,8 @@ def train(args, plan, model, device):
         run_config.update(warmup_steps=warmup_steps, scheduler_revision="linear_warmup_cosine_fixed")
     if min_lr_ratio:
         run_config.update(min_lr_ratio=min_lr_ratio, scheduler_revision="linear_warmup_cosine_positive_floor")
+    if stale_validation_limit:
+        run_config["stale_validation_limit"] = stale_validation_limit
     if reuse_actions:
         run_config["reuse_actions"] = True
     if optimizer_manifest is not None:
@@ -1202,6 +1221,10 @@ def train(args, plan, model, device):
             save_boundary()
             if full_dev:
                 put(result_path, report)
+        stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
+        if stagnation is not None:
+            finish("STOP_STAGNATION", stagnation=stagnation)
+            return
         while completed_epoch < args.epochs:
             model.train()
             order = cursor["sampler_order"]
@@ -1330,6 +1353,11 @@ def train(args, plan, model, device):
                                       "host_evictions": getattr(active_cache, "host_evictions", 0) - host_evictions_before}
                                      if full_dev else {})}),
                       flush=True)
+                if validated:
+                    stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
+                    if stagnation is not None:
+                        finish("STOP_STAGNATION", stagnation=stagnation)
+                        return
             if stop_requested():
                 save_boundary()
                 finish("PARTIAL_TIMEBOX")
@@ -1351,6 +1379,10 @@ def train(args, plan, model, device):
                 put(result_path, report)
             print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
                               "raw_dev_selection_score": quality, "improved": improved, **control}), flush=True)
+            stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
+            if stagnation is not None:
+                finish("STOP_STAGNATION", stagnation=stagnation)
+                return
         finish("TRAINED")
     except NonfiniteTraining as error:
         finish("STOP_NONFINITE", committed_only=True, failure=str(error))
@@ -1469,6 +1501,8 @@ def cli():
     commands.choices["train"].add_argument("--reuse-actions", action=argparse.BooleanOptionalAction, default=False)
     commands.choices["train"].add_argument("--skip-initial-evaluation", action="store_true")
     commands.choices["train"].add_argument("--validate-every", type=int, help="Freeze dev candidates every N steps")
+    commands.choices["train"].add_argument("--stale-validation-limit", type=int, default=0,
+        help="Stop after this many complete, flat B08 checks without improvement after the first epoch")
     commands.choices["assess"].add_argument("--checkpoint", type=Path, required=True)
     commands.choices["assess"].add_argument("--training-receipt", type=Path, required=True)
     commands.choices["assess"].add_argument("--legacy", type=Path)

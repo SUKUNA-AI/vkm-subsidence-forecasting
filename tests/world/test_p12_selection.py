@@ -158,6 +158,59 @@ def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tm
         verify_incumbent_wrapper(interrupted / "selected.pt", selected, "test-bank-digest")
 
 
+def test_distinct_warm_start_and_positive_floor_continue_exactly(tmp_path, training_case):
+    args, plan_data, cpu, dev = training_case
+    dev.improves = True
+    interrupted, continuous = tmp_path / "warm-interrupted", tmp_path / "warm-continuous"
+    warm_path = tmp_path / "warm.pt"
+    warm = ToyModel()
+    warm.weight.data.fill_(.25)
+    torch.save(dict(signature=warm.signature, schema={}, model=warm.state_dict(),
+                    cursor={"completed_steps": 48}), warm_path)
+
+    def request(path, max_steps=None, resume=False):
+        value = args(path, max_steps, resume=resume, min_lr_ratio=.1)
+        value.schedule_steps = 1
+        if not resume:
+            value.incumbent_checkpoint, value.incumbent_checkpoint_sha256 = (
+                value.initial_checkpoint, value.initial_checkpoint_sha256)
+            value.initial_checkpoint, value.initial_checkpoint_sha256 = warm_path, training.digest(warm_path)
+        return value
+
+    torch.manual_seed(42)
+    training.train(request(interrupted, 0), plan_data, ToyModel(), cpu)
+    initial = torch.load(interrupted / "last.pt", weights_only=True)
+    assert initial["model"]["weight"].item() == .25
+    assert initial["report"]["warm_initialization"]["source_optimizer_step"] == 48
+    assert initial["report"]["incumbent"]["source_optimizer_step"] == 192
+    assert initial["report"]["warm_development_selection"]["improved"]
+    selected = torch.load(interrupted / "selected.pt", weights_only=True)
+    assert selected["model"]["weight"].item() == 0.
+    from scripts.amhf_p12.native_readiness import verify_incumbent_wrapper
+
+    verify_incumbent_wrapper(interrupted / "selected.pt", selected, "test-bank-digest")
+    training.train(request(interrupted, 1, resume=True), plan_data, ToyModel(), cpu)
+    partial = torch.load(interrupted / "last.pt", weights_only=True)
+    assert partial["scheduler"]["_last_lr"] == pytest.approx([.0001])
+    training.train(request(interrupted, resume=True), plan_data, ToyModel(), cpu)
+    torch.manual_seed(42)
+    training.train(request(continuous), plan_data, ToyModel(), cpu)
+    a, b = [torch.load(path / "last.pt", weights_only=True) for path in (interrupted, continuous)]
+    assert a["cursor"] == b["cursor"] and a["scheduler"] == b["scheduler"]
+    assert a["scheduler"]["_last_lr"] == pytest.approx([.0001])
+    assert torch.equal(a["model"]["weight"], b["model"]["weight"])
+
+
+def test_stagnation_requires_flat_full_development_after_complete_epoch():
+    window = [dict(step=100 * i, epoch=2, best=False, selection={"score": .9 + .00001 * i})
+              for i in range(24)]
+    assert training.flat_development_window(window, 0) is None
+    assert training.flat_development_window(window[:23], 24) is None
+    assert training.flat_development_window(window, 24)["relative_spread"] < .002
+    for changed in (dict(epoch=1), dict(best=True), dict(selection={"score": .8})):
+        assert training.flat_development_window([{**window[0], **changed}, *window[1:]], 24) is None
+
+
 def test_failed_cold_start_preserves_final_path_and_existing_data(tmp_path, training_case, monkeypatch):
     args, plan_data, cpu, _ = training_case
     output = tmp_path / "model"
