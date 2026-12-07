@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import file_digest, sha256
 from math import cos, pi
@@ -49,6 +50,26 @@ EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16")
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def load_training_library(path, expected, device):
+    from vkm_world.representations.world0.native_core import load_resident_ops
+    from vkm_world.representations.world0.p12_cuda_native import available
+
+    if path is None or expected is None or digest(path) != expected:
+        raise ValueError("A native resident library requires its exact SHA-256")
+    with ExitStack() as stack:
+        if os.name == "nt":
+            cuda_path = os.environ.get("CUDA_PATH")
+            directories = [path.parent]
+            if cuda_path:
+                directories.append(Path(cuda_path) / "bin" / "x64")
+            for directory in directories:
+                if directory.is_dir():
+                    stack.enter_context(os.add_dll_directory(str(directory)))
+        load_resident_ops(path)
+    if not available(device):
+        raise ValueError("The bound native extension lacks the resident preparation kernel")
 
 
 def put(path, data):
@@ -738,6 +759,8 @@ def train(args, plan, model, device):
                           batch_ingress="double_buffer_pinned" if device.type == "cuda" else "host",
                           optimizer_revision="fused_adamw" if device.type == "cuda" else "adamw",
                           pareto_policy="typical_stability_mechanics_v1")
+    if getattr(args, "native_library", None) is not None:
+        run_config["native_library_sha256"] = args.native_library_sha256
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -1139,6 +1162,8 @@ def cli():
     commands.choices["train"].add_argument("--selection-policy", choices=(FULL_DEV_POLICY,))
     commands.choices["train"].add_argument("--execution-policy", choices=EXECUTION_POLICIES, default="reference",
                                            help="Keep physical actions in FP64 with selectable neural arithmetic")
+    commands.choices["train"].add_argument("--native-library", type=Path)
+    commands.choices["train"].add_argument("--native-library-sha256")
     commands.choices["train"].add_argument("--native-bank", type=Path)
     commands.choices["train"].add_argument("--native-bank-sha256")
     commands.choices["train"].add_argument("--max-steps", type=int)
@@ -1171,6 +1196,10 @@ def cli():
     np.random.seed(plan["seed"])
     torch.manual_seed(plan["seed"])
     device = device_check(args.device)
+    if getattr(args, "native_library", None) is not None or getattr(args, "native_library_sha256", None):
+        if args.execution_policy == "reference":
+            parser.error("The fused library requires a resident execution policy")
+        load_training_library(args.native_library, args.native_library_sha256, device)
     model = UnifiedPhysicsPSE(**plan["model"]).to(device)
     if args.action == "train":
         train(args, plan, model, device)

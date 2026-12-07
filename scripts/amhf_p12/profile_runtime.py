@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "amhf_p11"))
-from train_residual_pse import EXECUTION_POLICIES, build_groups
+from train_residual_pse import EXECUTION_POLICIES, build_groups, load_training_library
 from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
 
 
@@ -70,12 +70,23 @@ def profile(args):
     torch.set_num_threads(2)
     torch.manual_seed(261211)
     device = torch.device("cuda")
+    if args.native_library or args.native_library_sha256:
+        load_training_library(args.native_library, args.native_library_sha256, device)
+    if args.kernel_tests:
+        if not args.native_library:
+            raise ValueError("Kernel qualification requires the bound library")
+        import pytest
+
+        os.environ.update(AMHF_NATIVE_RESIDENT_LIBRARY=str(args.native_library), AMHF_NATIVE_GPU_TESTS="1")
+        if pytest.main(["-q", "tests/world/test_p12_cuda_native.py"]) != 0:
+            raise RuntimeError("The AMHF native CPU/CUDA primitive tests did not pass")
     data = json.loads(args.plan.read_bytes())
     original = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(status="RUNNING", torch=str(torch.__version__), cuda=torch.version.cuda,
                   device_capability=list(torch.cuda.get_device_capability()), pcie=pcie(),
-                  selected_checkpoint=sha(args.checkpoint), operator_bank=sha(args.bank), cases=[])
+                  selected_checkpoint=sha(args.checkpoint), operator_bank=sha(args.bank), cases=[],
+                  native_library_sha256=args.native_library_sha256, kernel_tests="PASS" if args.kernel_tests else "NOT_RUN")
     output = args.output / "PROFILE.json"
     put(output, report)
     reference = None
@@ -176,4 +187,7 @@ if __name__ == "__main__":
     cli.add_argument("--arms", nargs="+", default=["reference:1","resident-fp32:1","resident-fp32:2",
                                                     "resident-fp32:4","resident-fp32:8","resident-bf16:1"])
     cli.add_argument("--trace", action="store_true")
+    cli.add_argument("--native-library", type=Path)
+    cli.add_argument("--native-library-sha256")
+    cli.add_argument("--kernel-tests", action="store_true")
     profile(cli.parse_args())
