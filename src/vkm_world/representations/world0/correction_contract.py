@@ -198,7 +198,7 @@ def assess_correction(matrix, rhs, direction, *, goal_rows=None, reference=None,
 def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None, protected_basis=None,
                        relative_tolerance=1e-10, protected_tolerance=None, goal_absolute_tolerance=None,
                        energy_relative_tolerance=None, iterative_solve=None, exact_solve=None,
-                       reference=None, prefer_original_seed=False):
+                       reference=None, prefer_original_seed=False, proposal_error=None):
     """Stage an optional SPD warm correction, exposing every attempted solve.
 
     Callers qualify SPD and construct an energy-orthogonal learned complement.
@@ -210,6 +210,10 @@ def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None,
     size = matrix.shape[0]
     r = finite_vector(rhs, size, "Original RHS")
     raw = safeguarded = iterative = exact_residual = fallback = selected = None
+    if proposal_error is not None:
+        if learned_complement is not None:
+            raise ValueError("A rejected proposal cannot contain a learned complement")
+        raw = CorrectionTrial("RAW_REJECTED", None, None, 0., proposal_error)
     alpha = None
 
     def result():
@@ -297,7 +301,7 @@ def guarded_correction(matrix, rhs, base, learned_complement, *, goal_rows=None,
             if passed(exact_residual):
                 selected = exact_residual
                 return result()
-        route = ("AUTHORITATIVE_DIRECT" if learned_complement is None and iterative is None
+        route = ("AUTHORITATIVE_DIRECT" if raw is None and iterative is None
                  else "FULL_EXACT_FALLBACK")
         fallback = trial(route, lambda: exact_solve(r.copy()))
         if passed(fallback):

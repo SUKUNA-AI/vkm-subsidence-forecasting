@@ -7,6 +7,7 @@ import numpy as np
 from scipy import sparse
 
 from .correction_contract import _relative, assess_correction, guarded_correction
+from .pse_decoder import ResidentPrecisionError
 
 
 _ACCEPTED_LEARNED = ("RAW_ACCEPTED", "SCALED_COMPLEMENT", "WARM_ITERATIVE")
@@ -129,7 +130,12 @@ def refine_learned_seed(matrix, rhs, base, proposal, *, propose, updates):
     for _ in range(updates):
         candidate = base + direction
         residual = rhs - matrix @ candidate
-        update = np.asarray(propose(residual), dtype=np.float64)
+        try:
+            increment = propose(residual)
+        except ResidentPrecisionError as error:
+            log.append({"accepted": False, "reason": "RESIDENT_PRECISION_REJECTED", "error": str(error)})
+            break
+        update = np.asarray(increment, dtype=np.float64)
         image = matrix @ update
         scale = np.linalg.norm(image)
         if not np.isfinite(scale) or scale == 0.:
@@ -214,14 +220,20 @@ class PhysicalPseAction:
                                          operator_sha256=binding.operator_sha256,
                                          global_action=binding.global_action, **context_options, **options)
 
-        proposed = propose(rhs)
         decoder = binding.carrier.binding.decoder
-        base = proposed.global_seed + proposed.protected_bypass
         reference_required = any(self.guard_options.get(key) is not None for key in (
             "goal_absolute_tolerance", "energy_relative_tolerance"))
         if reference_required and self.baseline is None:
             raise ValueError("The original goal or energy admission requires an exact reference")
-        initial = proposed.learned_complement
+        proposal_error = None
+        try:
+            proposed = propose(rhs)
+        except ResidentPrecisionError as error:
+            proposed = None
+            proposal_error = str(error)
+        base = np.zeros_like(rhs) if proposed is None else proposed.global_seed + proposed.protected_bypass
+        raw_direction = None if proposed is None else proposed.learned_complement
+        initial = raw_direction
         mode_step = None
         if self.safeguard_original_seed and initial is not None:
             modes = getattr(proposed, "learned_modes", None)
@@ -242,7 +254,8 @@ class PhysicalPseAction:
             decoder.matrix, rhs, base, direction,
             goal_rows=self.goal_rows, reference=reference, protected_basis=decoder.protected,
             iterative_solve=self.iterate, exact_solve=self.exact,
-            prefer_original_seed=self.safeguard_original_seed, **self.guard_options,
+            prefer_original_seed=self.safeguard_original_seed, proposal_error=proposal_error,
+            **self.guard_options,
         )
         selected = guarded.selected
         seed = None
@@ -289,7 +302,7 @@ class PhysicalPseAction:
             exact_reference_seconds=oracle_seconds,
             original_residual_mode_step=mode_step,
             raw_model_seed_gain=measure_seed_gain(decoder.matrix, rhs, base,
-                None if proposed.learned_complement is None else base + proposed.learned_complement,
+                None if raw_direction is None else base + raw_direction,
                 min_gain=self.min_seed_gain),
             safeguarded_model_seed_gain=measure_seed_gain(decoder.matrix, rhs, base,
                 None if direction is None else base + direction, min_gain=self.min_seed_gain),

@@ -12,6 +12,10 @@ from .pse_features import readonly
 from .solver_capability import canonical, matrix_fingerprint
 
 
+class ResidentPrecisionError(ValueError):
+    """The neural input cannot be represented at its qualified precision."""
+
+
 def sparse_map(entries):
     if np.iscomplexobj(entries):
         raise ValueError("Mechanical maps must be real")

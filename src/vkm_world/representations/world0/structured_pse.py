@@ -15,7 +15,7 @@ from scipy import sparse
 
 from .p03_neural import _torch_sparse
 from .pse_block import normalize_residual
-from .pse_decoder import finite_vector
+from .pse_decoder import ResidentPrecisionError, finite_vector
 from .pse_features import readonly, slots
 from .pse_schema import model_signature, physical_pse_schema
 from .solver_capability import Capability
@@ -245,10 +245,9 @@ class StagedPhysicalFrame:
 
 
 def _require_resident(valid, message):
-    if valid.device.type == "cuda":
-        torch._assert_async(valid, message)
-    elif not bool(valid):
-        raise ValueError(message)
+    # A CUDA device assertion invalidates the process context used by the physical fallback.
+    if not bool(valid):
+        raise ResidentPrecisionError(message)
 
 
 def _graph_spmm(matrix, rhs):
@@ -387,6 +386,7 @@ class ResidentPSECarrier:
             self._owners = tuple(torch.tensor(frame.physical.rows[s.name].owners, device=self.device)
                                  for s in self.schema.specs)
         packed = []
+        precision_checks = []
         for spec in self.schema.specs:
             row = frame.physical.rows[spec.name]
             source = row.source
@@ -394,11 +394,12 @@ class ResidentPSECarrier:
             valid = torch.tensor(source.valid, device=self.device)
             unknown_zero = torch.where(valid, values, 0.)
             scaled = (unknown_zero / spec.scale).float()
-            _require_resident((torch.isfinite(scaled) & ((unknown_zero == 0.) | (scaled != 0.))).all(),
-                              "The fixed feature scale is outside the working precision range")
+            precision_checks.append((torch.isfinite(scaled) & ((unknown_zero == 0.) | (scaled != 0.))).all())
             packed.append(torch.stack((scaled, valid, torch.tensor(row.row_slots, device=self.device,
                                       dtype=torch.float32), torch.tensor(frame.structural_absent[spec.name],
                                       device=self.device)), dim=1).to(self.dtype))
+        _require_resident(torch.stack(precision_checks).all(),
+                          "The fixed feature scale is outside the working precision range")
         temporal = None
         if self.schema.residual_conditioned:
             size = self.level_sizes[0]

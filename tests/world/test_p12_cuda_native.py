@@ -67,6 +67,16 @@ def test_subnormals_zero_numerically_rejected_rows_and_invalid_mapping(runtime):
     assert not prepare_residual(r, order, weights, weights)[2].any()
 
 
+def test_resident_precision_rejection_keeps_the_device_usable(runtime):
+    from vkm_world.representations.world0.pse_decoder import ResidentPrecisionError
+    from vkm_world.representations.world0.structured_pse import _require_resident
+
+    torch, device = runtime
+    with pytest.raises(ResidentPrecisionError, match="test rejection"):
+        _require_resident(torch.tensor(False, device=device), "test rejection")
+    assert torch.sum(torch.arange(1024, device=device)).item() == 523776
+
+
 def test_dtype_layout_and_immutable_scale_contract(runtime):
     torch, device = runtime
     r = torch.ones((2, 7), dtype=torch.float64, device=device)
