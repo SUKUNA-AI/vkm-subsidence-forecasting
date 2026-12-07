@@ -232,6 +232,33 @@ class ResidentCache:
         self.reserved_bytes = 0
 
 
+def partition_global_action(mechanics, capability):
+    """Deploy the existing Galerkin action on the carrier's coarsened unity modes."""
+    from scipy import sparse
+    from vkm_world.representations.world0.global_mechanics import GlobalAction
+
+    overlap = mechanics.two_level
+    _, component = mechanics.kernel_components()
+    starts = np.cumsum(np.r_[0, overlap.patch_ranks[:-1]])
+    # Keep disconnected components separate and bound the whole-domain Gram.
+    # P12's partition order already groups nearby coordinates in each component.
+    groups = np.empty(len(component), dtype=np.int64)
+    column = 0
+    for label in np.unique(component):
+        owners = np.flatnonzero(component == label)
+        ids = np.arange(len(owners)) // 32
+        groups[owners] = column + ids
+        column += int(ids[-1]) + 1
+    if column > 1024:
+        raise ValueError("Too many independent aggregates for the bounded global Galerkin action")
+    aggregate = sparse.csr_matrix((np.ones(len(starts)), (np.arange(len(starts)), groups)),
+                                  shape=(len(starts), column))
+    packed = overlap.basis[:, starts] @ aggregate
+    decoder = mechanics.decoder
+    native = decoder.lift @ sparse.diags(mechanics.inverse_stiffness_root) @ packed
+    return GlobalAction(decoder.matrix, capability, native)
+
+
 class NativeSparseBatch:
     """Recreate only the requested teacher rows on a certified whole-domain carrier."""
 
@@ -260,7 +287,8 @@ class NativeSparseBatch:
                           metrics_supported={"surface": getattr(family, "goals", None) is not None, "ports": False})
         if self.native_curriculum:
             self.scope.update(native_curriculum=native_curriculum, pcg_iteration_stages=NATIVE_ITERATIONS,
-                              global_partition_seed=getattr(family, "global_action", None) is not None)
+                              global_partition_seed=("bound" if getattr(family, "global_action", None) is not None
+                                                     else "partition_galerkin_unity"))
         if not self.scope["metrics_supported"]["surface"]:
             self.weights.pop("surface", None)
         self.weights.pop("ports", None)
@@ -302,7 +330,10 @@ class NativeSparseBatch:
         from run_hybrid_b23 import EquilibratedPcg
         from vkm_world.representations.world0.forecast_learning import FixedPartitionSeed
 
-        seed = FixedPartitionSeed(mechanics, getattr(self.family, "global_action", None))
+        global_action = getattr(self.family, "global_action", None)
+        if global_action is None:
+            global_action = partition_global_action(mechanics, self.family.capability)
+        seed = FixedPartitionSeed(mechanics, global_action)
         pcg = EquilibratedPcg(self.family.matrix, self.family.capability, max(NATIVE_ITERATIONS),
                               partition_mechanics=mechanics)
         return seed, pcg
@@ -322,7 +353,7 @@ class NativeSparseBatch:
             seed, pcg = curriculum
             baselines = []
             for index, load in zip(selected, rhs, strict=True):
-                initial = seed(load, operator_sha256=self.scope["operator_sha256"])
+                initial = seed(load, operator_sha256=seed.operator_sha256)
                 iterations = 0 if epoch is None else NATIVE_ITERATIONS[(index + epoch) % len(NATIVE_ITERATIONS)]
                 if iterations:
                     trial = pcg.bounded_iterate(load, initial, iterations)

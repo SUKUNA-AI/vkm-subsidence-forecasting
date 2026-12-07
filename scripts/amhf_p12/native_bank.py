@@ -148,6 +148,12 @@ class NativeFamily:
             return self.predictor_u[extra], self.predictor_q[extra]
         return self.U, self.Q
 
+    def sample_class(self, index):
+        extra = index - self.record.get("original_tasks", self.task_count)
+        if extra < 0:
+            return "compatible"
+        return "accepted_predictor" if extra < len(self.predictor_u) else "prescribed_force"
+
 
 def load_family(path, split):
     path = Path(path).resolve()
@@ -276,7 +282,7 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
         current = read(checked({"path": branch / (checkpoint + ".json"), "sha256": checkpoint}))
     if len(rows) != len(chosen):
         raise ValueError("The accepted interval parent chain is incomplete")
-    return np.stack(loads), np.stack(u), np.stack(q), rows, context
+    return np.stack(loads), np.stack(u), np.stack(q), rows, dict(context, interval_program=interval)
 
 
 def force_patterns(xyz, raw, scale, exact_xyz, amplitudes, seed):
