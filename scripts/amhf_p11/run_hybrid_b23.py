@@ -177,6 +177,11 @@ def _run(args):
     if horizon_s >= bound.window.finish_s:
         raise ValueError("The held B23 numerical reference does not authorize B24")
     model, checkpoint = _model(args)
+    if args.native_library or args.native_library_sha256:
+        from train_residual_pse import load_training_library
+
+        load_training_library(args.native_library, args.native_library_sha256, torch.device(args.device))
+        checkpoint["native_library_sha256"] = args.native_library_sha256
     selected_ports = {key: adopted.pin(value["path"], value["sha256"])
                       for key, value in ports["pins"].items() if key in {"B23_PACKET", "D05", "D01"}}
     packet = read_signed_packet(Path(selected_ports["B23_PACKET"]["path"]))
@@ -315,4 +320,6 @@ if __name__ == "__main__":
     cli.add_argument("--geometry-program-sha256")
     cli.add_argument("--residual-updates", type=int, choices=range(5), default=0)
     cli.add_argument("--corrector", choices=("equilibrated", "block-jacobi"), default="equilibrated")
+    cli.add_argument("--native-library", type=Path)
+    cli.add_argument("--native-library-sha256")
     _run(cli.parse_args())
