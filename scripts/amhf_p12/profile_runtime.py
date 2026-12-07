@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "amhf_p11"))
 from train_residual_pse import EXECUTION_POLICIES, FULL_DEV_POLICY, build_groups, evaluate_full_development, load_training_library
 from scripts.amhf_p12.sampling import load_teacher_admission
 from scripts.amhf_p12.selection import adjudicate
+from scripts.amhf_p12.sparse_train import _mode_scales
 from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
 
 
@@ -203,6 +204,67 @@ def select_matched_rows(selected, allowed, width):
     return torch.tensor(ids)
 
 
+@torch.no_grad()
+def frozen_objective_inputs(selected, model, ids, host_rows, unroll_steps):
+    """Freeze model directions once on the reference rollout for both FP64 arms."""
+    carrier, packed, target, rhs, base, residual, physics, *staged = selected.prepare(
+        model, ids, epoch=1, host_rows=host_rows, retain_staged_frames=bool(unroll_steps))
+    inputs = []
+    for step in range(unroll_steps + 1):
+        fine, coarse = selected._decoded_modes(model, carrier, packed, physics)
+        inputs.append((fine, coarse, residual, target - base))
+        if step < unroll_steps:
+            scales = _mode_scales(physics, residual, fine, coarse, packed=True)
+            trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+            base = base + trial
+            residual = rhs - physics.operator(base)
+            packed = carrier.pack_device(staged[0], residual)
+    return physics, inputs
+
+
+def fixed_objective_step(physics, inputs, reuse):
+    fine, coarse, residual, target = (value.detach().clone() for value in inputs)
+    fine.requires_grad_()
+    coarse.requires_grad_()
+    if reuse:
+        loss, guarded = physics.protected_pair(fine, coarse, residual, target)
+    else:
+        scales = _mode_scales(physics, residual, fine, coarse, packed=True)
+        guarded = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+        loss = physics.paired_loss(fine + coarse, guarded, residual, target)
+    derivatives = torch.autograd.grad(loss, (fine, coarse))
+    return loss.detach(), guarded.detach(), derivatives
+
+
+def l2_delta(candidate, reference):
+    delta = torch.linalg.vector_norm(candidate-reference)
+    scale = torch.linalg.vector_norm(reference)
+    return float(delta/scale.clamp_min(torch.finfo(reference.dtype).tiny))
+
+
+def check_frozen_objective(physics, inputs):
+    results = []
+    for step, stage in enumerate(inputs):
+        baseline = fixed_objective_step(physics, stage, False)
+        optimized = fixed_objective_step(physics, stage, True)
+        if not all(torch.isfinite(value).all() for loss, guarded, grad in (baseline, optimized)
+                   for value in (loss, guarded, *grad)):
+            raise ArithmeticError("The fixed original-force comparison produced a nonfinite value")
+        reference_loss, reference_guarded, reference_grad = baseline
+        loss, guarded, grad = optimized
+        results.append(dict(step=step, reference_loss=float(reference_loss), optimized_loss=float(loss),
+                            loss_relative=l2_delta(loss, reference_loss),
+                            guarded_relative_l2=l2_delta(guarded, reference_guarded),
+                            gradient_relative_l2=[l2_delta(new, old)
+                                                 for new, old in zip(grad, reference_grad, strict=True)]))
+    # Both arms have identical FP64 input vectors. This guard is deliberately
+    # tighter than the whole-network test, where FP32 accumulation order matters.
+    tolerance = 1e-8
+    passed = all(max(row["loss_relative"], row["guarded_relative_l2"], *row["gradient_relative_l2"]) <= tolerance
+                 for row in results)
+    return dict(status="PASS" if passed else "HOLD", relative_tolerance=tolerance, stages=results)
+
+
 def profile_matched_reuse(args, data, original, report, output):
     if (not args.teacher_admission or not args.teacher_admission_sha256
             or args.matched_unroll_steps not in (0, 1, 2) or args.repeats < 1):
@@ -242,15 +304,15 @@ def profile_matched_reuse(args, data, original, report, output):
             return loss
 
         # Do not let initializer or device-cache warmup affect the matched timings.
-        diagnostics = {}
-        for reuse in (False, True):
+        diagnostics = {False: [], True: []}
+        for reuse in (False, True, False, True):
             loss = float(trial(reuse).detach())
             named = module_gradients(model)
             vector = gradient(model)
             if not np.isfinite(loss) or not torch.isfinite(vector).all() or torch.linalg.vector_norm(vector) <= 0.:
                 raise ArithmeticError("The matched route produced a nonfinite or zero gradient")
-            diagnostics[reuse] = loss, vector, named
-        base, accelerated = diagnostics[False], diagnostics[True]
+            diagnostics[reuse].append((loss, vector, named))
+        base, accelerated = diagnostics[False][0], diagnostics[True][0]
         if set(base[2]) != set(accelerated[2]) or base[1].numel() != accelerated[1].numel():
             raise ArithmeticError("Matched routes reached different trainable parameter groups")
         loss_relative = abs(accelerated[0]-base[0])/max(abs(base[0]), np.finfo(float).tiny)
@@ -260,12 +322,22 @@ def profile_matched_reuse(args, data, original, report, output):
                     stages=[selected.family.sample_solver_stage(i) for i in ids.tolist()],
                     parents=[selected.family.sample_parent_index(i) for i in ids.tolist()],
                     original_teacher_relative_residual=normed.tolist(), common_host_read_s=host_read_s,
-                    loss={str(key): value[0] for key, value in diagnostics.items()}, loss_relative=loss_relative,
+                    loss={str(key): [value[0] for value in runs] for key, runs in diagnostics.items()},
+                    loss_relative=loss_relative,
                     gradient_parity=comparison, parameter_groups={
                         name: compare_gradients(value, base[2][name]) for name, value in accelerated[2].items()})
+        for reuse, arm in ((False, "reference"), (True, "reuse")):
+            first, second = diagnostics[reuse]
+            case[f"{arm}_repeat_noise"] = dict(
+                loss_relative=abs(second[0]-first[0])/max(abs(first[0]), np.finfo(float).tiny),
+                gradient_parity=compare_gradients(second[1], first[1]))
+        physics, objective_inputs = frozen_objective_inputs(selected, model, ids, host_rows, args.matched_unroll_steps)
+        case["fixed_objective_parity"] = check_frozen_objective(physics, objective_inputs)
         report["cases"].append(case)
         case["parity"] = ("PASS" if loss_relative <= 2e-5 and comparison["relative_l2"] <= 5e-3 else "HOLD")
-        if case["parity"] != "PASS":
+        if case["fixed_objective_parity"]["status"] != "PASS" or (
+                case["parity"] != "PASS" and not args.capture_fixed_objective):
+            report["status"] = "HOLD"
             put(output, report)
             raise ArithmeticError(f"Original operator reuse parity failed on {carrier}")
 
@@ -294,13 +366,22 @@ def profile_matched_reuse(args, data, original, report, output):
             try:
                 capture = {"both": (False, True), "reference": (False,), "reuse": (True,)}[args.capture_reuse_arm]
                 for reuse in capture:
-                    trial(reuse)
+                    if args.capture_fixed_objective:
+                        label = "reuse" if reuse else "reference"
+                        with phase(f"AMHF.SpMM.fixed_objective.{label}", args.nvtx):
+                            for inputs in objective_inputs:
+                                fixed_objective_step(physics, inputs, reuse)
+                    else:
+                        trial(reuse)
                 torch.cuda.synchronize()
+                case["capture_scope"] = ("isomorphic FP64 objective forward and backward"
+                                         if args.capture_fixed_objective else "full train loss and backward")
             finally:
                 torch.cuda.cudart().cudaProfilerStop()
         put(output, report)
         print(json.dumps(case, allow_nan=False), flush=True)
-    report["status"] = "FINISHED"
+    report["status"] = ("FINISHED" if all(case["parity"] == "PASS" for case in report["cases"])
+                        else "FIXED_OBJECTIVE_CAPTURED_WITH_END_TO_END_HOLD")
 
 
 def profile(args):
@@ -309,6 +390,12 @@ def profile(args):
     if sha(args.bank) != args.bank_sha256 or sha(args.checkpoint) != args.checkpoint_sha256:
         raise ValueError("The profile is tied to exact bank and starting weights")
     torch.set_num_threads(2)
+    if args.deterministic_profile:
+        if os.getenv("CUBLAS_WORKSPACE_CONFIG") not in (":4096:8", ":16:8"):
+            raise ValueError("Set CUBLAS_WORKSPACE_CONFIG before starting the leased child")
+        torch.use_deterministic_algorithms(True)
+    if args.capture_fixed_objective and not (args.capture_step and args.matched_reuse):
+        raise ValueError("Fixed FP64 objective capture requires matched reuse and an active capture step")
     if args.compare_development or args.matched_reuse:
         data = json.loads(args.plan.read_bytes())
         original = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
@@ -318,7 +405,7 @@ def profile(args):
                       device_capability=list(torch.cuda.get_device_capability()),
                       plan_sha256=sha(args.plan), operator_bank=args.bank_sha256,
                       native_library_sha256=args.native_library_sha256,
-                      checkpoint=args.checkpoint_sha256, cases=[])
+                      checkpoint=args.checkpoint_sha256, deterministic=args.deterministic_profile, cases=[])
         put(output, report)
         if args.compare_development:
             compare_development(args, data, original, report)
@@ -504,5 +591,9 @@ if __name__ == "__main__":
     cli.add_argument("--teacher-admission-sha256")
     cli.add_argument("--matched-batch-size", type=int, default=2)
     cli.add_argument("--matched-unroll-steps", type=int, default=1)
+    cli.add_argument("--capture-fixed-objective", action="store_true",
+                     help="Capture only the qualified FP64 objective with identical frozen vectors")
+    cli.add_argument("--deterministic-profile", action="store_true",
+                     help="Require deterministic PyTorch CUDA algorithms in this qualification process")
     cli.add_argument("--capture-reuse-arm", choices=("both", "reference", "reuse"), default="both")
     profile(cli.parse_args())
