@@ -129,10 +129,11 @@ def profile(args):
             if not torch.isfinite(grad).all() or not np.isfinite(loss) or cases["gradient_l2"] <= 0.:
                 raise ArithmeticError("Nonfinite or absent gradient on the full native batch")
             if batch_size == 1:
-                if route == "reference":
-                    reference = (loss, grad)
+                if route == "reference" or reference is None and route == "resident-fp32":
+                    reference = (loss, grad, route)
                 elif reference is not None:
-                    cases["same_input_parity"] = dict(loss_relative=abs(loss-reference[0])/abs(reference[0]),
+                    cases["same_input_parity"] = dict(reference=reference[2],
+                        loss_relative=abs(loss-reference[0])/abs(reference[0]),
                         gradient_relative_l2=float(torch.linalg.vector_norm(grad-reference[1])
                                                    / torch.linalg.vector_norm(reference[1])),
                         gradient_cosine=float(torch.nn.functional.cosine_similarity(grad,reference[1],dim=0)))
