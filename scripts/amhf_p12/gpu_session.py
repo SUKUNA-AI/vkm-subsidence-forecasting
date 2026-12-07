@@ -113,7 +113,8 @@ def check_long_training(command, ready):
         raise ValueError("The frozen incumbent and its full development evaluation must match readiness")
     record = read(path)
     if (record.get("status") != "FROZEN_P12_INCUMBENT" or record.get("policy") != "p12-full-dev"
-            or record.get("checkpoint_sha256") != initial["sha256"] or record.get("source_optimizer_step") != 192
+            or record.get("checkpoint_sha256") != initial["sha256"]
+            or record.get("source_optimizer_step") != ready.get("source_optimizer_step", 192)
             or record.get("plan_sha256") != ready["plan"]["sha256"]
             or record.get("bank_sha256") != ready["bank"]["sha256"]
             or record.get("development", {}).get("task_count") != 32):
@@ -122,7 +123,10 @@ def check_long_training(command, ready):
         expected["--resume"] = str(Path(command[2]) / "last.pt")
     else:
         expected.update({"--initial-checkpoint": initial["path"], "--initial-checkpoint-sha256": initial["sha256"]})
-    for key in ("--bank", "--resume", "--initial-checkpoint"):
+    native_library = launch.get("native_library")
+    if native_library is not None and sha(Path(native_library)) != launch.get("native_library_sha256"):
+        raise ValueError("The qualified native extension changed")
+    for key in ("--bank", "--resume", "--initial-checkpoint", "--native-library"):
         if key in supplied and key in expected:
             supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
     if len(keys) != len(supplied) or supplied != expected:

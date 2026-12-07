@@ -35,6 +35,13 @@ $trainingArguments = @(
     '--learning-rate', [string]$ready.launch.learning_rate,
     '--cache-bytes', [string]$ready.launch.cache_bytes, '--schedule-steps', [string]$ready.launch.schedule_steps
 )
+if ($ready.launch.execution_policy) {
+    $trainingArguments += @('--execution-policy', $ready.launch.execution_policy)
+}
+if ($ready.launch.native_library) {
+    $trainingArguments += @('--native-library', $ready.launch.native_library,
+        '--native-library-sha256', $ready.launch.native_library_sha256)
+}
 if ($Resume) {
     $previous = Join-Path $modelPath 'last.pt'
     if (-not (Test-Path -LiteralPath $previous -PathType Leaf)) { throw 'Контрольная точка last.pt отсутствует.' }
