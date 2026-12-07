@@ -103,9 +103,13 @@ class FixedPartitionSeed:
     def __call__(self, rhs, *, operator_sha256):
         if operator_sha256 != self.operator_sha256:
             raise ValueError("Deterministic partition action changed operator")
-        global_seed = None if self.global_action is None else self.global_action(rhs, operator_sha256=operator_sha256)
-        base, remainder = self.mechanics.complement_rhs(rhs, global_seed)
         decoder = self.mechanics.decoder
+        base, remainder = self.mechanics.complement_rhs(rhs)
+        if self.global_action is not None:
+            global_seed = self.global_action(rhs, operator_sha256=operator_sha256)
+            projected, _ = self.mechanics.complement_rhs(rhs, global_seed)
+            base = best_residual_line(decoder.matrix, rhs, base, projected - base)
+            remainder = rhs - decoder.matrix @ base
         local = self.mechanics.local_precondition(remainder)
         zeros = np.zeros(decoder.lift.shape[1])
         combined = decoder.components(rhs, zeros, global_seed=base + local).value

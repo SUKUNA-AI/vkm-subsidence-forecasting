@@ -41,10 +41,13 @@ def summarize_development(families):
                 arrays[key].append(value)
     if count != TASK_COUNT:
         raise ValueError(f"P12 development requires all {TASK_COUNT} frozen tasks, received {count}")
-    gains = np.asarray(arrays["base_residual"]) - np.asarray(arrays["guarded_residual"])
+    baseline = np.asarray(arrays["base_residual"])
+    gains = baseline - np.asarray(arrays["guarded_residual"])
+    gain_fraction = np.divide(gains, baseline, out=np.zeros_like(gains), where=baseline > 0.)
     return dict(task_count=count, families=families,
                 metrics={key: describe(values) for key, values in arrays.items() if key != "resolved_gain"},
-                original_residual_gain=describe(gains), resolved_useful_count=int(sum(arrays["resolved_gain"])))
+                original_residual_gain=describe(gains), original_residual_gain_fraction=describe(gain_fraction),
+                resolved_useful_count=int(sum(arrays["resolved_gain"])))
 
 
 def _scaled(value, reference):
@@ -73,17 +76,16 @@ def adjudicate(candidate, incumbent, best_score):
     current, frozen = candidate["metrics"], incumbent["metrics"]
     raw, raw_0 = current["raw_residual"], frozen["raw_residual"]
     energy, energy_0 = current["guarded_energy"], frozen["guarded_energy"]
-    gain = candidate["original_residual_gain"]["mean"]
-    gain_0 = incumbent["original_residual_gain"]["mean"]
-    seed = frozen["base_residual"]["mean"]
+    gain = candidate["original_residual_gain_fraction"]["mean"]
+    gain_0 = incumbent["original_residual_gain_fraction"]["mean"]
     components = dict(median=_scaled(raw["p50"], raw_0["p50"]),
                       tail=sum(_scaled(raw[key], raw_0[key]) for key in ("mean", "p95", "max")) / 3.,
                       guarded_energy=sum(_scaled(energy[key], energy_0[key]) for key in ("mean", "p95")) / 2.,
-                      guarded_original_gain=1. - (gain - gain_0) / max(seed, RELATIVE_TOLERANCE))
+                      guarded_original_gain=1. - (gain - gain_0))
     score = sum(components.values()) / len(components)
     vetoes = [f"raw_residual_{key}" for key in ("p95", "max")
               if raw[key] > raw_0[key] * (1. + RELATIVE_TOLERANCE)]
-    if gain < gain_0 - RELATIVE_TOLERANCE * seed:
+    if gain < gain_0 - RELATIVE_TOLERANCE:
         vetoes.append("mean_guarded_original_gain")
     if candidate["resolved_useful_count"] < incumbent["resolved_useful_count"]:
         vetoes.append("resolved_useful_count")

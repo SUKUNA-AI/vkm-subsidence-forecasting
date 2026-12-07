@@ -18,7 +18,7 @@ from time import monotonic, time
 ROOT = Path(__file__).resolve().parents[2]
 MOSCOW = timezone(timedelta(hours=3))
 MIB = 1024**2
-TARGET_LONG_DATE = "2026-12-07"
+TARGET_LONG_DATE = "2026-12-08"
 ENTRIES = {"train": ROOT / "scripts/amhf_p11/train_residual_pse.py",
            "native": ROOT / "scripts/amhf_p11/run_hybrid_b23.py",
            "audit": ROOT / "scripts/amhf_p12/native_readiness.py"}
@@ -76,6 +76,7 @@ def authorize(args):
             path = Path(pin["path"]).resolve()
             if sha(path) != pin["sha256"] or str(path) not in [str(Path(arg).resolve()) for arg in args.command]:
                 raise ValueError(f"Requested training input differs from readiness: {key}")
+        check_long_training(args.command, ready)
         grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
                      starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
                      wall_s=36000, reserve_mib=1024, max_reservation_mib=15360,
@@ -93,6 +94,40 @@ def authorize(args):
             or not datetime.fromisoformat(grant["starts_at"]) <= now < datetime.fromisoformat(grant["deadline"])):
         raise ValueError("No valid P12 short pilot grant is bound to this run")
     return grant
+
+
+def check_long_training(command, ready):
+    """Bind the owner-approved run to the full-bank selection and exact learner settings."""
+    launch = ready["launch"]
+    if (len(command) < 3 or command[0] != "train" or (len(command) - 3) % 2
+            or ready["approved_day_floor"] != TARGET_LONG_DATE
+            or launch["selection_policy"] != "p12-full-dev"):
+        raise ValueError("The corrected P12 launch requires the full-development training entry")
+    keys, values = command[3::2], command[4::2]
+    supplied = dict(zip(keys, values, strict=True))
+    expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()}
+    expected.update({"--bank": ready["bank"]["path"], "--bank-sha256": ready["bank"]["sha256"], "--device": "cuda"})
+    initial = ready["warm_initialization"]
+    incumbent = ready["incumbent_receipt"]
+    path = Path(incumbent["path"])
+    if sha(path) != incumbent["sha256"] or sha(Path(initial["path"])) != initial["sha256"]:
+        raise ValueError("The frozen incumbent and its full development evaluation must match readiness")
+    record = read(path)
+    if (record.get("status") != "FROZEN_P12_INCUMBENT" or record.get("policy") != "p12-full-dev"
+            or record.get("checkpoint_sha256") != initial["sha256"] or record.get("source_optimizer_step") != 192
+            or record.get("plan_sha256") != ready["plan"]["sha256"]
+            or record.get("bank_sha256") != ready["bank"]["sha256"]
+            or record.get("development", {}).get("task_count") != 32):
+        raise ValueError("The full B08 evaluation does not bind the exact P12 incumbent")
+    if "--resume" in supplied:
+        expected["--resume"] = str(Path(command[2]) / "last.pt")
+    else:
+        expected.update({"--initial-checkpoint": initial["path"], "--initial-checkpoint-sha256": initial["sha256"]})
+    for key in ("--bank", "--resume", "--initial-checkpoint"):
+        if key in supplied and key in expected:
+            supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
+    if len(keys) != len(supplied) or supplied != expected:
+        raise ValueError("Requested training options differ from corrected P12 readiness")
 
 
 def child(manifest_file):

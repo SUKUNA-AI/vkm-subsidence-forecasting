@@ -23,6 +23,7 @@ from vkm_world.representations.world0.solver_capability import CholeskyBinding, 
 SCHEMA = "vkm.amhf.p12.full-native-bank/1"
 CUTOFF = 2240589600
 FAMILY_GROUP = {"B08": "B08_RETAINED", "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED"}
+FAMILY_SPLIT = {"B08": "dev", "B18": "train", "B19": "train", "B20": "independent"}
 
 
 def pin(path):
@@ -161,11 +162,12 @@ def load_family(path, split):
     doc = read(path)
     if doc.get("schema") != SCHEMA or split not in ("train", "dev", "independent"):
         raise ValueError("Use a registered P12 pre-origin split")
-    groups = {}
+    seen = set()
     for row in doc["families"]:
-        family = FAMILY_GROUP.get(row["family"])
-        if family is None or row["clock_s"] >= CUTOFF or groups.setdefault(family, row["split"]) != row["split"]:
+        family = row["family"]
+        if family in seen or FAMILY_SPLIT.get(family) != row["split"] or row["clock_s"] >= CUTOFF:
             raise ValueError("A source family crosses a physical split or origin")
+        seen.add(family)
     for row in doc["families"]:
         if row["split"] != split:
             continue
@@ -341,6 +343,8 @@ def augment(bank_path, output):
     output.mkdir(parents=True, exist_ok=False)
     records = []
     for row in document["families"]:
+        if FAMILY_SPLIT.get(row["family"]) != row["split"] or row["clock_s"] >= CUTOFF:
+            raise ValueError("A source family crosses a physical split or origin")
         for key in ("payload", "evidence"):
             part = row[key]
             origin = checked({"path": bank_path.parent / part["name"], "sha256": part["sha256"]})
@@ -407,7 +411,7 @@ def build(program, output):
         start = perf_counter()
         archive = read(checked(source["bank"]))
         which = source["family"]
-        if archive["status"] != "SCOPED_PASS" or which not in FAMILY_GROUP:
+        if archive["status"] != "SCOPED_PASS" or FAMILY_SPLIT.get(which) != source["split"]:
             raise ValueError("Full source is outside the qualified pre-origin banks")
         family = next((f for f in archive.get("families", []) if f["id"].startswith(which + "_")), archive)
         operator = next(op for op in family["operators"] if op["dt_s"] == source["dt_s"])

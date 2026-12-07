@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Python,
     [Parameter(Mandatory)] [string] $GpuLeaseProvider,
     [Parameter(Mandatory)] [string] $RunDirectory,
-    [string] $StartDate = '2026-12-07',
+    [string] $StartDate = '2026-12-08',
     [switch] $AuthorizeSession,
     [switch] $Resume
 )
@@ -12,7 +12,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $AuthorizeSession) { throw 'Для этой сессии требуется явное подтверждение -AuthorizeSession.' }
 $readyPath = (Resolve-Path -LiteralPath $Readiness).Path
 $ready = Get-Content -LiteralPath $readyPath -Raw -Encoding utf8 | ConvertFrom-Json
-if ($ready.status -ne 'TRAINING_READY') { throw 'Квитанция готовности сейчас не разрешает длительный расчёт.' }
+if ($ready.status -ne 'TRAINING_READY' -or $ready.launch.selection_policy -ne 'p12-full-dev') {
+    throw 'Требуется новая квитанция готовности с отбором по всем 32 задачам B08.'
+}
 
 $runPath = [IO.Path]::GetFullPath($RunDirectory)
 $sessionName = [Guid]::NewGuid().ToString('N')
@@ -26,8 +28,11 @@ $trainingArguments = @(
     '--bank-sha256', $ready.bank.sha256, '--device', 'cuda',
     '--epochs', [string]$ready.launch.epochs, '--batch-size', [string]$ready.launch.batch_size,
     '--accumulation', [string]$ready.launch.accumulation,
-    '--eval-per-operator', [string]$ready.launch.eval_per_operator,
-    '--validate-every', [string]$ready.launch.validate_every, '--skip-initial-evaluation',
+    '--selection-policy', $ready.launch.selection_policy,
+    '--validate-every', [string]$ready.launch.validate_every,
+    '--checkpoint-every', [string]$ready.launch.checkpoint_every,
+    '--partition-size', [string]$ready.launch.partition_size,
+    '--learning-rate', [string]$ready.launch.learning_rate,
     '--cache-bytes', [string]$ready.launch.cache_bytes, '--schedule-steps', [string]$ready.launch.schedule_steps
 )
 if ($Resume) {
@@ -40,7 +45,7 @@ if ($Resume) {
     if ((Get-FileHash -LiteralPath $initial -Algorithm SHA256).Hash -ne $ready.warm_initialization.sha256) {
         throw 'Хеш весов пилота отличается от квитанции.'
     }
-    $trainingArguments += @('--initial-checkpoint', $initial)
+    $trainingArguments += @('--initial-checkpoint', $initial, '--initial-checkpoint-sha256', $ready.warm_initialization.sha256)
 }
 
 $launcher = Join-Path $PSScriptRoot 'gpu_session.py'

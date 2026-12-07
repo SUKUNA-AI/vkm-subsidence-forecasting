@@ -176,7 +176,7 @@ def test_native_curriculum_anchors_and_samples_actual_pcg_iterates():
     from types import SimpleNamespace
 
     pytest.importorskip("physicsnemo")
-    from sparse_train import NATIVE_CURRICULUM, NativeSparseBatch
+    from sparse_train import NATIVE_CURRICULUM, NativeSparseBatch, partition_global_action
     from vkm_world.representations.world0.forecast_learning import FixedPartitionSeed, best_residual_modes
     from vkm_world.representations.world0.solver_capability import classify
     from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
@@ -207,10 +207,17 @@ def test_native_curriculum_anchors_and_samples_actual_pcg_iterates():
                               native_curriculum=NATIVE_CURRICULUM)
     indices = torch.arange(4)
     carrier, packed, target, rhs, anchor, _, physics = batch.prepare(model, indices)
-    seed = FixedPartitionSeed(carrier.blocks)
+    global_action = partition_global_action(carrier.blocks, family.capability)
+    seed = FixedPartitionSeed(carrier.blocks, global_action)
+    g0, g1 = (global_action(row, operator_sha256=seed.operator_sha256) for row in rhs.numpy()[:2])
+    assert np.linalg.norm(g0) > 0.
+    np.testing.assert_allclose(rhs.numpy()[0] @ g1, rhs.numpy()[1] @ g0, atol=1e-14)
     expected_anchor = np.stack([seed(row, operator_sha256=family.capability.matrix_sha256)
                                 for row in rhs.numpy()])
     np.testing.assert_allclose(anchor.numpy(), expected_anchor)
+    for row, solution in zip(rhs.numpy(), expected_anchor, strict=True):
+        protected, _ = carrier.blocks.complement_rhs(row)
+        assert np.linalg.norm(row - a @ solution) <= np.linalg.norm(row - a @ protected) + 1e-14
     _, _, _, _, iterate, r_k, _ = batch.prepare(model, indices, epoch=0)
     torch.testing.assert_close(iterate[::2], anchor[::2])
     assert torch.all(torch.linalg.vector_norm((iterate - anchor)[1::2], dim=1) > 1e-4)
