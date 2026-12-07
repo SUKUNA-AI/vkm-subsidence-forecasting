@@ -59,8 +59,13 @@ class TrainRows:
     scope = {"carrier": "B18"}
     family = SimpleNamespace(record={}, predictor_u=None, sample_class=lambda _: "compatible")
 
-    def loss(self, model, ids, *, epoch):
+    def host_rows(self, ids):
+        return list(ids)
+
+    def loss(self, model, ids, *, epoch, host_rows=None):
         assert epoch == 1
+        if host_rows is not None:
+            assert host_rows == ids.tolist()
         return (model.weight - (ids.float().mean() + torch.rand(()) + 1.)).square().mean()
 
 
@@ -77,19 +82,24 @@ def test_native_load_sampler_visits_full_population_and_exercises_both_new_strat
 
 class DevRows:
     n = 32
+    improves = False
     scope = {"carrier": "B08", "operator_sha256": "frozen-b08"}
 
     def selection_rows(self, model, indices):
-        raw = [1.] * 32 if model.weight.item() == 0. else [.4] * 26 + [8.3] * 6
-        tasks = development(raw)[0]["tasks"]
+        changed = model.weight.item() != 0.
+        raw = [1.] * 32 if not changed else ([.8] * 32 if self.improves else [.4] * 26 + [8.3] * 6)
+        quality = {"guarded_energy": .48, "guarded_residual": .55} if changed and self.improves else {}
+        tasks = development(raw, **quality)[0]["tasks"]
         return {key: torch.as_tensor([tasks[i][key] for i in indices],
                                      dtype=torch.bool if key == "resolved_gain" else torch.float64)
                 for key in tasks[0] if key != "index"}
 
 
-def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tmp_path, monkeypatch):
+@pytest.fixture
+def training_case(tmp_path, monkeypatch):
+    dev = DevRows()
     monkeypatch.setattr(training, "build_groups", lambda *args, **kwargs: {
-        "train": [TrainRows()], "dev": [DevRows()]})
+        "train": [TrainRows()], "dev": [dev]})
     monkeypatch.setattr(training, "check_bank", lambda args: "test-bank-digest")
     monkeypatch.setattr(training, "stop_requested", lambda: False)
     plan_data = {"model": {"full_domain": True}, "seed": 42}
@@ -100,22 +110,26 @@ def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tm
     torch.save(dict(signature=model.signature, schema={}, model=model.state_dict(),
                     cursor={"completed_steps": 192}), pinned)
 
-    def args(output, max_steps, resume=False):
+    def args(output, max_steps, resume=False, **settings):
         return SimpleNamespace(output=output, plan=plan, native_bank=None, native_bank_sha256=None,
                                selection_policy=POLICY, initial_checkpoint=None if resume else pinned,
                                initial_checkpoint_sha256=None if resume else training.digest(pinned),
                                eval_per_operator=None, skip_initial_evaluation=False,
                                validate_every=1, schedule_steps=40, resume=output / "last.pt" if resume else None,
                                batch_size=4, accumulation=1, sparse=False, partition_size=2, epochs=1,
-                               max_steps=max_steps, checkpoint_every=2, learning_rate=.001)
+                               max_steps=max_steps, checkpoint_every=2, learning_rate=.001, **settings)
 
+    return args, plan_data, torch.device("cpu"), dev
+
+
+def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tmp_path, training_case):
+    args, plan_data, cpu, _ = training_case
     interrupted, continuous = tmp_path / "interrupted", tmp_path / "continuous"
-    cpu = torch.device("cpu")
     torch.manual_seed(plan_data["seed"])
     training.train(args(interrupted, 1), plan_data, ToyModel(), cpu)
     receipt_path = interrupted / "incumbent.json"
     initial_receipt = receipt_path.read_bytes()
-    assert (interrupted / "incumbent.pt").read_bytes() == pinned.read_bytes()
+    assert (interrupted / "incumbent.pt").read_bytes() == args(interrupted, 1).initial_checkpoint.read_bytes()
     interrupted_report = json.loads((interrupted / "TRAINING.json").read_bytes())
     assert interrupted_report["selected_optimizer_step"] == 0
     assert interrupted_report["incumbent"]["source_optimizer_step"] == 192
@@ -142,3 +156,107 @@ def test_trainer_freezes_incumbent_full_statistics_and_exact_scheduler_resume(tm
         training.train(args(interrupted, None, resume=True), plan_data, ToyModel(), cpu)
     with pytest.raises(ValueError, match="exact immutable P12 incumbent and receipt"):
         verify_incumbent_wrapper(interrupted / "selected.pt", selected, "test-bank-digest")
+
+
+def test_failed_cold_start_preserves_final_path_and_existing_data(tmp_path, training_case, monkeypatch):
+    args, plan_data, cpu, _ = training_case
+    output = tmp_path / "model"
+    request = args(output, 0)
+
+    def no_data(*args, **kwargs):
+        raise MemoryError("cold native bank")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(training, "build_groups", no_data)
+        with pytest.raises(MemoryError, match="cold native bank"):
+            training.train(request, plan_data, ToyModel(), cpu)
+    assert not output.exists()
+
+    bad_weights = ToyModel()
+    bad_weights.signature = {"test": "wrong architecture"}
+    torch.save(dict(signature=bad_weights.signature, schema={}, model=bad_weights.state_dict()), request.initial_checkpoint)
+    request.initial_checkpoint_sha256 = training.digest(request.initial_checkpoint)
+    with pytest.raises(ValueError, match="Starting weights differ"):
+        training.train(request, plan_data, ToyModel(), cpu)
+    assert not output.exists() and not list(tmp_path.glob(".model-initial-*"))
+
+    good_weights = ToyModel()
+    torch.save(dict(signature=good_weights.signature, schema={}, model=good_weights.state_dict(),
+                    cursor={"completed_steps": 192}), request.initial_checkpoint)
+    request.initial_checkpoint_sha256 = training.digest(request.initial_checkpoint)
+    original_writer = training.write_checkpoint
+
+    def fail_before_first_commit(path, data):
+        assert path != output / "last.pt" and not output.exists()
+        original_writer(path, data)
+        raise OSError("fault in staging checkpoint")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(training, "write_checkpoint", fail_before_first_commit)
+        with pytest.raises(OSError, match="fault in staging checkpoint"):
+            training.train(request, plan_data, ToyModel(), cpu)
+    assert not output.exists() and not list(tmp_path.glob(".model-initial-*"))
+
+    training.train(request, plan_data, ToyModel(), cpu)
+    original_hash = training.digest(output / "last.pt")
+    guard = output / "unrelated.txt"
+    guard.write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        training.train(request, plan_data, ToyModel(), cpu)
+    assert training.digest(output / "last.pt") == original_hash and guard.read_bytes() == b"keep"
+
+
+def test_restarts_committed_selection_and_pareto_after_interrupted_promotion(tmp_path, training_case, monkeypatch):
+    args, plan_data, cpu, dev = training_case
+    dev.improves = True
+    output = tmp_path / "model"
+    original_replace = Path.replace
+
+    def interrupt_frontier(path, destination):
+        if path.name == ".best_stability_pending.pt":
+            raise OSError("interrupted promotion")
+        return original_replace(path, destination)
+
+    request = args(output, 1, execution_policy="resident-fp32")
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", interrupt_frontier)
+        with pytest.raises(OSError, match="interrupted promotion"):
+            training.train(request, plan_data, ToyModel(), cpu)
+    durable = torch.load(output / "last.pt", map_location="cpu", weights_only=True)
+    report = durable["report"]
+    assert durable["cursor"]["completed_steps"] == report["selected_optimizer_step"] == 1
+    assert set(report["pareto"]) == {"typical", "stability", "mechanics"}
+    assert training.digest(output / "selected.pt") == report["selected_checkpoint_sha256"]
+    assert (output / ".best_stability_pending.pt").is_file() and not (output / "best_stability.pt").exists()
+
+    training.train(args(output, 1, resume=True, execution_policy="resident-fp32"), plan_data, ToyModel(), cpu)
+    repaired = json.loads((output / "TRAINING.json").read_bytes())
+    assert repaired["durable_optimizer_steps"] == 1
+    assert set(repaired["pareto"]) == set(report["pareto"])
+    for key, entry in report["pareto"].items():
+        assert entry["step"] == 1 and training.digest(output / f"best_{key}.pt") == entry["sha256"]
+        assert not (output / f".best_{key}_pending.pt").exists()
+
+
+def test_oom_before_commit_preserves_terminal_selected_and_frontier(tmp_path, training_case, monkeypatch):
+    args, plan_data, cpu, dev = training_case
+    dev.improves = True
+    output = tmp_path / "model"
+    original_writer = training.write_checkpoint
+
+    def cannot_stage_candidate(path, data):
+        if path.name == ".best_stability_pending.pt":
+            raise MemoryError("cannot stage candidate checkpoint")
+        original_writer(path, data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(training, "write_checkpoint", cannot_stage_candidate)
+        training.train(args(output, 1, execution_policy="resident-fp32"), plan_data, ToyModel(), cpu)
+    terminal = json.loads((output / "TRAINING.json").read_bytes())
+    assert terminal["status"] == "STOP_RESOURCE" and terminal["attempted_cursor"]["next_update"] == 1
+    assert terminal["durable_optimizer_steps"] == terminal["selected_optimizer_step"] == 0
+    assert training.digest(output / "selected.pt") == terminal["selected_checkpoint_sha256"]
+    assert not terminal.get("pareto") and not terminal["development_steps"]
+    training.train(args(output, 1, resume=True, execution_policy="resident-fp32"), plan_data, ToyModel(), cpu)
+    retried = json.loads((output / "TRAINING.json").read_bytes())
+    assert retried["selected_optimizer_step"] == retried["durable_optimizer_steps"] == 1

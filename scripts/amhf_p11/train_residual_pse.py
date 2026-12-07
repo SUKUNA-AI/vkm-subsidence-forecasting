@@ -14,6 +14,7 @@ from pathlib import Path
 import random
 from shutil import copyfile
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter
 from types import SimpleNamespace
 
@@ -74,7 +75,10 @@ def load_training_library(path, expected, device):
 
 def put(path, data):
     pending = path.with_suffix(".tmp")
-    pending.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    with pending.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     pending.replace(path)
 
 
@@ -726,7 +730,8 @@ def train(args, plan, model, device):
         if not args.resume and (not initial_sha or initial_sha != args.initial_checkpoint_sha256):
             raise ValueError("Pin the exact existing P12 selected checkpoint before any optimizer step")
     if args.resume is None:
-        out.mkdir(parents=True, exist_ok=False)
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(out)
     elif not out.is_dir():
         raise ValueError("Resume must use the existing checkpoint's run directory")
     data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
@@ -837,39 +842,57 @@ def train(args, plan, model, device):
             ):
                 raise ValueError("Optimizer resume has no committed full-bank incumbent")
     else:
-        if args.initial_checkpoint:
-            source = args.initial_checkpoint
-            if full_dev:
-                pending_incumbent = out / ".incumbent_pending.pt"
-                copyfile(source, pending_incumbent)
-                with pending_incumbent.open("rb+") as stream:
-                    os.fsync(stream.fileno())
-                if digest(pending_incumbent) != initial_sha:
-                    raise ValueError("The initial checkpoint changed during incumbent registration")
-                pending_incumbent.replace(incumbent_path)
-                source = incumbent_path
-            pinned = torch.load(source, map_location="cpu", weights_only=True)
-            if pinned["signature"] != model.signature or pinned["schema"] != model.schema.manifest():
-                raise ValueError("Starting weights differ from the requested physical structure")
-            model.load_state_dict(pinned["model"])
         report = dict(status="RUNNING", plan_sha256=plan_hash, requested_epochs=args.epochs,
                       parameters=sum(p.numel() for p in model.parameters()), device=str(device),
                       torch_version=str(torch.__version__), torch_cuda=torch.version.cuda,
                       native_bank_sha256=native_sha, full_domain_bank_sha256=bank_sha, run_config=run_config,
                       initial_checkpoint_sha256=initial_sha,
                       scopes={role: [b.scope for b in items] for role, items in data.items()}, initial=None, epochs=[], development_steps=[])
-        if full_dev:
-            report["incumbent"] = dict(checkpoint=incumbent_path.name, checkpoint_sha256=initial_sha,
-                                       source_optimizer_step=pinned["cursor"]["completed_steps"],
-                                       development=None, score=1.)
 
     durable_step = cursor["completed_steps"]
+    committed_progress = None
+
+    def snapshot_progress():
+        snapshot = report.copy()
+        for key in ("incumbent", "pareto"):
+            if key in snapshot:
+                snapshot[key] = snapshot[key].copy()
+        return snapshot, len(report["epochs"]), len(report["development_steps"])
 
     def checkpoint_at(path):
         write_checkpoint(path, dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
             optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), epoch=completed_epoch, best=best,
             plan_sha256=plan_hash, native_bank_sha256=native_sha, run_config=run_config, cursor=cursor,
             rng=capture_rng(device), report=report))
+
+    def publish_initial_boundary():
+        parent = out.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=f".{out.name}-initial-", dir=parent.resolve()) as directory:
+            staging = Path(directory)
+            if args.initial_checkpoint:
+                source = args.initial_checkpoint
+                if full_dev:
+                    copied = staging / incumbent_path.name
+                    copyfile(source, copied)
+                    with copied.open("rb+") as stream:
+                        os.fsync(stream.fileno())
+                    if digest(copied) != initial_sha:
+                        raise ValueError("The initial checkpoint changed during incumbent registration")
+                    source = copied
+                pinned = torch.load(source, map_location="cpu", weights_only=True)
+                if pinned["signature"] != model.signature or pinned["schema"] != model.schema.manifest():
+                    raise ValueError("Starting weights differ from the requested physical structure")
+                model.load_state_dict(pinned["model"])
+                if full_dev:
+                    report["incumbent"] = dict(checkpoint=incumbent_path.name, checkpoint_sha256=initial_sha,
+                                               source_optimizer_step=pinned["cursor"]["completed_steps"],
+                                               development=None, score=1.)
+            checkpoint_at(staging / last_path.name)
+            put(staging / result_path.name, report)
+            if out.exists() or out.is_symlink():
+                raise FileExistsError(out)
+            staging.rename(out)
 
     def finish_selection():
         expected = report.get("selected_checkpoint_sha256")
@@ -902,19 +925,27 @@ def train(args, plan, model, device):
             staging.replace(path)
 
     def save_boundary():
-        nonlocal durable_step
+        nonlocal durable_step, committed_progress
+        progress = snapshot_progress()
         checkpoint_at(last_path)
         durable_step = cursor["completed_steps"]
+        committed_progress = progress
         finish_incumbent()
         finish_selection()
         finish_frontier()
 
-    def finish(status, **notes):
-        report.update(status=status, requested_epochs=args.epochs, elapsed_s=monotonic()-started,
-                      attempted_cursor=dict(epoch=cursor["epoch"], next_update=cursor["next_update"]),
-                      durable_optimizer_steps=durable_step, last_checkpoint_sha256=digest(last_path),
-                      gpu_peak=peaks(device), **notes)
-        put(result_path, report)
+    def finish(status, *, committed_only=False, **notes):
+        terminal = report
+        if committed_only:
+            # Candidate metadata may have advanced while staging failed before last.pt.
+            snapshot, epochs, evaluations = committed_progress
+            terminal = dict(snapshot, epochs=snapshot["epochs"][:epochs],
+                            development_steps=snapshot["development_steps"][:evaluations])
+        terminal.update(status=status, requested_epochs=args.epochs, elapsed_s=monotonic()-started,
+                        attempted_cursor=dict(epoch=cursor["epoch"], next_update=cursor["next_update"]),
+                        durable_optimizer_steps=durable_step, last_checkpoint_sha256=digest(last_path),
+                        gpu_peak=peaks(device), **notes)
+        put(result_path, terminal)
 
     def validate_candidate():
         nonlocal best
@@ -952,16 +983,21 @@ def train(args, plan, model, device):
         report["selected_checkpoint_sha256"] = digest(staged_path)
         report["selected_optimizer_step"] = cursor["completed_steps"]
 
-    if args.resume is None or legacy_resume:
-        save_boundary()
+    if args.resume is None:
+        publish_initial_boundary()
     else:
-        finish_incumbent()
-        finish_selection()
-        finish_frontier()
-        report.update(status="RUNNING", requested_epochs=args.epochs)
-        if selection_migration is not None:
+        if legacy_resume:
             save_boundary()
-    put(result_path, report)
+        else:
+            finish_incumbent()
+            finish_selection()
+            finish_frontier()
+            report.update(status="RUNNING", requested_epochs=args.epochs)
+            if selection_migration is not None:
+                save_boundary()
+        put(result_path, report)
+    if committed_progress is None:
+        committed_progress = snapshot_progress()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-stage") if optimized else None
     pending = None
     try:
@@ -1081,9 +1117,9 @@ def train(args, plan, model, device):
                               "raw_dev_selection_score": quality, "improved": improved, **control}), flush=True)
         finish("TRAINED")
     except NonfiniteTraining as error:
-        finish("STOP_NONFINITE", failure=str(error))
+        finish("STOP_NONFINITE", committed_only=True, failure=str(error))
     except (torch.OutOfMemoryError, MemoryError) as error:
-        finish("STOP_RESOURCE", failure=str(error))
+        finish("STOP_RESOURCE", committed_only=True, failure=str(error))
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
