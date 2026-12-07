@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
+import json
 import os
 
 import numpy as np
@@ -11,6 +12,7 @@ import torch
 
 from scripts.amhf_p11.run_hybrid_b23 import EquilibratedPcg
 from scripts.amhf_p12.native_bank import load_family, put, sha
+from scripts.amhf_p12.selection import POLICY, TASK_COUNT
 from scripts.amhf_p12.sparse_train import CSRAction
 from vkm_world.representations.world0.correction_contract import guarded_correction
 from vkm_world.representations.world0.forecast_learning import (
@@ -26,6 +28,30 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
+def verify_incumbent_wrapper(path, weights, bank_sha256):
+    """Allow step zero only when it is the full-bank-selected P12 original weights."""
+    record = weights.get("report", {}).get("incumbent", {})
+    original_path = path.with_name("incumbent.pt")
+    receipt_path = path.with_name("incumbent.json")
+    if (weights.get("run_config", {}).get("selection_metric") != POLICY or
+            not original_path.is_file() or sha(original_path) != record.get("checkpoint_sha256") or
+            not receipt_path.is_file() or sha(receipt_path) != record.get("receipt_sha256")):
+        raise ValueError("Step-zero assessment requires the exact immutable P12 incumbent and receipt")
+    receipt = json.loads(receipt_path.read_bytes())
+    if (receipt.get("status") != "FROZEN_P12_INCUMBENT" or receipt.get("policy") != POLICY or
+            receipt.get("bank_sha256") != bank_sha256 or receipt.get("plan_sha256") != weights.get("plan_sha256") or
+            receipt.get("development", {}).get("task_count") != TASK_COUNT or
+            receipt.get("development") != record.get("development")):
+        raise ValueError("Step-zero assessment receipt differs from the frozen full development evaluation")
+    original = torch.load(original_path, map_location="cpu", weights_only=True)
+    if (original["cursor"]["completed_steps"] != record.get("source_optimizer_step") or
+            original["signature"] != weights["signature"] or original["schema"] != weights["schema"] or
+            original["model"].keys() != weights["model"].keys() or any(
+                not torch.equal(value, weights["model"][key]) for key, value in original["model"].items()
+            )):
+        raise ValueError("Step-zero assessment changed the frozen incumbent weights")
+
+
 def run(args):
     if args.device == "cuda" and os.getenv("P12_CUDA_LEASE") != "ACTIVE":
         raise ValueError("Native CUDA audit must use the existing GPU lease")
@@ -36,8 +62,10 @@ def run(args):
     weights = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     signature = weights["signature"]
     step = weights["cursor"]["completed_steps"]
-    if step <= 0 or weights["run_config"]["bank_sha256"] != args.bank_sha256:
-        raise ValueError("A trained native checkpoint bound to this bank is required")
+    if step < 0 or weights["run_config"]["bank_sha256"] != args.bank_sha256:
+        raise ValueError("A selected native checkpoint bound to this bank is required")
+    if step == 0:
+        verify_incumbent_wrapper(args.checkpoint, weights, args.bank_sha256)
     model = UnifiedPhysicsPSE(residual_conditioned=True, full_domain=True, width=signature["width"],
                               processor_size=signature["processor_size"], levels=signature["levels"]).to(device).eval()
     load_schema_checkpoint(model, weights)

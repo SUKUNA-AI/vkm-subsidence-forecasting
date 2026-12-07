@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from hashlib import file_digest, sha256
+from math import cos, pi
 import json
 import os
 from pathlib import Path
 import random
+from shutil import copyfile
 import sys
 from time import monotonic, perf_counter
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ _SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(_SCRIPTS), str(_SCRIPTS.parents[1]), str(_SCRIPTS.parent / "amhf_p08"), str(_SCRIPTS.parent / "amhf_p12"),
                 str(_SCRIPTS.parent / "amhf_p04")]
 from pse_elastic_fixture import DT_S, make_elastic_case
+from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, summarize_development
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 
@@ -428,6 +431,22 @@ def evaluate(batches, model, batch_size, *, solve_iterations=False, comparisons=
     return summarize(results), timings, qualification
 
 
+@torch.no_grad()
+def evaluate_full_development(batches, model, batch_size):
+    model.eval()
+    families = []
+    for batch in batches:
+        rows = []
+        for indices in torch.arange(batch.n).split(batch_size):
+            columns = {key: value.detach().cpu().tolist()
+                       for key, value in batch.selection_rows(model, indices).items()}
+            rows.extend(dict(index=index, **dict(zip(columns, values, strict=True)))
+                        for index, *values in zip(indices.tolist(), *columns.values(), strict=True))
+        families.append(dict(operator_sha256=batch.scope["operator_sha256"], carrier=batch.scope["carrier"],
+                             task_count=batch.n, tasks=rows))
+    return summarize_development(families)
+
+
 def evaluate_sparse(batch, model, batch_size, limit, solve_iterations):
     results = {}
     start = sync_time(batch.device)
@@ -563,7 +582,9 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
                 NativeSparseBatch(family, model, device, plan, cache, partition_size=(
                     min(args.partition_size, max(1, family.matrix.shape[0] // 8))
                     if getattr(family, "manufactured", False) else args.partition_size),
-                    goal_floor_m=PROTECTED_GOAL_TOLERANCE_M)
+                    goal_floor_m=PROTECTED_GOAL_TOLERANCE_M, **(
+                        {"native_curriculum": CURRICULUM}
+                        if getattr(args, "selection_policy", None) == FULL_DEV_POLICY else {}))
                 for family in exact
             ]
     else:
@@ -659,14 +680,36 @@ def train(args, plan, model, device):
             raise ValueError("An exact eligible native-derived training bank is required")
         native_sources = native["sources"]
     bank_sha = check_bank(args)
+    full_dev = getattr(args, "selection_policy", None) == FULL_DEV_POLICY
+    initial_sha = digest(args.initial_checkpoint) if args.initial_checkpoint else None
+    if full_dev:
+        if not (bank_sha and plan["model"].get("full_domain")):
+            raise ValueError("Full development selection requires an exact P12 whole-domain bank")
+        if args.eval_per_operator is not None or args.skip_initial_evaluation:
+            raise ValueError("Full development selection requires all tasks and the incumbent evaluation")
+        if not args.validate_every or not args.schedule_steps:
+            raise ValueError("Full development selection requires periodic validation and a fixed scheduler horizon")
+        if args.resume and (args.initial_checkpoint or args.initial_checkpoint_sha256):
+            raise ValueError("Resume uses the already pinned and evaluated incumbent")
+        if not args.resume and (not initial_sha or initial_sha != args.initial_checkpoint_sha256):
+            raise ValueError("Pin the exact existing P12 selected checkpoint before any optimizer step")
     if args.resume is None:
         out.mkdir(parents=True, exist_ok=False)
     elif not out.is_dir():
         raise ValueError("Resume must use the existing checkpoint's run directory")
     data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
+    if full_dev and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
+        raise ValueError("P12 selection must use the exact B08 development family")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
-    scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.schedule_steps)
-                 if args.schedule_steps else torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.))
+    if full_dev:
+        def fixed_cosine(step):
+            fraction = min(step / args.schedule_steps, 1.)
+            return .5 * (1. + cos(pi * fraction))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, fixed_cosine)
+    else:
+        scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.schedule_steps)
+                     if args.schedule_steps else torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.))
     run_config = dict(batch_size=args.batch_size, accumulation=args.accumulation, learning_rate=args.learning_rate,
                       device=str(device), sparse=args.sparse, partition_size=args.partition_size,
                       evaluation_cap=args.eval_per_operator, schedule_steps=args.schedule_steps,
@@ -675,11 +718,18 @@ def train(args, plan, model, device):
     if plan["model"].get("full_domain"):
         run_config["selection_metric"] = selection_metric
         run_config["objective_revision"] = "PHYSICAL_GOAL_RESOLUTION_FP64_GRADIENT_NORM"
+    if full_dev:
+        selection_metric = FULL_DEV_POLICY
+        run_config.update(selection_metric=selection_metric, native_curriculum=CURRICULUM,
+                          scheduler_revision="fixed_cosine_clamped")
     result_path = out / "TRAINING.json"
+    incumbent_path = out / "incumbent.pt"
+    incumbent_receipt = out / "incumbent.json"
+    staged_incumbent_receipt = out / ".incumbent_pending.json"
     last_path = out / "last.pt"
     selected_path = out / "selected.pt"
     staged_path = out / ".selection_pending.pt"
-    best = float("inf")
+    best = 1. if full_dev else float("inf")
     completed_epoch = 0
     sizes = [group.n for group in data["train"]]
 
@@ -706,6 +756,8 @@ def train(args, plan, model, device):
         optimizer.load_state_dict(checkpoint["optimizer"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
         if not legacy_resume and checkpoint["run_config"] != run_config:
+            if full_dev:
+                raise ValueError("Full development resume must retain the exact plan, bank, policy and scheduler")
             best, selection_migration = migrate_selection_metric(checkpoint, run_config, digest(args.resume))
         if legacy_resume:
             report = json.loads(result_path.read_bytes())
@@ -727,9 +779,28 @@ def train(args, plan, model, device):
             if selection_migration is not None:
                 report.update(run_config=run_config, selection_migration=selection_migration)
             restore_rng(checkpoint["rng"], device)
+        if full_dev:
+            frozen = report["incumbent"]
+            if not incumbent_path.is_file() or digest(incumbent_path) != frozen["checkpoint_sha256"]:
+                raise ValueError("The original immutable incumbent checkpoint is missing or changed")
+            if cursor["completed_steps"] > 0 and (
+                frozen["development"] is None or frozen.get("receipt_sha256") is None
+                or report.get("selected_checkpoint_sha256") is None
+            ):
+                raise ValueError("Optimizer resume has no committed full-bank incumbent")
     else:
         if args.initial_checkpoint:
-            pinned = torch.load(args.initial_checkpoint, map_location="cpu", weights_only=True)
+            source = args.initial_checkpoint
+            if full_dev:
+                pending_incumbent = out / ".incumbent_pending.pt"
+                copyfile(source, pending_incumbent)
+                with pending_incumbent.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+                if digest(pending_incumbent) != initial_sha:
+                    raise ValueError("The initial checkpoint changed during incumbent registration")
+                pending_incumbent.replace(incumbent_path)
+                source = incumbent_path
+            pinned = torch.load(source, map_location="cpu", weights_only=True)
             if pinned["signature"] != model.signature or pinned["schema"] != model.schema.manifest():
                 raise ValueError("Starting weights differ from the requested physical structure")
             model.load_state_dict(pinned["model"])
@@ -737,8 +808,12 @@ def train(args, plan, model, device):
                       parameters=sum(p.numel() for p in model.parameters()), device=str(device),
                       torch_version=str(torch.__version__), torch_cuda=torch.version.cuda,
                       native_bank_sha256=native_sha, full_domain_bank_sha256=bank_sha, run_config=run_config,
-                      initial_checkpoint_sha256=digest(args.initial_checkpoint) if args.initial_checkpoint else None,
+                      initial_checkpoint_sha256=initial_sha,
                       scopes={role: [b.scope for b in items] for role, items in data.items()}, initial=None, epochs=[], development_steps=[])
+        if full_dev:
+            report["incumbent"] = dict(checkpoint=incumbent_path.name, checkpoint_sha256=initial_sha,
+                                       source_optimizer_step=pinned["cursor"]["completed_steps"],
+                                       development=None, score=1.)
 
     durable_step = cursor["completed_steps"]
 
@@ -756,10 +831,23 @@ def train(args, plan, model, device):
             raise ValueError("The selected checkpoint for this committed optimizer boundary is missing or changed")
         staged_path.replace(selected_path)
 
+    def finish_incumbent():
+        expected = report.get("incumbent", {}).get("receipt_sha256")
+        if expected is None:
+            return
+        if incumbent_receipt.exists():
+            if digest(incumbent_receipt) != expected:
+                raise ValueError("The immutable incumbent development receipt changed")
+        elif staged_incumbent_receipt.exists() and digest(staged_incumbent_receipt) == expected:
+            staged_incumbent_receipt.replace(incumbent_receipt)
+        else:
+            raise ValueError("The immutable incumbent development receipt is missing")
+
     def save_boundary():
         nonlocal durable_step
         checkpoint_at(last_path)
         durable_step = cursor["completed_steps"]
+        finish_incumbent()
         finish_selection()
 
     def finish(status, **notes):
@@ -771,12 +859,20 @@ def train(args, plan, model, device):
 
     def validate_candidate():
         nonlocal best
-        dev_metrics, _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
-        quality = dev_metrics["learned_raw"][selection_metric]["p50"]
-        improved = quality < best
-        best = min(best, quality)
+        details = {}
+        if full_dev:
+            dev_metrics = evaluate_full_development(data["dev"], model, args.batch_size)
+            decision = adjudicate(dev_metrics, report["incumbent"]["development"], best)
+            quality, improved = decision["score"], decision["improved"]
+            details["selection"] = decision
+        else:
+            dev_metrics, _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
+            quality = dev_metrics["learned_raw"][selection_metric]["p50"]
+            improved = quality < best
+        if improved:
+            best = quality
         report["development_steps"].append(dict(step=cursor["completed_steps"], epoch=cursor["epoch"],
-                                                 development=dev_metrics, best=improved))
+                                                 development=dev_metrics, best=improved, **details))
         return dev_metrics, quality, improved
 
     def stage_selection():
@@ -787,6 +883,7 @@ def train(args, plan, model, device):
     if args.resume is None or legacy_resume:
         save_boundary()
     else:
+        finish_incumbent()
         finish_selection()
         report.update(status="RUNNING", requested_epochs=args.epochs)
         if selection_migration is not None:
@@ -794,8 +891,19 @@ def train(args, plan, model, device):
     put(result_path, report)
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
-            report["initial"], _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
+            if full_dev:
+                report["initial"] = evaluate_full_development(data["dev"], model, args.batch_size)
+                report["incumbent"]["development"] = report["initial"]
+                put(staged_incumbent_receipt, dict(status="FROZEN_P12_INCUMBENT", policy=FULL_DEV_POLICY,
+                    bank_sha256=bank_sha, plan_sha256=plan_hash, **report["incumbent"]))
+                report["incumbent"]["receipt_sha256"] = digest(staged_incumbent_receipt)
+                stage_selection()
+            else:
+                report["initial"], _, _ = evaluate(data["dev"], model, args.batch_size,
+                                                    per_operator=args.eval_per_operator)
             save_boundary()
+            if full_dev:
+                put(result_path, report)
         while completed_epoch < args.epochs:
             model.train()
             order = cursor["sampler_order"]
@@ -815,7 +923,9 @@ def train(args, plan, model, device):
                         save_boundary()
                         finish("PARTIAL_TIMEBOX")
                         return
-                    loss = data["train"][group].loss(model, torch.as_tensor(ids, device=device))
+                    sample_ids = torch.as_tensor(ids, device=device)
+                    loss = data["train"][group].loss(model, sample_ids,
+                                                     **({"epoch": cursor["epoch"]} if full_dev else {}))
                     if not torch.isfinite(loss).item():
                         raise NonfiniteTraining("Physical loss became nonfinite")
                     (loss / len(update)).backward()
@@ -833,17 +943,21 @@ def train(args, plan, model, device):
                 cursor["completed_steps"] += 1
                 cursor["loss_sum"] += sum(losses)
                 cursor["loss_count"] += len(losses)
+                validated = (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
+                             and cursor["next_update"] < len(order) and not stop_requested())
                 selected = False
-                if (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
-                        and cursor["next_update"] < len(order) and not stop_requested()):
+                if validated:
                     _, _, selected = validate_candidate()
                     if selected:
                         stage_selection()
                     model.train()
-                if selected or cursor["completed_steps"] % args.checkpoint_every == 0:
+                if selected or (full_dev and validated) or cursor["completed_steps"] % args.checkpoint_every == 0:
                     save_boundary()
+                if full_dev and validated:
+                    put(result_path, report)
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
-                                  "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm}), flush=True)
+                                  "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm,
+                                  "learning_rate": scheduler.get_last_lr()[0]}), flush=True)
             if stop_requested():
                 save_boundary()
                 finish("PARTIAL_TIMEBOX")
@@ -857,9 +971,13 @@ def train(args, plan, model, device):
             if improved:
                 stage_selection()
             save_boundary()
+            control = ({"frozen_tasks": dev_metrics["task_count"],
+                        "resolved_useful_count": dev_metrics["resolved_useful_count"]}
+                       if full_dev else {"pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]})
+            if full_dev:
+                put(result_path, report)
             print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
-                              "raw_dev_selection_score": quality, "improved": improved,
-                              "pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}), flush=True)
+                              "raw_dev_selection_score": quality, "improved": improved, **control}), flush=True)
         finish("TRAINED")
     except NonfiniteTraining as error:
         finish("STOP_NONFINITE", failure=str(error))
@@ -938,6 +1056,8 @@ def cli():
     commands.choices["train"].add_argument("--accumulation", type=int, default=2)
     commands.choices["train"].add_argument("--resume", type=Path)
     commands.choices["train"].add_argument("--initial-checkpoint", type=Path)
+    commands.choices["train"].add_argument("--initial-checkpoint-sha256")
+    commands.choices["train"].add_argument("--selection-policy", choices=(FULL_DEV_POLICY,))
     commands.choices["train"].add_argument("--native-bank", type=Path)
     commands.choices["train"].add_argument("--native-bank-sha256")
     commands.choices["train"].add_argument("--max-steps", type=int)
