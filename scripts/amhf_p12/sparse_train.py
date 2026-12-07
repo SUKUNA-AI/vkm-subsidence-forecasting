@@ -88,10 +88,12 @@ class SparseObjective:
     """Project and measure on the original constrained system in FP64."""
 
     def __init__(self, decoder, *, device, goals=None, ports=None, goal_indices=None,
-                 port_weights=None, weights=None, goal_floor_m=None):
+                 port_weights=None, weights=None, goal_floor_m=None, fast_project=False):
         self.operator = CSRAction(decoder.matrix, device)
         self.lift_action = CSRAction(decoder.lift, device)
         self.protected = CSRAction(decoder.protected, device)
+        self.protected_force = (CSRAction(decoder.protected.T @ decoder.matrix, device)
+                                if fast_project else None)
         self.cholesky = torch.tensor(decoder.lower, device=device, dtype=torch.float64)
         self.invdiag = torch.as_tensor(1. / decoder.matrix.diagonal(), device=device)
         if not (torch.isfinite(self.invdiag) & (self.invdiag > 0.)).all():
@@ -112,7 +114,8 @@ class SparseObjective:
         return self.complement(self.lift_action(coefficients))
 
     def complement(self, motion):
-        effort = self.protected.transpose(self.operator(motion))
+        effort = (self.protected.transpose(self.operator(motion)) if self.protected_force is None
+                  else self.protected_force(motion))
         projected = torch.cholesky_solve(effort.T.contiguous(), self.cholesky).T
         return motion - self.protected(projected)
 
@@ -569,7 +572,7 @@ class NativeSparseBatch:
             if goals is not None and goals.shape[1] != case.matrix.shape[0] and goals.shape[0] == case.matrix.shape[0]:
                 goals = goals.T
             objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
-                                        goal_floor_m=self.goal_floor_m)
+                                        goal_floor_m=self.goal_floor_m, fast_project=self.execution_policy in HP_POLICIES)
             return resident, frame, objective, curriculum, domain, OrderedDict()
 
         key = (self.scope["operator_sha256"], id(self), model.schema.digest, self.native_curriculum,

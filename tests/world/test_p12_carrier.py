@@ -197,3 +197,28 @@ def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case):
     assert not np.any(ablated.learned_modes[1])
     zero = model.propose(resident, frame, np.zeros_like(rhs), separate_overlap=True, **args)
     assert not any(np.any(mode) for mode in zero.learned_modes)
+
+
+@pytest.mark.parametrize("odd_gated", [False, True])
+def test_hp_signed_modes_and_composed_coarse_pool(case, odd_gated):
+    pytest.importorskip("physicsnemo")
+    import torch
+
+    matrix, _, carrier = case
+    torch.manual_seed(19)
+    model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True, odd_gated=odd_gated)
+    resident = carrier.resident(model, device="cpu", capability=classify(matrix))
+    load = np.random.default_rng(16).standard_normal(matrix.shape[0])
+    frame = carrier.frame(load * .001, -load * .0003)
+    signed = np.stack((load, -load, np.zeros_like(load)))
+    prepared = resident.pack((frame,) * len(signed), signed)
+    reference = model(resident, prepared, separate_overlap=True)
+    fast = model(resident, prepared, separate_overlap=True, fast_graph=True)
+    for mode, expected in zip(fast, reference, strict=True):
+        assert torch.count_nonzero(mode[2]) == 0
+        torch.testing.assert_close(mode[0], -mode[1], rtol=2e-5, atol=1e-12)
+        torch.testing.assert_close(mode, expected, rtol=5e-5, atol=1e-9)
+    (fast[0].square().mean() + fast[1].square().mean()).backward()
+    assert torch.count_nonzero(model.decode[-1].weight.grad)
+    assert torch.count_nonzero(model.overlap_decoder[-1].weight.grad)
+    assert resident._pooled_overlap_basis.shape[0] == resident.level_sizes[0]

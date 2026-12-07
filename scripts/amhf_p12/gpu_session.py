@@ -21,6 +21,7 @@ MIB = 1024**2
 ENTRIES = {"train": ROOT / "scripts/amhf_p11/train_residual_pse.py",
            "native": ROOT / "scripts/amhf_p11/run_hybrid_b23.py",
            "profile": ROOT / "scripts/amhf_p12/profile_runtime.py",
+           "qualify": ROOT / "scripts/amhf_p12/verify_runtime.py",
            "audit": ROOT / "scripts/amhf_p12/native_readiness.py"}
 
 

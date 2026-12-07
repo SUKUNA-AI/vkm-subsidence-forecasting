@@ -20,7 +20,7 @@ from vkm_world.representations.world0.forecast_learning import (
 )
 from vkm_world.representations.world0.pse_full_domain import build_full_domain
 from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
-from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
+from vkm_world.representations.world0.structured_pse import ODD_GATED_ARCHITECTURE, UnifiedPhysicsPSE
 
 
 def sync(device):
@@ -67,7 +67,8 @@ def run(args):
     if step == 0:
         verify_incumbent_wrapper(args.checkpoint, weights, args.bank_sha256)
     model = UnifiedPhysicsPSE(residual_conditioned=True, full_domain=True, width=signature["width"],
-                              processor_size=signature["processor_size"], levels=signature["levels"]).to(device).eval()
+                              processor_size=signature["processor_size"], levels=signature["levels"],
+                              odd_gated=signature["architecture"] == ODD_GATED_ARCHITECTURE).to(device).eval()
     load_schema_checkpoint(model, weights)
     precision = weights["run_config"].get("execution_policy", "reference")
     if args.native_library or args.native_library_sha256:
@@ -120,8 +121,9 @@ def run(args):
                                  time_step_s=family.dt_s, global_action=anchor if local else None,
                                  ablate_overlap=ablate, separate_overlap=separate,
                                  resident_inference=precision != "reference",
-                                 neural_precision={"resident-bf16": "bf16",
-                                                   "resident-bf16-static": "bf16-static"}.get(precision, "fp32"))
+                                 neural_precision={"resident-bf16": "bf16", "resident-bf16-static": "bf16-static",
+                                                   "resident-bf16-static-hp": "bf16-static"}.get(precision, "fp32"),
+                                 fast_graph=precision.endswith("-hp"))
 
         rows = []
         base_frame = frame

@@ -1,8 +1,9 @@
-"""Profile resident AMHF on the same full B18 mechanical batch and frozen weights."""
+"""Profile resident AMHF on matched full native batches and frozen weights."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from hashlib import file_digest
 import json
 import os
@@ -62,6 +63,12 @@ def gradient(model):
     return torch.cat([p.grad.detach().reshape(-1).cpu().double() for p in model.parameters() if p.grad is not None])
 
 
+@contextmanager
+def phase(name, annotate):
+    with torch.profiler.record_function(name), (torch.cuda.nvtx.range(name) if annotate else nullcontext()):
+        yield
+
+
 def profile(args):
     if os.getenv("P12_CUDA_LEASE") != "ACTIVE":
         raise RuntimeError("The AMHF profiling run requires its bound GPU lease")
@@ -84,13 +91,15 @@ def profile(args):
     original = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(status="RUNNING", torch=str(torch.__version__), cuda=torch.version.cuda,
-                  device_capability=list(torch.cuda.get_device_capability()), pcie=pcie(),
+                  device_capability=list(torch.cuda.get_device_capability()), pcie=[] if args.skip_pcie else pcie(),
+                  capture_step=args.capture_step, nvtx=args.nvtx,
                   selected_checkpoint=sha(args.checkpoint), operator_bank=sha(args.bank), cases=[],
                   native_library_sha256=args.native_library_sha256, kernel_tests="PASS" if args.kernel_tests else "NOT_RUN")
     output = args.output / "PROFILE.json"
     put(output, report)
-    reference = None
-    for route, batch_size in (arm.split(":") for arm in args.arms):
+    references = {}
+    arms = [arm.split(":") for arm in args.arms]
+    for family, (route, batch_size) in ((family, arm) for family in args.operators for arm in arms):
         batch_size = int(batch_size)
         if route not in EXECUTION_POLICIES or not 1 <= batch_size <= len(TASKS):
             raise ValueError("Unsupported profile arm")
@@ -100,24 +109,29 @@ def profile(args):
         args.selection_policy = "p12-full-dev"
         args.partition_size = 48
         args.cache_bytes = 3_800_000_000
-        groups = build_groups(data, model, device, ("train",), args=args)
-        selected = next(group for group in groups["train"] if group.scope["carrier"] == "B18")
-        ids = torch.tensor(TASKS[:batch_size])
+        with phase("AMHF.carrier_bind", args.nvtx):
+            groups = build_groups(data, model, device, ("train",), args=args)
+            selected = next((group for group in groups["train"] if group.scope["carrier"] == family), None)
+            if selected is None or batch_size > selected.n:
+                raise ValueError(f"No qualified '{family}' native arm with {batch_size} tasks")
+            ids = torch.tensor([index % selected.n for index in TASKS[:batch_size]])
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.00075, fused=route != "reference")
-        cases = dict(route=route, batch_size=batch_size, operator=selected.scope["operator_sha256"],
+        cases = dict(route=route, batch_size=batch_size, family=family, operator=selected.scope["operator_sha256"],
+                     task_indices=ids.tolist(),
                      n=selected.scope["dofs"], nnz=selected.scope["nnz"])
         report["cases"].append(cases)
         try:
             def trial(update=False, diagnostics=False, *, preload=None):
                 optimizer.zero_grad(set_to_none=True)
-                with torch.profiler.record_function("AMHF.forward_and_objective"):
+                with phase("AMHF.forward_and_objective", args.nvtx):
                     loss = selected.loss(model, ids, epoch=1, host_rows=preload)
-                with torch.profiler.record_function("AMHF.backward"):
+                with phase("AMHF.backward", args.nvtx):
                     loss.backward()
                 if diagnostics:
                     result = (float(loss.detach()), gradient(model))
                 if update:
-                    optimizer.step()
+                    with phase("AMHF.optimizer_step", args.nvtx):
+                        optimizer.step()
                 return result if diagnostics else None
 
             t0 = perf_counter()
@@ -129,8 +143,9 @@ def profile(args):
             if not torch.isfinite(grad).all() or not np.isfinite(loss) or cases["gradient_l2"] <= 0.:
                 raise ArithmeticError("Nonfinite or absent gradient on the full native batch")
             if batch_size == 1:
+                reference = references.get(family)
                 if route == "reference" or reference is None and route == "resident-fp32":
-                    reference = (loss, grad, route)
+                    references[family] = (loss, grad, route)
                 elif reference is not None:
                     cases["same_input_parity"] = dict(reference=reference[2],
                         loss_relative=abs(loss-reference[0])/abs(reference[0]),
@@ -144,7 +159,8 @@ def profile(args):
                 if route == "reference":
                     host_rows = None
                 else:
-                    host_rows = selected.host_rows(ids.tolist())
+                    with phase("AMHF.host_rows", args.nvtx):
+                        host_rows = selected.host_rows(ids.tolist())
                 host_times.append(perf_counter()-start)
                 a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 a.record()
@@ -153,6 +169,14 @@ def profile(args):
                 b.synchronize()
                 complete.append(perf_counter()-start)
                 kernels.append(a.elapsed_time(b)/1000)
+            if args.capture_step:
+                torch.cuda.synchronize()
+                torch.cuda.cudart().cudaProfilerStart()
+                try:
+                    trial(update=True)
+                    torch.cuda.synchronize()
+                finally:
+                    torch.cuda.cudart().cudaProfilerStop()
             cases.update(status="MEASURED", median_complete_s=median(complete), samples_s=batch_size/median(complete),
                          cuda_stream_s=median(kernels), host_rows_s=median(host_times),
                          peak_allocated_bytes=torch.cuda.max_memory_allocated(),
@@ -163,7 +187,7 @@ def profile(args):
                     with torch.profiler.profile(activities=list(supported)) as capture:
                         trial()
                         torch.cuda.synchronize()
-                    capture.export_chrome_trace(str(args.output/f"{route}.json"))
+                    capture.export_chrome_trace(str(args.output/f"{family}-{route}.json"))
                     cases["trace"] = "CAPTURED"
                 except (RuntimeError, ValueError) as error:
                     cases["trace"] = f"HOLD {error}"
@@ -185,6 +209,10 @@ if __name__ == "__main__":
     cli.add_argument("--bank-sha256", required=True)
     cli.add_argument("--checkpoint-sha256", required=True)
     cli.add_argument("--repeats", type=int, default=5)
+    cli.add_argument("--operators", nargs="+", default=["B18"], help="Train-only native operator carrier labels")
+    cli.add_argument("--skip-pcie", action="store_true", help="Exclude standalone PCIe probes")
+    cli.add_argument("--nvtx", action="store_true")
+    cli.add_argument("--capture-step", action="store_true", help="Mark one post-warmup iteration for CUDA profilers")
     cli.add_argument("--arms", nargs="+", default=["reference:1","resident-fp32:1","resident-fp32:2",
                                                     "resident-fp32:4","resident-fp32:8","resident-bf16:1"])
     cli.add_argument("--trace", action="store_true")

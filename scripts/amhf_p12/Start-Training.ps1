@@ -38,6 +38,11 @@ $trainingArguments = @(
 if ($ready.launch.execution_policy) {
     $trainingArguments += @('--execution-policy', $ready.launch.execution_policy)
 }
+foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'warmup_steps', 'unroll_steps', 'manufactured_train_groups')) {
+    if ($ready.launch.PSObject.Properties.Name -contains $key) {
+        $trainingArguments += @('--' + $key.Replace('_', '-'), [string]$ready.launch.$key)
+    }
+}
 if ($ready.launch.native_library) {
     $trainingArguments += @('--native-library', $ready.launch.native_library,
         '--native-library-sha256', $ready.launch.native_library_sha256)

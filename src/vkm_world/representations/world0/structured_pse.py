@@ -22,6 +22,7 @@ from .solver_capability import Capability
 
 
 TRACE_CHANNELS = ("displacement", "increment", "velocity", "effort", "memory_trace")
+ODD_GATED_ARCHITECTURE = "PhysicsNeMo_BiStride_signed_gates_full_domain_v1"
 
 
 class PhysicalGraphBinding:
@@ -299,9 +300,12 @@ class ResidentPSECarrier:
         self.level_sizes = (view.graph.num_nodes, *(len(ids) for ids in view.mesh_ids))
         self._hierarchies = {}
         self._owners = None
+        self._host_owners = None
+        self._owner_segments = None
         self._device_restriction = None
         self._native_residual = None
         self._inference_frame = None
+        self._pooled_overlap_basis = None
         self.two_level = blocks.two_level is not None
         if self.two_level:
             two_level = blocks.two_level
@@ -336,6 +340,38 @@ class ResidentPSECarrier:
 
     def tensor(self, values):
         return torch.tensor(values, device=self.device, dtype=self.dtype)
+
+    def _bind_feature_owners(self, frame):
+        if self._owners is None:
+            self._host_owners = tuple(frame.physical.rows[spec.name].owners for spec in self.schema.specs)
+            self._owners = tuple(torch.tensor(owner, device=self.device) for owner in self._host_owners)
+
+    def feature_pool(self, field, values, active, fast_graph):
+        if fast_graph:
+            if self._owner_segments is None:
+                from .p12_cuda_native import OwnerSegments, owner_pool_available
+
+                self._owner_segments = (
+                    tuple(OwnerSegments.from_owner(owner, self.level_sizes[0], device=self.device)
+                          for owner in self._host_owners) if owner_pool_available(self.device) else ()
+                )
+            if self._owner_segments:
+                return self._owner_segments[field].mean(values, active.contiguous())
+        return pooled_rows(values, self._owners[field], active, self.level_sizes[0])
+
+    def pooled_overlap(self, encoded):
+        """Compose the immutable owner mean with prolongation before applying it."""
+        owners = self.binding.coefficient_owners
+        groups = self.level_sizes[0]
+        if self._pooled_overlap_basis is None:
+            count = np.bincount(owners, minlength=groups)
+            mean = sparse.csr_matrix((1. / count[owners], (owners, np.arange(len(owners)))),
+                                     shape=(groups, len(owners)))
+            composed = mean @ self.blocks.two_level.basis
+            self._pooled_overlap_basis = _torch_sparse(composed, device=self.device, dtype=self.dtype)
+        batch, slots, hidden = encoded.shape
+        packed = encoded.transpose(0, 1).reshape(slots, batch * hidden)
+        return _graph_spmm(self._pooled_overlap_basis, packed).reshape(groups, batch, hidden).transpose(0, 1)
 
     def partition_solve(self, effort):
         solved = torch.empty_like(effort)
@@ -382,9 +418,7 @@ class ResidentPSECarrier:
         self.validate_frame(frame)
         steps = self._time_steps(time_step_s, 1)
         self._init_device_restriction()
-        if self._owners is None:
-            self._owners = tuple(torch.tensor(frame.physical.rows[s.name].owners, device=self.device)
-                                 for s in self.schema.specs)
+        self._bind_feature_owners(frame)
         packed = []
         precision_checks = []
         for spec in self.schema.specs:
@@ -517,9 +551,7 @@ class ResidentPSECarrier:
                 row = frame.physical.rows[spec.name]
                 missing = frame.structural_absent[spec.name].astype(np.float32)
                 entries.append(np.column_stack((row.model_inputs(), missing)))
-        if self._owners is None:
-            self._owners = tuple(torch.tensor(frames[0].physical.rows[s.name].owners, device=self.device)
-                                 for s in self.schema.specs)
+        self._bind_feature_owners(frames[0])
         if self.schema.residual_scaled and np.iscomplexobj(complement_rhs):
             raise ValueError("Remaining RHS must be real")
         r_c = np.asarray(complement_rhs, dtype=np.float64)
@@ -615,13 +647,16 @@ class UnifiedPhysicsPSE(nn.Module):
     """Same versioned physical ABI and BiStride model on native and manufactured carriers."""
 
     def __init__(self, *, width=16, levels=2, processor_size=1, residual_scaled=False,
-                 residual_conditioned=False, full_domain=False):
+                 residual_conditioned=False, full_domain=False, odd_gated=False):
         super().__init__()
         from physicsnemo.models.meshgraphnet.bsms_mgn import BiStrideMeshGraphNet
 
         if full_domain and not residual_conditioned:
             raise ValueError("Full-domain weights use the signed residual-conditioned architecture")
+        if odd_gated and not full_domain:
+            raise ValueError("Odd gated action requires the full-domain mechanical basis")
         self.full_domain = full_domain
+        self.odd_gated = odd_gated
         self.schema = physical_pse_schema(residual_scaled=residual_scaled,
                                           residual_conditioned=residual_conditioned)
         self.signature = model_signature(self.schema, width=width, levels=levels, processor_size=processor_size)
@@ -636,6 +671,9 @@ class UnifiedPhysicsPSE(nn.Module):
                 architecture="PhysicsNeMo_BiStride_signed_energy_overlap_full_domain_v3",
                 coarse_policy="local SPD partitions, unity-weighted sparse trials, original Galerkin action",
             )
+            if odd_gated:
+                self.signature.update(architecture=ODD_GATED_ARCHITECTURE,
+                                      parity="one even context graph with signed local and overlap actions")
             self.overlap_encoder = mlp(2, width, width)
             self.overlap_decoder = mlp(width, width, 1)
             nn.init.uniform_(self.overlap_decoder[-1].weight, -1e-3, 1e-3)
@@ -649,19 +687,21 @@ class UnifiedPhysicsPSE(nn.Module):
             hidden_dim_processor=width, hidden_dim_node_encoder=width, hidden_dim_edge_encoder=width,
             hidden_dim_node_decoder=width,
         )
-        self.decode = mlp(width + 6 + 3 * len(TRACE_CHANNELS), width, 1)
+        self.decode = mlp(width + 6 + 3 * len(TRACE_CHANNELS), width, 3 if odd_gated else 1)
         if residual_conditioned:
             nn.init.uniform_(self.decode[-1].weight, -1e-3, 1e-3)
             nn.init.zeros_(self.decode[-1].bias)
 
-    def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False, neural_precision=None):
+    def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False, neural_precision=None,
+                fast_graph=False):
         """Predict canonical coefficients. Optionally unpack the two full-domain heads in one graph pass."""
         if neural_precision is None:
-            return self._forward(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+            return self._forward(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
+                                 fast_graph=fast_graph)
         self._validate_precision(neural_precision)
         with torch.autocast(device_type=carrier.device.type, dtype=torch.bfloat16, enabled=neural_precision == "bf16"):
             return self._forward(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
-                                 static_bf16=neural_precision == "bf16-static")
+                                 static_bf16=neural_precision == "bf16-static", fast_graph=fast_graph)
 
     def _validate_precision(self, precision):
         if precision not in ("fp32", "bf16", "bf16-static"):
@@ -669,7 +709,7 @@ class UnifiedPhysicsPSE(nn.Module):
         if precision == "bf16-static" and not self.schema.residual_conditioned:
             raise ValueError("Static BF16 requires a residual-conditioned signed graph")
 
-    def _forward(self, carrier, prepared, *, ablate_overlap, separate_overlap, static_bf16=False):
+    def _forward(self, carrier, prepared, *, ablate_overlap, separate_overlap, static_bf16=False, fast_graph=False):
         if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
             raise ValueError("Resident graph schema differs from the frozen model")
         if carrier.two_level != self.full_domain:
@@ -684,6 +724,14 @@ class UnifiedPhysicsPSE(nn.Module):
         if self.schema.residual_conditioned:
             if prepared.temporal is None:
                 raise ValueError("Residual-conditioned frame lacks masked temporal context")
+            if self.odd_gated:
+                coordinates = self._coordinates(carrier, prepared.fields, effort, prepared.temporal,
+                    ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
+                    static_bf16=static_bf16, fast_graph=fast_graph)
+                scale = carrier.inverse_stiffness_root * prepared.residual_amplitude[:, None]
+                if separate_overlap:
+                    return tuple(mode.double() * scale for mode in coordinates)
+                return coordinates.double() * scale
             # Antisymmetrize the complete graph response at fixed physical context.
             # Both signs share one graph invocation and the same weights and masks.
             fields = prepared.fields
@@ -693,15 +741,15 @@ class UnifiedPhysicsPSE(nn.Module):
                 fields = tuple(torch.cat((x, x), dim=0) for x in fields)
                 context = torch.cat((context, context), dim=0)
             both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
-                                     ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
-                                     share_signed_context=share, static_bf16=static_bf16)
-            if separate_overlap:
+                                     ablate_overlap=ablate_overlap, separate_overlap=self.full_domain,
+                                     share_signed_context=share, static_bf16=static_bf16, fast_graph=fast_graph)
+            if self.full_domain:
                 modes = []
                 for mode in both:
                     pos, neg = mode.chunk(2)
                     odd = (pos - neg) * .5
                     modes.append((odd.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None])
-                return tuple(modes)
+                return tuple(modes) if separate_overlap else modes[0] + modes[1]
             pos, neg = both.chunk(2)
             coordinates = (pos - neg) * .5
         else:
@@ -711,7 +759,7 @@ class UnifiedPhysicsPSE(nn.Module):
         return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
     def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False,
-                     share_signed_context=False, static_bf16=False):
+                     share_signed_context=False, static_bf16=False, fast_graph=False):
         view = carrier.view
         batch, width_d = effort.shape
         data, edges, ids = carrier.hierarchy(batch)
@@ -723,7 +771,7 @@ class UnifiedPhysicsPSE(nn.Module):
 
         channels = {spec.name: rows for spec, rows in zip(self.schema.specs, fields, strict=True)}
         latent = []
-        for encode, rows, owner in zip(self.fields, fields, carrier._owners, strict=True):
+        for field, (encode, rows) in enumerate(zip(self.fields, fields, strict=True)):
             known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
             if static_bf16:
                 # The physical context is common to both signs; all subsequent
@@ -732,29 +780,38 @@ class UnifiedPhysicsPSE(nn.Module):
                     encoded = encode(rows)
             else:
                 encoded = encode(rows)
-            latent.append(signed_context(pooled_rows(encoded, owner, known_or_absent, nodes)))
+            latent.append(signed_context(carrier.feature_pool(field, encoded, known_or_absent, fast_graph)))
         static = view.static_features[None].expand(batch, -1, -1)
         signed_block_action = _graph_spmm(carrier.action, effort.T).T
+        effort_context = effort.abs() if self.odd_gated else effort
+        action_context = signed_block_action.abs() if self.odd_gated else signed_block_action
         residual_port = None
         coarse_correction = None
         if self.schema.residual_conditioned:
             slots = carrier.slots[None, :, 0].expand(batch, -1)
             valid = torch.ones_like(effort, dtype=torch.bool)
-            local_features = (effort, signed_block_action, slots)
+            local_features = (effort_context, action_context, slots)
             if self.full_domain:
-                local_features += (carrier.partition_solve(effort),)
+                partition = carrier.partition_solve(effort)
+                local_features += (partition.abs() if self.odd_gated else partition,)
                 if ablate_overlap:
                     latent.append(static.new_zeros((batch, nodes, self.signature["width"])))
                 else:
                     dual = _graph_spmm(carrier.overlap_dual, effort.T).T
                     action = _graph_spmm(carrier.overlap_action, dual.T).T
-                    encoded = self.overlap_encoder(torch.stack((dual, action), dim=-1))
-                    weights = _mechanical_head(self.overlap_decoder, encoded).squeeze(-1).T
-                    coarse_correction = _graph_spmm(carrier.overlap_basis, weights).T
-                    packed = encoded.transpose(0, 1).reshape(dual.shape[1], -1)
-                    aligned = _graph_spmm(carrier.overlap_basis, packed)
-                    aligned = aligned.reshape(width_d, batch, -1).transpose(0, 1)
-                    latent.append(pooled_rows(aligned, carrier.coefficient_owner, valid, nodes))
+                    coarse_channels = (dual.abs(), action.abs()) if self.odd_gated else (dual, action)
+                    encoded = self.overlap_encoder(torch.stack(coarse_channels, dim=-1))
+                    weights = _mechanical_head(self.overlap_decoder, encoded).squeeze(-1)
+                    if self.odd_gated:
+                        weights = weights.tanh() * dual
+                    coarse_correction = _graph_spmm(carrier.overlap_basis, weights.T).T
+                    if fast_graph:
+                        latent.append(carrier.pooled_overlap(encoded))
+                    else:
+                        packed = encoded.transpose(0, 1).reshape(dual.shape[1], -1)
+                        aligned = _graph_spmm(carrier.overlap_basis, packed)
+                        aligned = aligned.reshape(width_d, batch, -1).transpose(0, 1)
+                        latent.append(pooled_rows(aligned, carrier.coefficient_owner, valid, nodes))
             local = self.residual_encoder(torch.stack(local_features, dim=-1))
             local = pooled_rows(local, carrier.coefficient_owner, valid, nodes)
             coarse = pooled_rows(local, carrier.kernel_component,
@@ -775,7 +832,8 @@ class UnifiedPhysicsPSE(nn.Module):
         if residual_port is not None:
             left = residual_port[:, carrier.left, None]
             right = residual_port[:, carrier.right, None]
-            aligned.extend((left, right, left - right))
+            signed_ports = (left, right, left - right)
+            aligned.extend(tuple(value.abs() for value in signed_ports) if self.odd_gated else signed_ports)
         pairs = self.edge_port(torch.cat((*aligned, tags), dim=2))
         known = torch.stack([channels[name][:, carrier.left, 1] + channels[name][:, carrier.right, 1] > 0.
                              for name in TRACE_CHANNELS]).any(dim=0)
@@ -794,16 +852,22 @@ class UnifiedPhysicsPSE(nn.Module):
             projected = _graph_spmm(carrier.port_map, values)
             physical_port.append(signed_context(projected.reshape(width_d, physical_batch, 3).permute(1, 0, 2)))
         u = signed_context(channels["local_U"][:, :, (0, 1, 3)])
-        inputs = torch.cat((coord_latent, effort[:, :, None], signed_block_action[:, :, None],
+        inputs = torch.cat((coord_latent, effort_context[:, :, None], action_context[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
-        correction = _mechanical_head(self.decode, inputs).squeeze(-1)
+        correction = _mechanical_head(self.decode, inputs)
+        if self.odd_gated:
+            signed_basis = torch.stack((effort, signed_block_action, partition), dim=-1)
+            correction = (correction.tanh() * signed_basis).sum(dim=-1)
+        else:
+            correction = correction.squeeze(-1)
         if separate_overlap:
             return correction, torch.zeros_like(correction) if coarse_correction is None else coarse_correction
         return correction if coarse_correction is None else correction + coarse_correction
 
     @torch.no_grad()
     def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None, time_step_s=None,
-                ablate_overlap=False, separate_overlap=False, neural_precision="fp32", resident_inference=None):
+                ablate_overlap=False, separate_overlap=False, neural_precision="fp32", resident_inference=None,
+                fast_graph=False):
         """Return the guarded native trial, optionally with its independent fine and coarse directions."""
         self._validate_precision(neural_precision)
         if resident_inference is None:
@@ -845,7 +909,7 @@ class UnifiedPhysicsPSE(nn.Module):
                 return decoder.components(r, (zero, zero) if separate_overlap else zero, global_seed=seed,
                                           separate_overlap=separate_overlap)
         result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
-                      neural_precision=neural_precision)
+                      neural_precision=neural_precision, fast_graph=fast_graph)
         if separate_overlap:
             coefficients = torch.stack(result)[:, 0].to(device="cpu", dtype=torch.float64).numpy()
         else:

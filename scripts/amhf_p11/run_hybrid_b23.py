@@ -114,7 +114,7 @@ class EquilibratedPcg:
 def _model(args):
     import torch
     from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
-    from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
+    from vkm_world.representations.world0.structured_pse import ODD_GATED_ARCHITECTURE, UnifiedPhysicsPSE
 
     if _sha(args.checkpoint) != args.checkpoint_sha256:
         raise ValueError("The frozen training checkpoint changed")
@@ -123,7 +123,8 @@ def _model(args):
     full_domain = "full_domain" in signature["architecture"]
     model = UnifiedPhysicsPSE(residual_conditioned=True, width=signature["width"],
                               levels=signature["levels"], processor_size=signature["processor_size"],
-                              full_domain=full_domain).to(args.device).eval()
+                              full_domain=full_domain,
+                              odd_gated=signature["architecture"] == ODD_GATED_ARCHITECTURE).to(args.device).eval()
     steps = checkpoint.get("cursor", {}).get("completed_steps", checkpoint.get("step", 0))
     if int(checkpoint["epoch"]) <= 0 and int(steps) <= 0:
         raise ValueError("Initialized weights cannot be admitted as a trained solver")

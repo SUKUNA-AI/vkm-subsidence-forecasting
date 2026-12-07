@@ -29,6 +29,8 @@ from pse_elastic_fixture import DT_S, make_elastic_case
 from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, frontier_scores, summarize_development
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
+from scripts.amhf_p12.optimizer import build_optimizer
+from scripts.amhf_p12.sampling import REVISION as STRATIFIED_POLICY, stratified_epoch
 
 from vkm_world.representations.world0.global_mechanics import GlobalAction
 from vkm_world.representations.world0.pse_decoder import ResidentPrecisionError
@@ -46,7 +48,8 @@ SHAPES = ((2, 2, 2), (3, 2, 2), (3, 3, 2), (3, 3, 3), (4, 3, 3), (4, 4, 3))
 CONTRASTS = (1., 3., 12., 50., 200., 1000., 5000., 50000.)
 AMPLITUDES = (1e-10, 1e-7, 1e-4, .01, 1., 10., 100., 1000.)
 METRICS = ("residual", "weighted_residual", "motion", "energy", "surface", "ports", "protected")
-EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16", "resident-bf16-static")
+EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16", "resident-bf16-static",
+                      "resident-fp32-hp", "resident-bf16-static-hp")
 
 
 def digest(path):
@@ -103,7 +106,9 @@ def register(scale, *, independent_round=0, architecture="v3"):
                                   contrast=CONTRASTS[(i + 2 * family_index + role_index) % len(CONTRASTS)],
                                   seed=seed, samples=list(range(seed + 1, seed + 1 + counts[-1]))))
         split[role] = group
-    if architecture == "v4":
+    if architecture == "v5":
+        model = {**MODEL, "full_domain": True, "odd_gated": True}
+    elif architecture == "v4":
         model = {**MODEL, "full_domain": True}
     elif architecture == "v2":
         model = {"width": MODEL["width"], "levels": MODEL["levels"], "processor_size": MODEL["processor_size"],
@@ -578,7 +583,8 @@ def _manufactured_family(source, plan):
         xyz=xyz, U=u, Q=q, dt_s=plan["dt_s"], task_count=len(source["samples"]),
         protected=decoder.protected, goals=goals, sample=sample,
         capability=classify(decoder.matrix, cholesky=witness, dt_s=plan["dt_s"]),
-        carrier_id=source["carrier"], manufactured=True, history_mask=fixture.coordinate_rates > 0.)
+        carrier_id=source["carrier"], manufactured=True, history_mask=fixture.coordinate_rates > 0.,
+        sample_class=lambda _: "manufactured")
 
 
 def _native_families(path, split):
@@ -606,6 +612,11 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
                 raise ValueError(f"The full-domain bank declares no {name} family")
             if not exact:
                 exact = [_manufactured_family(source, plan) for source in plan["sources"][name]]
+            elif name == "train" and getattr(args, "manufactured_train_groups", 0):
+                requested = args.manufactured_train_groups
+                if requested > len(plan["sources"][name]):
+                    raise ValueError("The fixed plan does not contain the requested manufactured groups")
+                exact += [_manufactured_family(source, plan) for source in plan["sources"][name][:requested]]
             groups[name] = [
                 NativeSparseBatch(family, model, device, plan, cache, partition_size=(
                     min(args.partition_size, max(1, family.matrix.shape[0] // 8))
@@ -711,9 +722,25 @@ def train(args, plan, model, device):
     bank_sha = check_bank(args)
     full_dev = getattr(args, "selection_policy", None) == FULL_DEV_POLICY
     execution_policy = getattr(args, "execution_policy", "reference")
+    optimizer_route = getattr(args, "optimizer_route", None)
+    sampler_policy = getattr(args, "sampler_policy", None)
+    burst_updates = getattr(args, "burst_updates", 64)
+    manufactured = getattr(args, "manufactured_train_groups", 0)
+    warmup_steps = getattr(args, "warmup_steps", 0)
+    unroll_steps = getattr(args, "unroll_steps", 0)
+    mechanical_prefetch = getattr(args, "prefetch_policy", None) == "mechanical"
+    odd_gated = getattr(model, "odd_gated", False)
+    hp = execution_policy.endswith("-hp")
     optimized = execution_policy != "reference"
     if optimized and not full_dev:
         raise ValueError("Resident precision policies require the whole-domain native curriculum")
+    if (sampler_policy or warmup_steps or optimizer_route or unroll_steps or mechanical_prefetch or odd_gated
+            or manufactured) and not full_dev:
+        raise ValueError("HP optimization routes require full-bank selection and an exact incumbent")
+    if (unroll_steps or mechanical_prefetch) and not hp:
+        raise ValueError("Mechanical prefetch and residual unroll require an explicit HP policy")
+    if warmup_steps < 0 or warmup_steps and (not args.schedule_steps or warmup_steps >= args.schedule_steps):
+        raise ValueError("The fixed scheduler horizon must exceed a nonnegative warmup")
     if execution_policy.startswith("resident-bf16") and (
         device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
     ):
@@ -738,11 +765,19 @@ def train(args, plan, model, device):
     data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
     if full_dev and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
         raise ValueError("P12 selection must use the exact B08 development family")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4,
-                                  **({"fused": True} if optimized and device.type == "cuda" else {}))
+    fused = optimized and device.type == "cuda"
+    if optimizer_route:
+        optimizer, optimizer_manifest = build_optimizer(model, optimizer_route, lr=args.learning_rate,
+                                                        weight_decay=1e-4, fused=fused)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4,
+                                      **({"fused": True} if fused else {}))
+        optimizer_manifest = None
     if full_dev:
         def fixed_cosine(step):
-            fraction = min(step / args.schedule_steps, 1.)
+            if warmup_steps and step < warmup_steps:
+                return (step + 1) / warmup_steps
+            fraction = min((step - warmup_steps) / (args.schedule_steps - warmup_steps), 1.)
             return .5 * (1. + cos(pi * fraction))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, fixed_cosine)
@@ -769,6 +804,19 @@ def train(args, plan, model, device):
                           pareto_policy="typical_stability_mechanics_v1")
     if getattr(args, "native_library", None) is not None:
         run_config["native_library_sha256"] = args.native_library_sha256
+    if sampler_policy:
+        run_config.update(sampler_revision=STRATIFIED_POLICY, burst_updates=burst_updates)
+    if manufactured:
+        run_config["manufactured_train_groups"] = manufactured
+    if warmup_steps:
+        run_config.update(warmup_steps=warmup_steps, scheduler_revision="linear_warmup_cosine_fixed")
+    if optimizer_manifest is not None:
+        run_config.update(optimizer_revision=optimizer_route, optimizer=optimizer_manifest)
+    if mechanical_prefetch:
+        run_config["batch_ingress"] = "bounded_mechanical_prefetch"
+    if unroll_steps:
+        run_config.update(unroll_steps=unroll_steps,
+                          objective_revision="GUARDED_TRUE_RESIDUAL_DETACHED_UNROLL")
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -780,15 +828,37 @@ def train(args, plan, model, device):
     completed_epoch = 0
     sizes = [group.n for group in data["train"]]
     native_strata = [] if full_dev else None
+    task_classes = eligible_indices = None
+    if sampler_policy:
+        task_classes, eligible_indices = [], []
+        for batch in data["train"]:
+            family = batch.family
+            typed = bool(getattr(batch, "explicit_stages", ()))
+            indices = list(range(family.record["parent_tasks"] if typed else 0, batch.n))
+            classes = []
+            for index in indices:
+                # The exact teacher parent is already represented by its
+                # protected-stage companion. Count that companion by load type.
+                logical = (family.sample_parent_index(index)
+                           if typed and family.sample_solver_stage(index) == "protected" else index)
+                classes.append(family.sample_class(logical))
+            eligible_indices.append(indices)
+            task_classes.append(classes)
     if full_dev:
         for batch in data["train"]:
-            original = batch.family.record.get("original_tasks", batch.n)
-            n_predictor = 0 if batch.family.predictor_u is None else len(batch.family.predictor_u)
+            original = getattr(batch.family, "record", {}).get("original_tasks", batch.n)
+            predictor = getattr(batch.family, "predictor_u", None)
+            n_predictor = 0 if predictor is None else len(predictor)
             native_strata.append((original, n_predictor) if original < batch.n else None)
 
     def cursor_at(epoch, steps):
-        order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation,
-                                        native_strata=native_strata)
+        if task_classes is None:
+            order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation,
+                                            native_strata=native_strata)
+        else:
+            order, sampler = stratified_epoch(task_classes, plan["seed"], epoch, args.batch_size,
+                                              args.accumulation, burst_updates=burst_updates,
+                                              eligible_indices=eligible_indices)
         return dict(epoch=epoch, next_update=0, completed_steps=steps, loss_sum=0., loss_count=0,
                     sampler_order=order, sampler_state=sampler)
 
@@ -807,12 +877,12 @@ def train(args, plan, model, device):
                               or args.validate_every):
             raise ValueError("Legacy epoch checkpoints can only continue the original dense training configuration")
         model.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
         if not legacy_resume and checkpoint["run_config"] != run_config:
             if full_dev:
                 raise ValueError("Full development resume must retain the exact plan, bank, policy and scheduler")
             best, selection_migration = migrate_selection_metric(checkpoint, run_config, digest(args.resume))
+        optimizer.load_state_dict(checkpoint["optimizer"])
         if legacy_resume:
             report = json.loads(result_path.read_bytes())
             if not report["epochs"] or report["epochs"][-1]["epoch"] != completed_epoch:
@@ -882,9 +952,24 @@ def train(args, plan, model, device):
                         raise ValueError("The initial checkpoint changed during incumbent registration")
                     source = copied
                 pinned = torch.load(source, map_location="cpu", weights_only=True)
-                if pinned["signature"] != model.signature or pinned["schema"] != model.schema.manifest():
+                if pinned["signature"] == model.signature and pinned["schema"] == model.schema.manifest():
+                    model.load_state_dict(pinned["model"])
+                elif odd_gated:
+                    reference_options = {key: value for key, value in plan["model"].items() if key != "odd_gated"}
+                    reference_model = UnifiedPhysicsPSE(**reference_options)
+                    if pinned["signature"] != reference_model.signature or pinned["schema"] != model.schema.manifest():
+                        raise ValueError("Warm migration requires the exact v4 physical incumbent")
+                    reference_model.load_state_dict(pinned["model"])
+                    approved = ("fields.", "network.", "kernels.", "coarse_residual.", "edge_port.")
+                    transferable = {key: value for key, value in pinned["model"].items() if key.startswith(approved)}
+                    missing, unexpected = model.load_state_dict(transferable, strict=False)
+                    if unexpected or not transferable:
+                        raise ValueError("Unexpected warm architecture parameter mapping")
+                    report["architecture_migration"] = dict(
+                        kind="warm_initialization", from_signature=reference_model.signature,
+                        installed=sorted(transferable), initialized=sorted(missing))
+                else:
                     raise ValueError("Starting weights differ from the requested physical structure")
-                model.load_state_dict(pinned["model"])
                 if full_dev:
                     report["incumbent"] = dict(checkpoint=incumbent_path.name, checkpoint_sha256=initial_sha,
                                                source_optimizer_step=pinned["cursor"]["completed_steps"],
@@ -999,17 +1084,39 @@ def train(args, plan, model, device):
         put(result_path, report)
     if committed_progress is None:
         committed_progress = snapshot_progress()
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-stage") if optimized else None
+    pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-stage")
+            if optimized and not mechanical_prefetch else None)
+    pipeline = None
+    if mechanical_prefetch:
+        from scripts.amhf_p12.sparse_train import NativeBatchPipeline
+        pipeline = NativeBatchPipeline(device)
     pending = None
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             if full_dev:
-                report["initial"] = evaluate_full_development(data["dev"], model, args.batch_size)
+                if "architecture_migration" in report:
+                    reference_options = {key: value for key, value in plan["model"].items() if key != "odd_gated"}
+                    old_model = UnifiedPhysicsPSE(**reference_options).to(device)
+                    old_model.load_state_dict(torch.load(incumbent_path, map_location="cpu", weights_only=True)["model"])
+                    reference_batches = build_groups({**plan, "model": reference_options}, old_model, device,
+                                                     ("dev",), native_sources, args=args)
+                    report["initial"] = evaluate_full_development(reference_batches["dev"], old_model, args.batch_size)
+                    del old_model, reference_batches
+                else:
+                    report["initial"] = evaluate_full_development(data["dev"], model, args.batch_size)
                 report["incumbent"]["development"] = report["initial"]
                 put(staged_incumbent_receipt, dict(status="FROZEN_P12_INCUMBENT", policy=FULL_DEV_POLICY,
                     bank_sha256=bank_sha, plan_sha256=plan_hash, **report["incumbent"]))
                 report["incumbent"]["receipt_sha256"] = digest(staged_incumbent_receipt)
-                stage_selection()
+                if "architecture_migration" in report:
+                    original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
+                    write_checkpoint(staged_path, dict(
+                        schema=original["schema"], signature=original["signature"], model=original["model"],
+                        epoch=0, cursor={"completed_steps": 0}, plan_sha256=plan_hash, run_config=run_config,
+                        report={"incumbent": report["incumbent"], "selection_origin": "immutable_v4_incumbent"}))
+                    report.update(selected_checkpoint_sha256=digest(staged_path), selected_optimizer_step=0)
+                else:
+                    stage_selection()
             else:
                 report["initial"], _, _ = evaluate(data["dev"], model, args.batch_size,
                                                     per_operator=args.eval_per_operator)
@@ -1039,32 +1146,48 @@ def train(args, plan, model, device):
                         return
                     sample_ids = torch.as_tensor(ids, device="cpu" if optimized else device)
                     staged = None
-                    if pool is not None:
-                        if pending is not None:
-                            staged = pending.result()
+                    if pool is not None or pipeline is not None:
+                        batch = data["train"][group]
+                        current = pending
+                        if pipeline is not None and current is None:
+                            current = pipeline.submit(batch, ids, epoch=cursor["epoch"])
                         if micro + 1 < len(update):
                             next_group, next_ids = update[micro + 1]
                         elif cursor["next_update"] + 1 < len(order):
                             next_group, next_ids = order[cursor["next_update"] + 1][0]
                         else:
                             next_group, next_ids = None, None
-                        pending = None if next_group is None else pool.submit(data["train"][next_group].host_rows, next_ids)
+                        if next_group is None:
+                            pending = None
+                        elif pipeline is not None:
+                            pending = pipeline.submit(data["train"][next_group], next_ids, epoch=cursor["epoch"])
+                        else:
+                            pending = pool.submit(data["train"][next_group].host_rows, next_ids)
+                        if pipeline is None and current is not None:
+                            staged = current.result()
                     if full_dev:
                         batch = data["train"][group]
                         task_kinds.extend(dict(family=batch.scope["carrier"], index=index,
                                                kind=batch.family.sample_class(index)) for index in ids)
-                    with torch.profiler.record_function("AMHF.prepare_forward_objective"):
-                        loss = data["train"][group].loss(model, sample_ids,
-                            **({"epoch": cursor["epoch"]} if full_dev else {}),
-                            **({"host_rows": staged} if optimized else {}))
-                    with torch.profiler.record_function("AMHF.backward"):
-                        (loss / len(update)).backward()
+                    with ExitStack() as batch_resources:
+                        batch_options = {"epoch": cursor["epoch"]} if full_dev else {}
+                        if unroll_steps:
+                            batch_options["unroll_steps"] = unroll_steps
+                        if pipeline is not None:
+                            batch_options["device_rows"] = batch_resources.enter_context(pipeline.consume(current))
+                        elif optimized:
+                            batch_options["host_rows"] = staged
+                        with torch.profiler.record_function("AMHF.prepare_forward_objective"):
+                            loss = data["train"][group].loss(model, sample_ids, **batch_options)
+                        with torch.profiler.record_function("AMHF.backward"):
+                            (loss / len(update)).backward()
                     losses.append(loss.detach())
                 losses = torch.stack(losses).tolist()
                 if not all(np.isfinite(losses)):
                     raise NonfiniteTraining("Physical loss became nonfinite")
                 if plan["model"].get("full_domain"):
-                    gradient_norm = clip_fp64_gradients(model)
+                    gradient_norm = clip_fp64_gradients(model,
+                        max_norm=optimizer_manifest["clip_norm"] if optimizer_manifest else 1.)
                 else:
                     gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.).item()
                     if not np.isfinite(gradient_norm):
@@ -1093,6 +1216,9 @@ def train(args, plan, model, device):
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
                                   "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm,
                                   "learning_rate": scheduler.get_last_lr()[0],
+                                  **({"prefetch": {"transfer_bytes": pipeline.transferred_bytes,
+                                                    "device_slot_reuses": pipeline.reused_device_slots}}
+                                     if pipeline is not None else {}),
                                   **({"tasks": task_kinds, "seconds": monotonic()-update_start} if full_dev else {})}),
                       flush=True)
             if stop_requested():
@@ -1126,6 +1252,8 @@ def train(args, plan, model, device):
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+        if pipeline is not None:
+            pipeline.close()
 
 
 def assess(args, plan, model, device):
@@ -1133,6 +1261,12 @@ def assess(args, plan, model, device):
     args.output.mkdir(parents=True, exist_ok=False)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=True)
     train_report = json.loads(args.training_receipt.read_bytes())
+    if checkpoint.get("report", {}).get("selection_origin") == "immutable_v4_incumbent" and model.odd_gated:
+        from scripts.amhf_p12.native_readiness import verify_incumbent_wrapper
+
+        verify_incumbent_wrapper(args.checkpoint, checkpoint, args.bank_sha256)
+        plan = {**plan, "model": {key: value for key, value in plan["model"].items() if key != "odd_gated"}}
+        model = UnifiedPhysicsPSE(**plan["model"]).to(device)
     if (checkpoint["signature"] != model.signature or checkpoint["schema"] != model.schema.manifest() or
             checkpoint["plan_sha256"] != digest(args.plan) or
             digest(args.checkpoint) != train_report.get("selected_checkpoint_sha256")):
@@ -1181,7 +1315,7 @@ def cli():
     register_args.add_argument("plan", type=Path)
     register_args.add_argument("--scale", choices=("smoke", "development", "full"), default="full")
     register_args.add_argument("--independent-round", type=int, choices=(0, 1, 2), default=0)
-    register_args.add_argument("--architecture", choices=("v2", "v3", "v4"), default="v3")
+    register_args.add_argument("--architecture", choices=("v2", "v3", "v4", "v5"), default="v3")
     for action in ("train", "assess"):
         command = commands.add_parser(action)
         command.add_argument("plan", type=Path)
@@ -1210,6 +1344,14 @@ def cli():
     commands.choices["train"].add_argument("--max-steps", type=int)
     commands.choices["train"].add_argument("--checkpoint-every", type=int, default=1)
     commands.choices["train"].add_argument("--schedule-steps", type=int, help="Fixed cosine schedule horizon")
+    commands.choices["train"].add_argument("--warmup-steps", type=int, default=0)
+    commands.choices["train"].add_argument("--optimizer-route",
+        choices=("adamw-reference", "adamw-tuned", "muon-adamw", "soap-adamw"))
+    commands.choices["train"].add_argument("--sampler-policy", choices=(STRATIFIED_POLICY,))
+    commands.choices["train"].add_argument("--burst-updates", type=int, default=64)
+    commands.choices["train"].add_argument("--manufactured-train-groups", type=int, choices=range(5), default=0)
+    commands.choices["train"].add_argument("--prefetch-policy", choices=("mechanical",))
+    commands.choices["train"].add_argument("--unroll-steps", type=int, default=0, choices=(0, 1, 2))
     commands.choices["train"].add_argument("--skip-initial-evaluation", action="store_true")
     commands.choices["train"].add_argument("--validate-every", type=int, help="Freeze dev candidates every N steps")
     commands.choices["assess"].add_argument("--checkpoint", type=Path, required=True)
