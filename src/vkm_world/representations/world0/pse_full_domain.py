@@ -50,6 +50,50 @@ def _graph(blocks, positions, dt_history, levels):
 
 
 @dataclass(frozen=True)
+class NativeMaterialContext:
+    """Source-bound material values in the original constrained native row order.
+
+    An inactive row is known only when history_known is true. NaN records
+    an unavailable physical scalar without introducing a nominal material.
+    """
+
+    history_active: np.ndarray
+    history_known: np.ndarray
+    shear_modulus_pa: np.ndarray
+    maxwell_rate_s: np.ndarray
+
+    def __post_init__(self):
+        active = np.asarray(self.history_active)
+        known = np.asarray(self.history_known)
+        if (active.ndim != 1 or active.dtype != np.bool_ or known.shape != active.shape
+                or known.dtype != np.bool_ or np.any(active & ~known)):
+            raise ValueError("Native history needs consistent Boolean active and known masks")
+        object.__setattr__(self, "history_active", readonly(active))
+        object.__setattr__(self, "history_known", readonly(known))
+        for field in ("shear_modulus_pa", "maxwell_rate_s"):
+            raw = np.asarray(getattr(self, field))
+            if raw.shape != active.shape or raw.dtype.kind not in "iuf":
+                raise ValueError(f"{field} needs a real scalar for each native row")
+            value = raw.astype(np.float64, copy=False)
+            present = np.isfinite(value)
+            if np.isinf(value).any() or np.any(value[present] <= 0.):
+                raise ValueError(f"{field} needs positive SI values or NaN for unavailable rows")
+            if field == "maxwell_rate_s" and np.any(present & ~active):
+                raise ValueError("Maxwell rates require an active native history row")
+            object.__setattr__(self, field, readonly(value))
+
+
+def _homogeneous_block_values(values, member, ptr):
+    """Expose a scalar only when every participating row agrees and is available."""
+    starts = ptr[:-1]
+    has_member = np.logical_or.reduceat(member, starts)
+    all_known = np.logical_and.reduceat(~member | np.isfinite(values), starts)
+    lower = np.minimum.reduceat(np.where(member, values, np.inf), starts)
+    upper = np.maximum.reduceat(np.where(member, values, -np.inf), starts)
+    return SignedValues(lower, has_member & all_known & (lower == upper))
+
+
+@dataclass(frozen=True)
 class FullDomainCarrier:
     binding: PhysicalGraphBinding
     mechanics: PackedBlockMechanics
@@ -57,6 +101,7 @@ class FullDomainCarrier:
     raw_addresses: np.ndarray
     coordinate_scale: np.ndarray
     vertices: np.ndarray
+    material_context: NativeMaterialContext | None = None
 
     @property
     def schema(self):
@@ -73,21 +118,38 @@ class FullDomainCarrier:
         n = len(self.permuted_rows)
         displacement = finite_vector(displacement_m, n, "Current native displacement in metres")
         memory = SignedValues.unknown(n)
-        if memory_m is not None:
-            values = finite_vector(memory_m, n, "Current native Maxwell coefficients in metres")
-            memory = SignedValues(values[self.permuted_rows], np.ones(n, dtype=bool))
+        context = self.material_context
+        order = self.permuted_rows
+        present = np.ones(n, dtype=bool) if context is None else context.history_active[order]
+        absent = {}
         unknown = SignedValues.unknown(len(layout.kernel_ids))
+        shear = rate = unknown
+        if context is not None:
+            known = context.history_known[order]
+            inactive = known & ~present
+            no_history = np.logical_and.reduceat(inactive, layout.d_ptr[:-1])
+            absent = dict(local_Q=inactive, memory_trace=inactive, maxwell_rate=no_history)
+            shear = _homogeneous_block_values(context.shear_modulus_pa[order],
+                                               np.ones(n, dtype=bool), layout.d_ptr)
+            rate = _homogeneous_block_values(context.maxwell_rate_s[order],
+                                              present | ~known, layout.d_ptr)
+        if memory_m is not None:
+            values = np.asarray(memory_m)
+            if values.shape != (n,) or values.dtype.kind not in "iuf":
+                raise ValueError("Current native Maxwell coefficients must use native row order")
+            memory = SignedValues(values[order], present)
         memory_trace = PortField(memory.values, memory.valid, "m")
         port = self.binding.ports.sample(displacement / self.coordinate_scale, dt_s=dt_s,
                                          fields={"memory_trace": memory_trace})
         return self.schema.frame(layout, port, dict(
-            local_U=SignedValues(displacement[self.permuted_rows], np.ones(n, dtype=bool)),
-            local_Q=memory, shear_modulus=unknown, maxwell_rate=unknown, plastic_strain=unknown, damage=unknown))
+            local_U=SignedValues(displacement[order], np.ones(n, dtype=bool)),
+            local_Q=memory, shear_modulus=shear, maxwell_rate=rate, plastic_strain=unknown, damage=unknown),
+            structural_absent=absent)
 
 
 def build_full_domain(matrix, raw_addresses, *, protected, coordinate_scale=None, xyz=None,
                       history_mask=None, partition_size=48, coarse_rank=2, overlap_limit=4, levels=2,
-                      carrier_id="full-native-tangent"):
+                      carrier_id="full-native-tangent", material_context=None):
     """Build opaque row ownership and exact work-dual traces, retaining every native row.
 
     A uses the original solver coordinates. If x_m = scale * x_solver, the
@@ -112,6 +174,13 @@ def build_full_domain(matrix, raw_addresses, *, protected, coordinate_scale=None
     if (coords.shape != (n, 3) or not np.isfinite(coords).all() or history.shape != (n,)
             or history.dtype != np.bool_):
         raise ValueError("Geometry and optional material history mask must use native row order")
+    if material_context is not None:
+        if (not isinstance(material_context, NativeMaterialContext)
+                or material_context.history_active.shape != (n,)):
+            raise ValueError("Material context must use the exact constrained native row order")
+        if history_mask is not None and not np.array_equal(history, material_context.history_active):
+            raise ValueError("Native graph history conflicts with the qualified material context")
+        history = material_context.history_active
     order, ptr = _partition_coordinates(a, partition_size, levels)
     ids = tuple(f"{carrier_id}:block:{int(address[i])}" for i in order[ptr[:-1]])
     layout = FiberLayout(ids, ptr, ptr)
@@ -133,4 +202,5 @@ def build_full_domain(matrix, raw_addresses, *, protected, coordinate_scale=None
     graph = _graph(blocks, centers, np.logical_or.reduceat(history[order], ptr[:-1]), levels)
     binding = PhysicalGraphBinding(graph, decoder, ports, effort_scale=np.sqrt(blocks.diagonal),
                                    coefficient_scale=np.full(n, 0.01))
-    return FullDomainCarrier(binding, blocks, readonly(order), readonly(address), readonly(scale), readonly(coords))
+    return FullDomainCarrier(binding, blocks, readonly(order), readonly(address), readonly(scale), readonly(coords),
+                             material_context)
