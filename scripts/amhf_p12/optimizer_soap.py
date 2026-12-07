@@ -49,36 +49,40 @@ class MatrixSOAP(torch.optim.Optimizer):
                     continue
                 if grad.is_sparse:
                     raise ValueError("SOAP requires dense matrix gradients")
-                grad = grad.float()
-                state = self.state[parameter]
-                left = grad @ grad.T
-                right = grad.T @ grad
-                if not state:
-                    # Observe the first gradient to initialize the basis. A
-                    # weight update always uses a basis fixed before its gradient.
-                    covariance_left = left.mul_(1. - covariance_beta)
-                    covariance_right = right.mul_(1. - covariance_beta)
-                    state.update(step=0, mean=torch.zeros_like(grad), variance=torch.zeros_like(grad),
-                                 left=covariance_left, right=covariance_right,
-                                 q_left=self._basis(covariance_left), q_right=self._basis(covariance_right))
-                    continue
-                q_left, q_right = state["q_left"], state["q_right"]
-                mean, variance = state["mean"], state["variance"]
-                state["step"] += 1
-                count = state["step"]
-                mean.lerp_(grad, 1. - beta1)
-                rotated = q_left.T @ grad @ q_right
-                variance.mul_(beta2).addcmul_(rotated, rotated, value=1. - beta2)
-                rotated_mean = (q_left.T @ mean @ q_right) / (1. - beta1 ** count)
-                scale = (variance / (1. - beta2 ** count)).sqrt().add_(group["eps"])
-                direction = q_left @ (rotated_mean / scale) @ q_right.T
-                lr = group["lr"]
-                parameter.mul_(1. - lr * group["weight_decay"]).add_(direction, alpha=-lr)
-                state["left"].lerp_(left, 1. - covariance_beta)
-                state["right"].lerp_(right, 1. - covariance_beta)
-                if count % group["refresh"] == 0:
-                    q_left, rows = self._rotate(state["left"], q_left)
-                    q_right, columns = self._rotate(state["right"], q_right)
-                    state.update(q_left=q_left, q_right=q_right,
-                                 variance=variance.index_select(0, rows).index_select(1, columns))
+                with torch.autocast(parameter.device.type, enabled=False):
+                    self._update(parameter, grad, group, beta1, beta2, covariance_beta)
         return loss
+
+    def _update(self, parameter, grad, group, beta1, beta2, covariance_beta):
+        grad = grad.float()
+        state = self.state[parameter]
+        left = grad @ grad.T
+        right = grad.T @ grad
+        if not state:
+            # Observe the first gradient to initialize the basis. A
+            # weight update always uses a basis fixed before its gradient.
+            covariance_left = left.mul_(1. - covariance_beta)
+            covariance_right = right.mul_(1. - covariance_beta)
+            state.update(step=0, mean=torch.zeros_like(grad), variance=torch.zeros_like(grad),
+                         left=covariance_left, right=covariance_right,
+                         q_left=self._basis(covariance_left), q_right=self._basis(covariance_right))
+            return
+        q_left, q_right = state["q_left"], state["q_right"]
+        mean, variance = state["mean"], state["variance"]
+        state["step"] += 1
+        count = state["step"]
+        mean.lerp_(grad, 1. - beta1)
+        rotated = q_left.T @ grad @ q_right
+        variance.mul_(beta2).addcmul_(rotated, rotated, value=1. - beta2)
+        rotated_mean = (q_left.T @ mean @ q_right) / (1. - beta1 ** count)
+        scale = (variance / (1. - beta2 ** count)).sqrt().add_(group["eps"])
+        direction = q_left @ (rotated_mean / scale) @ q_right.T
+        lr = group["lr"]
+        parameter.mul_(1. - lr * group["weight_decay"]).add_(direction, alpha=-lr)
+        state["left"].lerp_(left, 1. - covariance_beta)
+        state["right"].lerp_(right, 1. - covariance_beta)
+        if count % group["refresh"] == 0:
+            q_left, rows = self._rotate(state["left"], q_left)
+            q_right, columns = self._rotate(state["right"], q_right)
+            state.update(q_left=q_left, q_right=q_right,
+                         variance=variance.index_select(0, rows).index_select(1, columns))

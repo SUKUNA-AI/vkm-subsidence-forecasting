@@ -95,8 +95,10 @@ def test_soap_two_sided_covariance_and_exact_second_update():
     g1 = torch.tensor([[1., 0., 0.], [0., 2., 0.]])
     g2 = torch.tensor([[0., 2., 3.], [3., 0., 0.]])
     parameter.grad = g1
-    optimizer.step()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        optimizer.step()
     state = optimizer.state[parameter]
+    assert all(value.dtype == torch.float32 for value in state.values() if isinstance(value, torch.Tensor))
     assert torch.equal(parameter, torch.ones_like(parameter))
     left, right = state["q_left"], state["q_right"]
     direction = left @ ((left.T @ g2 @ right).sign()) @ right.T
