@@ -721,6 +721,7 @@ def train(args, plan, model, device):
     if full_dev:
         selection_metric = FULL_DEV_POLICY
         run_config.update(selection_metric=selection_metric, native_curriculum=CURRICULUM,
+                          objective_revision="GUARDED_ORIGINAL_RESIDUAL_WITH_ROBUST_RAW_AUXILIARY",
                           scheduler_revision="fixed_cosine_clamped", sampler_revision="native_load_strata_v1")
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"

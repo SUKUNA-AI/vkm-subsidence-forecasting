@@ -151,8 +151,13 @@ class SparseObjective:
             protected=self._ratio(norm2(self.protected.transpose(residual)), rhs2 * self.protected_norm2),
         )
 
-    def loss(self, value, rhs, target):
+    def loss(self, value, rhs, target, *, robust_raw_residual=False):
         errors = self.errors(value, rhs, target, training=True)
+        if robust_raw_residual:
+            # The deployed safeguard treats these raw directions as proposals.
+            # Preserve a penalty on every true residual without letting one
+            # poorly scaled raw direction dominate the optimizer update.
+            errors["residual"] = errors["residual"].log1p()
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
 
@@ -388,7 +393,7 @@ class NativeSparseBatch:
         correction_target = target - base
         # Train both deployed directions and calibrated raw action. A zero
         # nonnegative step remains learnable through the raw objective.
-        return .5 * (physics.loss(fine + coarse, residual, correction_target)
+        return .5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
                      + physics.loss(trial, residual, correction_target))
 
     @torch.no_grad()
