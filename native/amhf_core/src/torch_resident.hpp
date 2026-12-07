@@ -7,6 +7,8 @@
 namespace amhf {
 
 void resident_fp64(const at::Tensor& tensor, const at::Tensor& anchor);
+void check_residual(const at::Tensor& residual, const at::Tensor& order,
+                    const at::Tensor& lift, const at::Tensor& inverse_root);
 void check_be(const at::Tensor& old, const at::Tensor& drive, const at::Tensor& ratios);
 
 void check_affine(const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial);
@@ -22,6 +24,8 @@ std::tuple<at::Tensor, at::Tensor> affine_resident_cuda(
 #ifdef AMHF_NATIVE_HAS_CUDA
 void record_resident_inputs(const c10::Device& device, std::initializer_list<at::Tensor> inputs);
 at::Tensor be_resident_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> prepare_residual_cuda(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&);
 at::Tensor work_resident_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                               const at::Tensor&, const at::Tensor&, const at::Tensor&);
 #endif

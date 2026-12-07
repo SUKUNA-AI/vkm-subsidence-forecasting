@@ -21,6 +21,7 @@
 #include <torch/library.h>
 
 #include <cmath>
+#include <algorithm>
 #include <limits>
 #include <optional>
 
@@ -31,6 +32,25 @@ void resident_fp64(const at::Tensor& tensor, const at::Tensor& anchor) {
                 "AMHF resident operands require contiguous strided storage");
     TORCH_CHECK(tensor.device() == anchor.device(), "AMHF resident operands require the same device");
     TORCH_CHECK(tensor.scalar_type() == at::kDouble, "AMHF resident operands require FP64");
+}
+
+void check_residual(const at::Tensor& residual, const at::Tensor& order,
+                    const at::Tensor& lift, const at::Tensor& inverse_root) {
+    resident_fp64(residual, residual);
+    resident_fp64(lift, residual);
+    resident_fp64(inverse_root, residual);
+    TORCH_CHECK(order.layout() == at::kStrided && order.is_contiguous()
+                && order.device() == residual.device() && order.scalar_type() == at::kLong,
+                "AMHF residual addresses require same-device contiguous int64");
+    TORCH_CHECK(residual.dim() == 2 && residual.size(1) > 0
+                && order.dim() == 1 && order.numel() > 0 && lift.sizes() == order.sizes()
+                && inverse_root.sizes() == order.sizes(),
+                "AMHF residual preparation needs [batch, native rows] and one work-dual map per canonical row");
+    TORCH_CHECK(order.numel() <= std::numeric_limits<std::int32_t>::max()
+                && residual.size(0) <= std::numeric_limits<std::int32_t>::max(),
+                "AMHF residual preparation exceeds signed int32 batch or canonical row domain");
+    TORCH_CHECK(!lift.requires_grad() && !inverse_root.requires_grad(),
+                "AMHF lift and physical whitening are immutable");
 }
 
 void check_be(const at::Tensor& old, const at::Tensor& drive, const at::Tensor& ratios) {
@@ -73,6 +93,72 @@ void check_work(const at::Tensor& elastic, const at::Tensor& stiffness, const at
 }
 
 namespace {
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> prepare_residual_cpu(
+        const at::Tensor& residual, const at::Tensor& order,
+        const at::Tensor& lift, const at::Tensor& inverse_root) {
+    check_residual(residual, order, lift, inverse_root);
+    const auto rows = residual.size(0);
+    const auto cols = residual.size(1);
+    const auto width = order.numel();
+    auto direction = at::empty({rows, width}, residual.options());
+    auto amplitude = at::empty({rows}, residual.options());
+    auto valid = at::empty({rows}, residual.options().dtype(at::kBool));
+    const auto* rhs = residual.const_data_ptr<double>();
+    const auto* p = order.const_data_ptr<std::int64_t>();
+    const auto* l = lift.const_data_ptr<double>();
+    const auto* d = inverse_root.const_data_ptr<double>();
+    auto* out = direction.mutable_data_ptr<double>();
+    auto* norm = amplitude.mutable_data_ptr<double>();
+    auto* accepted = valid.mutable_data_ptr<bool>();
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    at::parallel_for(0, rows, 1, [&](std::int64_t begin, std::int64_t end) {
+        for (auto row = begin; row < end; ++row) {
+            double peak = 0.;
+            bool good = true;
+            auto* values = out + row * width;
+            for (std::int64_t col = 0; col < width; ++col) {
+                if (p[col] < 0 || p[col] >= cols || !std::isfinite(l[col]) || l[col] == 0.
+                        || !std::isfinite(d[col]) || d[col] <= 0.) {
+                    good = false;
+                    break;
+                }
+                const auto source = rhs[row * cols + p[col]];
+                const auto covector = source * l[col];
+                const auto whitened = covector * d[col];
+                if (!std::isfinite(whitened) || (source != 0. && covector == 0.)
+                        || (covector != 0. && whitened == 0.)) {
+                    good = false;
+                    break;
+                }
+                values[col] = whitened;
+                peak = std::max(peak, std::abs(whitened));
+            }
+            double magnitude = 0.;
+            if (good && peak > 0.) {
+                double squared = 0.;
+                for (std::int64_t col = 0; col < width; ++col) {
+                    const double scaled = values[col] / peak;
+                    squared += scaled * scaled;
+                }
+                const double scaled_norm = std::sqrt(squared);
+                magnitude = peak * scaled_norm;
+                good = std::isfinite(magnitude);
+                for (std::int64_t col = 0; col < width; ++col) {
+                    const double unit = (values[col] / peak) / scaled_norm;
+                    good = good && (values[col] == 0. || unit != 0.);
+                    values[col] = unit;
+                }
+            }
+            if (!good) {
+                std::fill_n(values, width, nan);
+            }
+            norm[row] = good ? magnitude : nan;
+            accepted[row] = good;
+        }
+    });
+    return {direction, amplitude, valid};
+}
 
 std::tuple<at::Tensor, at::Tensor> affine_resident_cpu(
         const at::Tensor& a, const at::Tensor& b, const at::Tensor& initial) {
@@ -222,6 +308,8 @@ TORCH_LIBRARY(amhf_native, m) {
     m.def("schur_affine(Tensor lower, Tensor coupling, Tensor retained, Tensor interior_rhs, "
           "Tensor port_rhs) -> (Tensor, Tensor)");
     m.def("affine_prefix(Tensor a, Tensor b, Tensor initial) -> (Tensor, Tensor)");
+    m.def("prepare_residual(Tensor residual, Tensor order, Tensor lift, Tensor inverse_root)"
+          " -> (Tensor, Tensor, Tensor)");
 #ifdef AMHF_NATIVE_HAS_CUTE
     m.def("cute_port_apply(Tensor matrix, Tensor displacement, Tensor affine) -> Tensor");
 #endif
@@ -233,6 +321,7 @@ TORCH_LIBRARY_IMPL(amhf_native, CPU, m) {
     m.impl("maxwell_work", work_resident_cpu);
     m.impl("schur_affine", schur_affine);
     m.impl("affine_prefix", affine_resident_cpu);
+    m.impl("prepare_residual", prepare_residual_cpu);
 }
 
 #ifdef AMHF_NATIVE_HAS_CUDA
@@ -241,6 +330,7 @@ TORCH_LIBRARY_IMPL(amhf_native, CUDA, m) {
     m.impl("be_trial", be_resident_cuda);
     m.impl("maxwell_work", work_resident_cuda);
     m.impl("schur_affine", schur_affine);
+    m.impl("prepare_residual", prepare_residual_cuda);
 #ifdef AMHF_NATIVE_HAS_CUB_SCAN
     m.impl("affine_prefix", affine_resident_cuda);
 #endif
