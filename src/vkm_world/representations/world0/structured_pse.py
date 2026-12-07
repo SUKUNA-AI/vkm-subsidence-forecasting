@@ -653,8 +653,22 @@ class UnifiedPhysicsPSE(nn.Module):
             nn.init.uniform_(self.decode[-1].weight, -1e-3, 1e-3)
             nn.init.zeros_(self.decode[-1].bias)
 
-    def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False):
+    def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False, neural_precision=None):
         """Predict canonical coefficients. Optionally unpack the two full-domain heads in one graph pass."""
+        if neural_precision is None:
+            return self._forward(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+        self._validate_precision(neural_precision)
+        with torch.autocast(device_type=carrier.device.type, dtype=torch.bfloat16, enabled=neural_precision == "bf16"):
+            return self._forward(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
+                                 static_bf16=neural_precision == "bf16-static")
+
+    def _validate_precision(self, precision):
+        if precision not in ("fp32", "bf16", "bf16-static"):
+            raise ValueError("Neural proposal precision must be fp32 or bf16 or bf16-static")
+        if precision == "bf16-static" and not self.schema.residual_conditioned:
+            raise ValueError("Static BF16 requires a residual-conditioned signed graph")
+
+    def _forward(self, carrier, prepared, *, ablate_overlap, separate_overlap, static_bf16=False):
         if carrier.schema != self.schema or len(carrier.view.mesh_ids) != self.signature["levels"]:
             raise ValueError("Resident graph schema differs from the frozen model")
         if carrier.two_level != self.full_domain:
@@ -679,7 +693,7 @@ class UnifiedPhysicsPSE(nn.Module):
                 context = torch.cat((context, context), dim=0)
             both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
                                      ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
-                                     share_signed_context=share)
+                                     share_signed_context=share, static_bf16=static_bf16)
             if separate_overlap:
                 modes = []
                 for mode in both:
@@ -696,7 +710,7 @@ class UnifiedPhysicsPSE(nn.Module):
         return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
     def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False,
-                     share_signed_context=False):
+                     share_signed_context=False, static_bf16=False):
         view = carrier.view
         batch, width_d = effort.shape
         data, edges, ids = carrier.hierarchy(batch)
@@ -710,7 +724,14 @@ class UnifiedPhysicsPSE(nn.Module):
         latent = []
         for encode, rows, owner in zip(self.fields, fields, carrier._owners, strict=True):
             known_or_absent = (rows[:, :, 1] + rows[:, :, 3]) > 0.
-            latent.append(signed_context(pooled_rows(encode(rows), owner, known_or_absent, nodes)))
+            if static_bf16:
+                # The physical context is common to both signs; all subsequent
+                # pooling, residual conditioning and cancellation stay FP32.
+                with torch.autocast(device_type=effort.device.type, dtype=torch.bfloat16):
+                    encoded = encode(rows)
+            else:
+                encoded = encode(rows)
+            latent.append(signed_context(pooled_rows(encoded, owner, known_or_absent, nodes)))
         static = view.static_features[None].expand(batch, -1, -1)
         signed_block_action = _graph_spmm(carrier.action, effort.T).T
         residual_port = None
@@ -783,13 +804,12 @@ class UnifiedPhysicsPSE(nn.Module):
     def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None, time_step_s=None,
                 ablate_overlap=False, separate_overlap=False, neural_precision="fp32", resident_inference=None):
         """Return the guarded native trial, optionally with its independent fine and coarse directions."""
-        if neural_precision not in ("fp32", "bf16"):
-            raise ValueError("Neural proposal precision must be fp32 or bf16")
+        self._validate_precision(neural_precision)
         if resident_inference is None:
             resident_inference = self.full_domain and carrier.device.type == "cuda"
         elif type(resident_inference) is not bool:
             raise ValueError("Resident inference must select an explicit Boolean route")
-        if neural_precision == "bf16" and carrier.device.type == "cuda":
+        if neural_precision in ("bf16", "bf16-static") and carrier.device.type == "cuda":
             with torch.cuda.device(carrier.device):
                 if not torch.cuda.is_bf16_supported(including_emulation=False):
                     raise ValueError("BF16 neural proposal requires a BF16-capable CUDA device")
@@ -823,8 +843,8 @@ class UnifiedPhysicsPSE(nn.Module):
                 zero = np.zeros(decoder.lift.shape[1])
                 return decoder.components(r, (zero, zero) if separate_overlap else zero, global_seed=seed,
                                           separate_overlap=separate_overlap)
-        with torch.autocast(device_type=carrier.device.type, dtype=torch.bfloat16, enabled=neural_precision == "bf16"):
-            result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+        result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap,
+                      neural_precision=neural_precision)
         if separate_overlap:
             coefficients = torch.stack(result)[:, 0].to(device="cpu", dtype=torch.float64).numpy()
         else:

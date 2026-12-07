@@ -136,6 +136,48 @@ def test_graph_autocast_keeps_original_precision_boundaries(physical_domain):
         assert torch.isfinite(weight.grad).all() and torch.count_nonzero(weight.grad)
 
 
+def test_static_only_bf16_excludes_both_signed_paths_from_autocast(physical_domain):
+    pytest.importorskip("physicsnemo")
+    domain, capability = physical_domain
+    n = len(domain.permuted_rows)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(873)
+        model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).eval()
+    carrier = domain.resident(model, device="cpu", capability=capability)
+    coords = np.arange(n)
+    staged = carrier.stage_frame(domain.frame(np.cos(coords) * .001, None), time_step_s=20)
+    direction = torch.sin(torch.arange(n, dtype=torch.float64))
+    prepared = carrier.pack_device((staged,) * 3, torch.stack((direction, -direction, torch.zeros_like(direction))))
+    observations = []
+
+    def observe(name):
+        def hook(module, inputs, output):
+            observations.append((name, output.dtype, torch.is_autocast_enabled(output.device.type)))
+        return hook
+
+    modules = dict(static=model.fields[0], residual=model.residual_encoder, coarse=model.overlap_encoder,
+                   edges=model.edge_port, message=model.network, decode=model.decode)
+    hooks = [module.register_forward_hook(observe(name)) for name, module in modules.items()]
+    try:
+        # An ambient wide policy may be active in the trainer. The narrower
+        # explicit policy must still keep all residual-dependent paths in FP32.
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            modes = model(carrier, prepared, separate_overlap=True, neural_precision="bf16-static")
+    finally:
+        for hook in hooks:
+            hook.remove()
+    assert sorted(observations) == sorted(
+        (name, torch.bfloat16 if name == "static" else torch.float32, name == "static") for name in modules)
+    for mode in modes:
+        assert mode.dtype == torch.float64 and torch.isfinite(mode).all() and torch.count_nonzero(mode[0])
+        torch.testing.assert_close(mode[0], -mode[1], rtol=2e-6, atol=1e-10)
+        assert torch.count_nonzero(mode[2]) == 0
+    sum(mode.square().mean() for mode in modes).backward()
+    for weight in (model.fields[0][-1].weight, model.residual_encoder[0].weight, model.decode[-1].weight):
+        assert weight.grad.dtype == torch.float32 and torch.isfinite(weight.grad).all()
+        assert torch.count_nonzero(weight.grad)
+
+
 def test_native_proposal_uses_one_staged_parent_and_exact_decoder(physical_domain, monkeypatch):
     pytest.importorskip("physicsnemo")
     domain, capability = physical_domain
@@ -165,8 +207,10 @@ def test_native_proposal_uses_one_staged_parent_and_exact_decoder(physical_domai
     proposal = model.propose(carrier, raw, load, time_step_s=500, **options)
     np.testing.assert_allclose(proposal.value, expected.value, atol=1e-10, rtol=2e-6)
     mixed = model.propose(carrier, raw, -load, time_step_s=500, neural_precision="bf16", **options)
-    assert proposal.protected_defect < 1e-10 and mixed.protected_defect < 1e-10
+    narrow = model.propose(carrier, raw, load, time_step_s=500, neural_precision="bf16-static", **options)
+    assert max(proposal.protected_defect, mixed.protected_defect, narrow.protected_defect) < 1e-10
     assert np.isfinite(mixed.value).all() and np.count_nonzero(mixed.learned_complement)
+    assert np.isfinite(narrow.value).all() and np.count_nonzero(narrow.learned_complement)
     assert len(staged) == 1
     model.propose(carrier, raw, load, time_step_s=501, **options)
     another_parent = domain.frame(np.ones(n) * .001, None, dt_s=501)
