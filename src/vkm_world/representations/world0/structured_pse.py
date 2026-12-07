@@ -302,6 +302,7 @@ class ResidentPSECarrier:
         self._owners = None
         self._device_restriction = None
         self._native_residual = None
+        self._inference_frame = None
         self.two_level = blocks.two_level is not None
         if self.two_level:
             two_level = blocks.two_level
@@ -493,6 +494,16 @@ class ResidentPSECarrier:
         fields = tuple(batch(field) for field in zip(*(frame.fields for frame in frames), strict=True))
         temporal = batch(tuple(frame.temporal for frame in frames)) if self.schema.residual_conditioned else None
         return ResidentFrames(fields, effort, amplitude, self._frame_token, temporal, share_signed_context=True)
+
+    def pack_proposal(self, frame, complement_rhs, *, time_step_s):
+        """Reuse only the current physical parent's staged features between proposals."""
+        dt = self._time_steps(time_step_s, 1)[0]
+        cached = self._inference_frame
+        if cached is None or cached[0] is not frame or cached[1] != dt:
+            cached = (frame, dt, self.stage_frame(frame, time_step_s=dt))
+            self._inference_frame = cached
+        on_device = torch.as_tensor(complement_rhs, dtype=torch.float64, device=self.device)
+        return self.pack_device((cached[2],), on_device[None, :])
 
     def pack(self, frames, complement_rhs, *, time_step_s=None):
         frames = tuple(frames)
@@ -770,8 +781,18 @@ class UnifiedPhysicsPSE(nn.Module):
 
     @torch.no_grad()
     def propose(self, carrier, frame, residual, *, operator_sha256, global_action=None, time_step_s=None,
-                ablate_overlap=False, separate_overlap=False):
+                ablate_overlap=False, separate_overlap=False, neural_precision="fp32", resident_inference=None):
         """Return the guarded native trial, optionally with its independent fine and coarse directions."""
+        if neural_precision not in ("fp32", "bf16"):
+            raise ValueError("Neural proposal precision must be fp32 or bf16")
+        if resident_inference is None:
+            resident_inference = self.full_domain and carrier.device.type == "cuda"
+        elif type(resident_inference) is not bool:
+            raise ValueError("Resident inference must select an explicit Boolean route")
+        if neural_precision == "bf16" and carrier.device.type == "cuda":
+            with torch.cuda.device(carrier.device):
+                if not torch.cuda.is_bf16_supported(including_emulation=False):
+                    raise ValueError("BF16 neural proposal requires a BF16-capable CUDA device")
         decoder = carrier.binding.decoder
         if operator_sha256 != decoder.operator_sha256 or (global_action is not None
                 and global_action.operator_sha256 != operator_sha256):
@@ -788,14 +809,24 @@ class UnifiedPhysicsPSE(nn.Module):
             return decoder.components(r, (zero, zero) if separate_overlap else zero, separate_overlap=separate_overlap)
         seed = global_action(r, operator_sha256=operator_sha256) if global_action is not None else None
         _, r_c = carrier.blocks.complement_rhs(r, seed)
-        prepared = carrier.pack((frame,), r_c[None, :], time_step_s=time_step_s)
-        if self.schema.residual_scaled and prepared.residual_amplitude.item() == 0.:
+        if resident_inference and self.schema.residual_scaled and not np.any(r_c):
+            carrier.validate_frame(frame)
+            carrier._time_steps(time_step_s, 1)
             zero = np.zeros(decoder.lift.shape[1])
             return decoder.components(r, (zero, zero) if separate_overlap else zero, global_seed=seed,
                                       separate_overlap=separate_overlap)
-        result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
-        if separate_overlap:
-            coefficients = torch.stack(result)[:, 0].cpu().numpy()
+        if resident_inference:
+            prepared = carrier.pack_proposal(frame, r_c, time_step_s=time_step_s)
         else:
-            coefficients = result[0].cpu().double().numpy()
+            prepared = carrier.pack((frame,), r_c[None, :], time_step_s=time_step_s)
+            if self.schema.residual_scaled and prepared.residual_amplitude.item() == 0.:
+                zero = np.zeros(decoder.lift.shape[1])
+                return decoder.components(r, (zero, zero) if separate_overlap else zero, global_seed=seed,
+                                          separate_overlap=separate_overlap)
+        with torch.autocast(device_type=carrier.device.type, dtype=torch.bfloat16, enabled=neural_precision == "bf16"):
+            result = self(carrier, prepared, ablate_overlap=ablate_overlap, separate_overlap=separate_overlap)
+        if separate_overlap:
+            coefficients = torch.stack(result)[:, 0].to(device="cpu", dtype=torch.float64).numpy()
+        else:
+            coefficients = result[0].to(device="cpu", dtype=torch.float64).numpy()
         return decoder.components(r, coefficients, global_seed=seed, separate_overlap=separate_overlap)

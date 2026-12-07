@@ -134,3 +134,45 @@ def test_graph_autocast_keeps_original_precision_boundaries(physical_domain):
     for weight in (model.decode[-1].weight, model.overlap_decoder[-1].weight):
         assert weight.dtype == torch.float32 and weight.grad.dtype == torch.float32
         assert torch.isfinite(weight.grad).all() and torch.count_nonzero(weight.grad)
+
+
+def test_native_proposal_uses_one_staged_parent_and_exact_decoder(physical_domain, monkeypatch):
+    pytest.importorskip("physicsnemo")
+    domain, capability = physical_domain
+    n = len(domain.permuted_rows)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(174)
+        model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).eval()
+    carrier = domain.resident(model, device="cpu", capability=capability)
+    raw = domain.frame(np.zeros(n), None, dt_s=500)
+    load = np.cos(np.arange(n))
+    binding = dict(operator_sha256=capability.matrix_sha256, separate_overlap=True)
+    expected = model.propose(carrier, raw, load, time_step_s=500, **binding)
+
+    def forbid_reference(*args, **kwargs):
+        pytest.fail("Resident proposal reentered host residual packing")
+
+    monkeypatch.setattr(carrier, "pack", forbid_reference)
+    stage_frame = carrier.stage_frame
+    staged = []
+
+    def note_frame(frame, *, time_step_s):
+        staged.append((frame, time_step_s))
+        return stage_frame(frame, time_step_s=time_step_s)
+
+    monkeypatch.setattr(carrier, "stage_frame", note_frame)
+    options = dict(binding, resident_inference=True)
+    proposal = model.propose(carrier, raw, load, time_step_s=500, **options)
+    np.testing.assert_allclose(proposal.value, expected.value, atol=1e-10, rtol=2e-6)
+    mixed = model.propose(carrier, raw, -load, time_step_s=500, neural_precision="bf16", **options)
+    assert proposal.protected_defect < 1e-10 and mixed.protected_defect < 1e-10
+    assert np.isfinite(mixed.value).all() and np.count_nonzero(mixed.learned_complement)
+    assert len(staged) == 1
+    model.propose(carrier, raw, load, time_step_s=501, **options)
+    another_parent = domain.frame(np.ones(n) * .001, None, dt_s=501)
+    model.propose(carrier, another_parent, load, time_step_s=501, **options)
+    assert [time for _, time in staged] == [500, 501, 501]
+    zero = model.propose(carrier, raw, np.zeros(n), time_step_s=500, **options)
+    assert not np.count_nonzero(zero.value) and len(staged) == 3
+    with pytest.raises(ValueError, match="fp32 or bf16"):
+        model.propose(carrier, raw, load, neural_precision="fp16", **options)
