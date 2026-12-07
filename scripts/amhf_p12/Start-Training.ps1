@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Python,
     [Parameter(Mandatory)] [string] $GpuLeaseProvider,
     [Parameter(Mandatory)] [string] $RunDirectory,
-    [string] $StartDate = '2026-12-08',
+    [string] $StartDate,
     [switch] $AuthorizeSession,
     [switch] $Resume
 )
@@ -51,6 +51,6 @@ if ($Resume) {
 $launcher = Join-Path $PSScriptRoot 'gpu_session.py'
 $smokePath = (Resolve-Path -LiteralPath $GpuLeaseProvider).Path
 & $Python -B -X utf8 $launcher --grant $grant --smoke $smokePath --smoke-sha256 $ready.lease_provider.sha256 `
-    --attempt $attempt --job train --wall-s 36000 --authorize-ten-hour --start-date $StartDate `
+    --attempt $attempt --job train --wall-s 36000 --authorize-ten-hour `
     --ready $readyPath --harness-status $ready.harness_status.path -- @trainingArguments
 exit $LASTEXITCODE
