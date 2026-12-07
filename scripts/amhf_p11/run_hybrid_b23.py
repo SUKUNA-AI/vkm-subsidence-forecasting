@@ -178,7 +178,7 @@ def _run(args):
         raise ValueError("The held B23 numerical reference does not authorize B24")
     model, checkpoint = _model(args)
     if args.native_library or args.native_library_sha256:
-        from train_residual_pse import load_training_library
+        from scripts.amhf_p11.train_residual_pse import load_training_library
 
         load_training_library(args.native_library, args.native_library_sha256, torch.device(args.device))
         checkpoint["native_library_sha256"] = args.native_library_sha256

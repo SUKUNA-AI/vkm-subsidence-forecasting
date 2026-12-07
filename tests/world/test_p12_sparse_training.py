@@ -64,6 +64,16 @@ def test_sparse_energy_projection_loss_and_gradient_match_dense_reference():
     torch.testing.assert_close(coefficients.grad, cq.grad, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close((base @ A - rhs) @ Z, torch.zeros((2, 1), dtype=torch.float64))
 
+    raw, guarded = (x.detach().clone().requires_grad_() for x in (target * -3., target * .2))
+    objective.weights["residual"] = .25
+    expected = .5 * (objective.loss(raw, rhs, target, robust_raw_residual=True)
+                    + objective.loss(guarded, rhs, target))
+    combined = objective.paired_loss(raw, guarded, rhs, target)
+    torch.testing.assert_close(combined, expected, atol=1e-12, rtol=1e-12)
+    for optimized, reference in zip(torch.autograd.grad(combined, (raw, guarded)),
+                                    torch.autograd.grad(expected, (raw, guarded)), strict=True):
+        torch.testing.assert_close(optimized, reference, atol=1e-12, rtol=1e-12)
+
 
 def test_rng_and_ragged_sampler_replay():
     before = capture_rng(torch.device("cpu"))

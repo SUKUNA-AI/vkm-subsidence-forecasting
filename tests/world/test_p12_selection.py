@@ -11,7 +11,7 @@ torch = pytest.importorskip("torch")
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS / "amhf_p11"))
 import train_residual_pse as training
-from selection import POLICY, adjudicate, summarize_development
+from selection import POLICY, adjudicate, frontier_scores, summarize_development
 
 
 def development(raw, guarded_residual=.60, guarded_energy=.50, base=.75):
@@ -29,6 +29,7 @@ def test_frozen_population_and_joint_admission():
     assert improved_median["metrics"]["raw_residual"]["p50"] == pytest.approx(.4)
     assert {"raw_residual_max", "raw_residual_p95"}.issubset(decision["vetoes"])
     assert not decision["improved"]
+    assert frontier_scores(improved_median, incumbent) == {}
     weaker_guarded = summarize_development(development([.8] * 32, guarded_residual=.67))
     assert "mean_guarded_original_gain" in adjudicate(weaker_guarded, incumbent, 1.)["vetoes"]
     energetic_error = summarize_development(development([.95] * 32, guarded_energy=1.2))
@@ -36,6 +37,8 @@ def test_frozen_population_and_joint_admission():
     useful = summarize_development(development([.8] * 32, guarded_residual=.55, guarded_energy=.48))
     decision = adjudicate(useful, incumbent, 1.)
     assert decision["improved"] and decision["score"] < 1.
+    frontier = frontier_scores(useful, incumbent)
+    assert set(frontier) == {"typical", "stability", "mechanics"} and max(frontier.values()) < 1.
     assert not adjudicate(useful, incumbent, decision["score"])["improved"]
     with pytest.raises(ValueError, match="requires all 32"):
         summarize_development(development([1.] * 3))

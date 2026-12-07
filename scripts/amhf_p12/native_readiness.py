@@ -71,10 +71,7 @@ def run(args):
     load_schema_checkpoint(model, weights)
     precision = weights["run_config"].get("execution_policy", "reference")
     if args.native_library or args.native_library_sha256:
-        import sys
-
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "amhf_p11"))
-        from train_residual_pse import load_training_library
+        from scripts.amhf_p11.train_residual_pse import load_training_library
 
         load_training_library(args.native_library, args.native_library_sha256, device)
         if weights["run_config"].get("native_library_sha256") != args.native_library_sha256:
