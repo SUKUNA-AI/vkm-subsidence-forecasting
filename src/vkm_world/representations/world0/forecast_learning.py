@@ -182,6 +182,8 @@ class PseBinding:
     operator_sha256: str
     frame: object
     global_action: object = None
+    neural_precision: str | None = None
+    fast_graph: bool = False
 
 
 class PhysicalPseAction:
@@ -214,6 +216,10 @@ class PhysicalPseAction:
         frame = binding.frame(context)
         schema = getattr(binding.model, "schema", None)
         context_options = {"time_step_s": context.dt_s} if getattr(schema, "residual_conditioned", False) else {}
+        if binding.neural_precision is not None:
+            context_options["neural_precision"] = binding.neural_precision
+        if binding.fast_graph:
+            context_options["fast_graph"] = True
         def propose(residual):
             options = {"separate_overlap": True} if self.safeguard_original_seed else {}
             return binding.model.propose(binding.carrier, frame, residual,

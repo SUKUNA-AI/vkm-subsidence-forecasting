@@ -30,7 +30,7 @@ from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, frontie
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 from scripts.amhf_p12.optimizer import build_optimizer
-from scripts.amhf_p12.sampling import REVISION as STRATIFIED_POLICY, stratified_epoch
+from scripts.amhf_p12.sampling import REVISION as STRATIFIED_POLICY, load_teacher_admission, stratified_epoch
 
 from vkm_world.representations.world0.global_mechanics import GlobalAction
 from vkm_world.representations.world0.pse_decoder import ResidentPrecisionError
@@ -726,6 +726,8 @@ def train(args, plan, model, device):
     sampler_policy = getattr(args, "sampler_policy", None)
     burst_updates = getattr(args, "burst_updates", 64)
     manufactured = getattr(args, "manufactured_train_groups", 0)
+    teacher_admission = getattr(args, "teacher_admission", None)
+    teacher_admission_sha = getattr(args, "teacher_admission_sha256", None)
     warmup_steps = getattr(args, "warmup_steps", 0)
     unroll_steps = getattr(args, "unroll_steps", 0)
     mechanical_prefetch = getattr(args, "prefetch_policy", None) == "mechanical"
@@ -739,6 +741,8 @@ def train(args, plan, model, device):
         raise ValueError("HP optimization routes require full-bank selection and an exact incumbent")
     if (unroll_steps or mechanical_prefetch) and not hp:
         raise ValueError("Mechanical prefetch and residual unroll require an explicit HP policy")
+    if bool(teacher_admission) != bool(teacher_admission_sha) or teacher_admission and not sampler_policy:
+        raise ValueError("The exact teacher admission requires its SHA and the stratified native sampler")
     if warmup_steps < 0 or warmup_steps and (not args.schedule_steps or warmup_steps >= args.schedule_steps):
         raise ValueError("The fixed scheduler horizon must exceed a nonnegative warmup")
     if execution_policy.startswith("resident-bf16") and (
@@ -808,6 +812,8 @@ def train(args, plan, model, device):
         run_config.update(sampler_revision=STRATIFIED_POLICY, burst_updates=burst_updates)
     if manufactured:
         run_config["manufactured_train_groups"] = manufactured
+    if teacher_admission:
+        run_config["teacher_admission_sha256"] = teacher_admission_sha
     if warmup_steps:
         run_config.update(warmup_steps=warmup_steps, scheduler_revision="linear_warmup_cosine_fixed")
     if optimizer_manifest is not None:
@@ -830,11 +836,23 @@ def train(args, plan, model, device):
     native_strata = [] if full_dev else None
     task_classes = eligible_indices = None
     if sampler_policy:
+        teacher_groups = (load_teacher_admission(teacher_admission, teacher_admission_sha, bank_sha)
+                          if teacher_admission else {})
+        admitted_groups = set()
         task_classes, eligible_indices = [], []
         for batch in data["train"]:
             family = batch.family
             typed = bool(getattr(batch, "explicit_stages", ()))
             indices = list(range(family.record["parent_tasks"] if typed else 0, batch.n))
+            if teacher_admission and not getattr(family, "manufactured", False):
+                key = family.record["family"], family.dt_s, batch.scope["operator_sha256"]
+                if not typed or key not in teacher_groups or key in admitted_groups:
+                    raise ValueError("Teacher admission does not cover the exact train operator")
+                count, allowed = teacher_groups[key]
+                if count != family.record["parent_tasks"]:
+                    raise ValueError("Teacher admission changed the parent task population")
+                admitted_groups.add(key)
+                indices = [index for index in indices if family.sample_parent_index(index) in allowed]
             classes = []
             for index in indices:
                 # The exact teacher parent is already represented by its
@@ -844,6 +862,8 @@ def train(args, plan, model, device):
                 classes.append(family.sample_class(logical))
             eligible_indices.append(indices)
             task_classes.append(classes)
+        if admitted_groups != set(teacher_groups):
+            raise ValueError("Teacher admission contains a foreign operator")
     if full_dev:
         for batch in data["train"]:
             original = getattr(batch.family, "record", {}).get("original_tasks", batch.n)
@@ -1350,6 +1370,8 @@ def cli():
     commands.choices["train"].add_argument("--sampler-policy", choices=(STRATIFIED_POLICY,))
     commands.choices["train"].add_argument("--burst-updates", type=int, default=64)
     commands.choices["train"].add_argument("--manufactured-train-groups", type=int, choices=range(5), default=0)
+    commands.choices["train"].add_argument("--teacher-admission", type=Path)
+    commands.choices["train"].add_argument("--teacher-admission-sha256")
     commands.choices["train"].add_argument("--prefetch-policy", choices=("mechanical",))
     commands.choices["train"].add_argument("--unroll-steps", type=int, default=0, choices=(0, 1, 2))
     commands.choices["train"].add_argument("--skip-initial-evaluation", action="store_true")

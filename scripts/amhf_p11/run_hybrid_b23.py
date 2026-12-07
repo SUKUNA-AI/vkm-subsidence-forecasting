@@ -127,10 +127,21 @@ def _model(args):
                               odd_gated=signature["architecture"] == ODD_GATED_ARCHITECTURE).to(args.device).eval()
     steps = checkpoint.get("cursor", {}).get("completed_steps", checkpoint.get("step", 0))
     if int(checkpoint["epoch"]) <= 0 and int(steps) <= 0:
-        raise ValueError("Initialized weights cannot be admitted as a trained solver")
+        bank_sha = checkpoint.get("run_config", {}).get("bank_sha256")
+        if not bank_sha:
+            raise ValueError("Initialized weights cannot be admitted as a trained solver")
+        from scripts.amhf_p12.native_readiness import verify_incumbent_wrapper
+
+        verify_incumbent_wrapper(args.checkpoint, checkpoint, bank_sha)
+        steps = checkpoint["report"]["incumbent"]["source_optimizer_step"]
+        if type(steps) is not int or steps <= 0:
+            raise ValueError("The original incumbent has no completed optimizer updates")
     load_schema_checkpoint(model, checkpoint)
+    configuration = checkpoint.get("run_config", {})
     return model, {"epoch": checkpoint["epoch"], "optimizer_steps": int(steps), "signature": signature,
-                   "plan_sha256": checkpoint.get("plan_sha256")}
+                   "plan_sha256": checkpoint.get("plan_sha256"),
+                   "execution_policy": configuration.get("execution_policy", "reference"),
+                   "expected_library_sha256": configuration.get("native_library_sha256")}
 
 
 def _run(args):
@@ -178,6 +189,12 @@ def _run(args):
     if horizon_s >= bound.window.finish_s:
         raise ValueError("The held B23 numerical reference does not authorize B24")
     model, checkpoint = _model(args)
+    policy = checkpoint["execution_policy"]
+    if policy.endswith("-hp") and (
+        checkpoint["expected_library_sha256"] is None
+        or checkpoint["expected_library_sha256"] != args.native_library_sha256
+    ):
+        raise ValueError("The HP mechanical proposal must bind its qualified native library")
     if args.native_library or args.native_library_sha256:
         from scripts.amhf_p11.train_residual_pse import load_training_library
 
@@ -224,7 +241,10 @@ def _run(args):
             partition_mechanics=carrier.blocks if args.corrector == "block-jacobi" else None)
         reach = LocalCorrectionReach(carrier.binding.decoder)
         seed = FixedPartitionSeed(carrier.blocks, coarse) if model.full_domain else coarse
-        factors[dt] = (factor, PseBinding(model, carrier, expected, make_frame, seed), ordered, reach)
+        precision = "bf16-static" if policy == "resident-bf16-static-hp" else None
+        binding = PseBinding(model, carrier, expected, make_frame, seed,
+                             neural_precision=precision, fast_graph=policy.endswith("-hp"))
+        factors[dt] = (factor, binding, ordered, reach)
         graphs[dt] = {**graph, "global_proof": proof, "operator": expected,
                       "geometric_rows": None if full_geometry is None else int(geometric_mask.sum()),
                       "setup_s": perf_counter()-phase_setup}

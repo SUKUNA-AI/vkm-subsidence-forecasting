@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from hashlib import file_digest
 import json
 import os
@@ -61,6 +62,80 @@ def pcie():
 
 def gradient(model):
     return torch.cat([p.grad.detach().reshape(-1).cpu().double() for p in model.parameters() if p.grad is not None])
+
+
+def module_gradients(model):
+    groups = {}
+    for name, parameter in model.named_parameters():
+        if parameter.grad is not None:
+            groups.setdefault(name.split(".", 1)[0], []).append(parameter.grad.detach().reshape(-1).cpu().double())
+    return {name: torch.cat(parts) for name, parts in groups.items()}
+
+
+def compare_gradients(value, reference):
+    reference_norm = torch.linalg.vector_norm(reference)
+    if not reference_norm:
+        return {"relative_l2": None, "cosine": None}
+    return {"relative_l2": float(torch.linalg.vector_norm(value - reference) / reference_norm),
+            "cosine": float(torch.nn.functional.cosine_similarity(value, reference, dim=0))}
+
+
+class FixedCarrierNeuralStep(torch.nn.Module):
+    """Capture only the device graph and its backward. Original-force loss stays eager."""
+
+    def __init__(self, model, carrier, prepared, precision, fast_graph):
+        super().__init__()
+        self.model, self.carrier, self.prepared = model, carrier, prepared
+        self.precision, self.fast_graph = precision, fast_graph
+
+    def forward(self, effort, amplitude, temporal, *fields):
+        packed = replace(self.prepared, effort=effort, residual_amplitude=amplitude,
+                         temporal=temporal, fields=fields)
+        return self.model(self.carrier, packed, separate_overlap=True,
+                          neural_precision=self.precision, fast_graph=self.fast_graph)
+
+
+def neural_graph_readback(batch, model, ids, route):
+    carrier, packed, target, _, base, residual, physics = batch.prepare(model, ids, epoch=1)
+    if packed.temporal is None or packed.residual_amplitude is None:
+        raise ValueError("Graph profiling requires the full native signed carrier")
+    precision = "bf16-static" if "bf16-static" in route else "fp32"
+    module = FixedCarrierNeuralStep(model, carrier, packed, precision, route.endswith("-hp"))
+    inputs = tuple(value.contiguous() for value in (packed.effort, packed.residual_amplitude,
+                                                   packed.temporal, *packed.fields))
+
+    def step(forward, rows):
+        model.zero_grad(set_to_none=True)
+        fine, coarse = forward(*rows)
+        direction = physics.correction(fine + coarse)
+        loss = physics.loss(direction, residual, target - base)
+        loss.backward()
+        return loss
+
+    step(module, inputs)
+    reference = gradient(model)
+    graph_module = FixedCarrierNeuralStep(model, carrier, packed, precision, route.endswith("-hp"))
+    capture = torch.cuda.make_graphed_callables(graph_module, inputs, num_warmup_iters=3)
+    normal = float(step(capture, inputs).detach())
+    comparison = compare_gradients(gradient(model), reference)
+    reversed_input = (-inputs[0], *inputs[1:])
+    direct_reversed = float(step(module, reversed_input).detach())
+    graph_reversed = float(step(capture, reversed_input).detach())
+    if (not np.isfinite(normal) or not np.isclose(direct_reversed, graph_reversed, rtol=2e-5, atol=1e-12)
+            or comparison["relative_l2"] is None or comparison["relative_l2"] > 5e-3):
+        raise ArithmeticError("Fixed carrier graph did not preserve the eager numerical result")
+    timings = {}
+    for label, runner in (("eager", module), ("captured", capture)):
+        torch.cuda.synchronize()
+        start = perf_counter()
+        for _ in range(4):
+            step(runner, inputs)
+        torch.cuda.synchronize()
+        timings[label] = (perf_counter() - start) / 4.
+    return dict(status="MEASURED", forward_backward_gradient=comparison,
+                reversed_eager=direct_reversed, reversed_captured=graph_reversed,
+                seconds_per_neural_and_original_loss=timings,
+                scope="fixed carrier neural forward/backward, eager original FP64 mechanical loss")
 
 
 @contextmanager
@@ -121,10 +196,10 @@ def profile(args):
                      n=selected.scope["dofs"], nnz=selected.scope["nnz"])
         report["cases"].append(cases)
         try:
-            def trial(update=False, diagnostics=False, *, preload=None):
+            def trial(update=False, diagnostics=False, *, preload=None, device_rows=None):
                 optimizer.zero_grad(set_to_none=True)
                 with phase("AMHF.forward_and_objective", args.nvtx):
-                    loss = selected.loss(model, ids, epoch=1, host_rows=preload)
+                    loss = selected.loss(model, ids, epoch=1, host_rows=preload, device_rows=device_rows)
                 with phase("AMHF.backward", args.nvtx):
                     loss.backward()
                 if diagnostics:
@@ -142,16 +217,18 @@ def profile(args):
                          n_finite_gradient=int(torch.isfinite(grad).sum()), n_parameters=grad.numel())
             if not torch.isfinite(grad).all() or not np.isfinite(loss) or cases["gradient_l2"] <= 0.:
                 raise ArithmeticError("Nonfinite or absent gradient on the full native batch")
-            if batch_size == 1:
-                reference = references.get(family)
-                if route == "reference" or reference is None and route == "resident-fp32":
-                    references[family] = (loss, grad, route)
-                elif reference is not None:
-                    cases["same_input_parity"] = dict(reference=reference[2],
-                        loss_relative=abs(loss-reference[0])/abs(reference[0]),
-                        gradient_relative_l2=float(torch.linalg.vector_norm(grad-reference[1])
-                                                   / torch.linalg.vector_norm(reference[1])),
-                        gradient_cosine=float(torch.nn.functional.cosine_similarity(grad,reference[1],dim=0)))
+            key = family, tuple(ids.tolist())
+            reference = references.get(key)
+            if route == "reference" or reference is None and route == "resident-fp32":
+                references[key] = (loss, grad, route, module_gradients(model))
+            elif reference is not None:
+                blocks = module_gradients(model)
+                parity = compare_gradients(grad, reference[1])
+                cases["same_input_parity"] = dict(reference=reference[2],
+                    loss_relative=abs(loss-reference[0])/max(abs(reference[0]), np.finfo(float).tiny),
+                    gradient_relative_l2=parity["relative_l2"], gradient_cosine=parity["cosine"],
+                    parameter_groups={name: compare_gradients(value, reference[3][name])
+                                      for name, value in blocks.items()})
             host_times, complete, kernels = [], [], []
             for _ in range(args.repeats):
                 torch.cuda.synchronize()
@@ -173,7 +250,23 @@ def profile(args):
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStart()
                 try:
-                    trial(update=True)
+                    if args.pipeline_capture:
+                        from scripts.amhf_p12.sparse_train import NativeBatchPipeline
+
+                        pipe = NativeBatchPipeline(device)
+                        try:
+                            queued = pipe.submit(selected, ids.tolist(), epoch=1)
+                            for step in range(4):
+                                current, queued = queued, (pipe.submit(selected, ids.tolist(), epoch=1)
+                                                           if step < 3 else None)
+                                with phase("AMHF.prefetched_iteration", args.nvtx), pipe.consume(current) as rows:
+                                    trial(update=True, device_rows=rows)
+                            cases["capture_ingress"] = dict(steps=4, transfer_bytes=pipe.transferred_bytes,
+                                                            device_slot_reuses=pipe.reused_device_slots)
+                        finally:
+                            pipe.close()
+                    else:
+                        trial(update=True)
                     torch.cuda.synchronize()
                 finally:
                     torch.cuda.cudart().cudaProfilerStop()
@@ -191,6 +284,11 @@ def profile(args):
                     cases["trace"] = "CAPTURED"
                 except (RuntimeError, ValueError) as error:
                     cases["trace"] = f"HOLD {error}"
+            if args.neural_graph:
+                try:
+                    cases["neural_cuda_graph"] = neural_graph_readback(selected, model, ids, route)
+                except (ArithmeticError, RuntimeError, ValueError) as error:
+                    cases["neural_cuda_graph"] = {"status": "HOLD", "reason": str(error)}
         except (torch.OutOfMemoryError, ArithmeticError, RuntimeError) as error:
             cases.update(status="HOLD", error=str(error))
         finally:
@@ -213,6 +311,8 @@ if __name__ == "__main__":
     cli.add_argument("--skip-pcie", action="store_true", help="Exclude standalone PCIe probes")
     cli.add_argument("--nvtx", action="store_true")
     cli.add_argument("--capture-step", action="store_true", help="Mark one post-warmup iteration for CUDA profilers")
+    cli.add_argument("--pipeline-capture", action="store_true", help="Trace four prefetched iterations in capture range")
+    cli.add_argument("--neural-graph", action="store_true", help="Check fixed-carrier neural forward/backward capture")
     cli.add_argument("--arms", nargs="+", default=["reference:1","resident-fp32:1","resident-fp32:2",
                                                     "resident-fp32:4","resident-fp32:8","resident-bf16:1"])
     cli.add_argument("--trace", action="store_true")

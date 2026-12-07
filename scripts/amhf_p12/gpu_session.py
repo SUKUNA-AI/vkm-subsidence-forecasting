@@ -156,7 +156,10 @@ def check_long_training(command, ready):
     native_library = launch.get("native_library")
     if native_library is not None and sha(Path(native_library)) != launch.get("native_library_sha256"):
         raise ValueError("The qualified native extension changed")
-    for key in ("--bank", "--resume", "--initial-checkpoint", "--native-library"):
+    admission = launch.get("teacher_admission")
+    if admission is not None and sha(Path(admission)) != launch.get("teacher_admission_sha256"):
+        raise ValueError("The exact teacher admission changed after readiness")
+    for key in ("--bank", "--resume", "--initial-checkpoint", "--native-library", "--teacher-admission"):
         if key in supplied and key in expected:
             supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
     if len(keys) != len(supplied) or supplied != expected:

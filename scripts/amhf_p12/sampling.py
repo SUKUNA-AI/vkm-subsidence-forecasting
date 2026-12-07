@@ -1,12 +1,35 @@
 """Reproducible, bounded operator-grouped training order for native task strata."""
 
 from collections import Counter, deque
+from hashlib import file_digest
+import json
 
 import numpy as np
 
 
 REVISION = "native-operator-strata-v2"
 WEIGHTS = {"mechanical": 35, "force": 25, "spectral": 15, "manufactured": 20, "difficult": 5}
+
+
+def load_teacher_admission(path, expected, bank_sha256):
+    with path.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError("The exact teacher admission changed")
+        stream.seek(0)
+        document = json.load(stream)
+    if (document.get("threshold") != 1e-10 or document.get("comparison") != "strictly_less_than"
+            or document.get("bank", {}).get("sha256") != bank_sha256):
+        raise ValueError("Teacher admission needs a strict original-CSR threshold and matching bank")
+    groups = {}
+    for row in document["results"]:
+        key = row["family"], row["dt_s"], row["matrix_digest"]
+        count = row["total_parents"]
+        indices = row["strict_parent_indices"]
+        if (key in groups or not indices or type(count) is not int or len(set(indices)) != len(indices)
+                or any(type(index) is not int or not 0 <= index < count for index in indices)):
+            raise ValueError("Invalid pinned teacher parent indices")
+        groups[key] = count, frozenset(indices)
+    return groups
 
 
 def task_stratum(kind):

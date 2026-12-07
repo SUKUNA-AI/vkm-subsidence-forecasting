@@ -1,8 +1,10 @@
 from collections import Counter
+from hashlib import sha256
+import json
 
 import pytest
 
-from scripts.amhf_p12.sampling import REVISION, WEIGHTS, stratified_epoch
+from scripts.amhf_p12.sampling import REVISION, WEIGHTS, load_teacher_admission, stratified_epoch
 
 
 def test_stratified_prefix_is_balanced_and_complete():
@@ -26,3 +28,18 @@ def test_unknown_strata_and_empty_group_fail_closed():
         stratified_epoch([["unbound"]], 12, 4, 2, 1)
     with pytest.raises(ValueError, match="operator groups"):
         stratified_epoch([[]], 12, 4, 2, 1)
+
+
+def test_strict_teacher_mask_and_original_indices_are_bound(tmp_path):
+    rows = [{"family": "B06", "dt_s": 1, "matrix_digest": "operator", "total_parents": 3,
+             "strict_parent_indices": [0, 2]}]
+    path = tmp_path / "teacher.json"
+    path.write_text(json.dumps({"threshold": 1e-10, "comparison": "strictly_less_than",
+                               "bank": {"sha256": "bank"}, "results": rows}), encoding="utf-8")
+    expected = sha256(path.read_bytes()).hexdigest()
+    assert load_teacher_admission(path, expected, "bank") == {("B06", 1, "operator"): (3, {0, 2})}
+    with pytest.raises(ValueError, match="matching bank"):
+        load_teacher_admission(path, expected, "other")
+    order, _ = stratified_epoch([["force_space", "physical_residual"]], 12, 4, 2, 1,
+                                eligible_indices=[[123, 771]])
+    assert set(order[0][0][1]) == {123, 771}
