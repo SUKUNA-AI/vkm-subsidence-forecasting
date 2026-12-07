@@ -76,6 +76,12 @@ def authorize(args):
             path = Path(pin["path"]).resolve()
             if sha(path) != pin["sha256"] or str(path) not in [str(Path(arg).resolve()) for arg in args.command]:
                 raise ValueError(f"Requested training input differs from readiness: {key}")
+        lease_provider = ready["lease_provider"]
+        smoke_path = Path(args.smoke).resolve()
+        if (smoke_path != Path(lease_provider["path"]).resolve()
+                or args.smoke_sha256 != lease_provider["sha256"]
+                or sha(smoke_path) != lease_provider["sha256"]):
+            raise ValueError("The requested shared GPU lease provider differs from readiness")
         check_long_training(args.command, ready)
         grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
                      starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
@@ -94,6 +100,20 @@ def authorize(args):
             or not datetime.fromisoformat(grant["starts_at"]) <= now < datetime.fromisoformat(grant["deadline"])):
         raise ValueError("No valid P12 short pilot grant is bound to this run")
     return grant
+
+
+def check_resume_lineage(path, initial_sha, source_step):
+    """Check the actual optimizer state against the independent readiness pin on CPU."""
+    import torch
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    report = checkpoint.get("report", {})
+    incumbent = report.get("incumbent", {})
+    if (report.get("initial_checkpoint_sha256") != initial_sha
+            or incumbent.get("checkpoint_sha256") != initial_sha
+            or incumbent.get("source_optimizer_step") != source_step
+            or sha(path.with_name("incumbent.pt")) != initial_sha):
+        raise ValueError("The resume checkpoint descends from a different P12 incumbent")
 
 
 def check_long_training(command, ready):
@@ -131,6 +151,8 @@ def check_long_training(command, ready):
             supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
     if len(keys) != len(supplied) or supplied != expected:
         raise ValueError("Requested training options differ from corrected P12 readiness")
+    if "--resume" in supplied:
+        check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], record["source_optimizer_step"])
 
 
 def child(manifest_file):
@@ -242,12 +264,13 @@ def launch(args):
             with ((args.attempt / "job.log").open("xb") as log,
                   (args.attempt / "telemetry.jsonl").open("x", encoding="utf-8", buffering=1) as monitor):
                 command = [sys.executable, "-B", "-X", "utf8", __file__, "--child", str(manifest)]
-                process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
-                state["owned_process_pid"] = process.pid
-                write(receipt, state)
                 stop = args.attempt / "STOP"
+                process = None
                 transient = 0
                 try:
+                    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                    state["owned_process_pid"] = process.pid
+                    write(receipt, state)
                     while True:
                         try:
                             child_status = process.wait(timeout=10)
@@ -271,16 +294,28 @@ def launch(args):
                         if (time() >= state["stop_at"] or
                                 sample is not None and sample["board"]["vram_free_mib"] < grant["reserve_mib"]):
                             stop.touch(exist_ok=True)
-                except BaseException:
-                    stop.touch(exist_ok=True)
-                    stop_owned(process, min(30., max(0., cutoff - time())))
+                except BaseException as error:
+                    if process is not None:
+                        grace = min(30., max(0., cutoff - time()))
+                        try:
+                            stop.touch(exist_ok=True)
+                        except OSError as stop_error:
+                            error.add_note(f"Could not request a graceful stop: {stop_error}")
+                            grace = 0.
+                        stop_owned(process, grace)
                     raise
                 state["exit_code"] = child_status
                 state["final_gpu"] = smoke.gpu_inventory()
     finally:
         state["status"] = "EXITED_VERIFY_OUTPUT" if child_status == 0 else "FAILED_OR_INTERRUPTED"
         state["elapsed_s"] = monotonic() - start
-        write(receipt, state)
+        active_error = sys.exception()
+        try:
+            write(receipt, state)
+        except OSError as receipt_error:
+            if active_error is None:
+                raise
+            active_error.add_note(f"Could not write the final GPU lease receipt: {receipt_error}")
     return child_status
 
 
