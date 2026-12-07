@@ -21,9 +21,17 @@ from vkm_world.representations.world0.solver_capability import CholeskyBinding, 
 
 
 SCHEMA = "vkm.amhf.p12.full-native-bank/1"
+STREAMING_SCHEMA = "vkm.amhf.p12.full-native-bank/2"
 CUTOFF = 2240589600
-FAMILY_GROUP = {"B08": "B08_RETAINED", "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED"}
-FAMILY_SPLIT = {"B08": "dev", "B18": "train", "B19": "train", "B20": "independent"}
+FAMILY_GROUP = {
+    "B08": "B08_RETAINED", "B16": "B16_B17_RETAINED", "B17": "B16_B17_RETAINED",
+    "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED",
+}
+FAMILY_SPLIT = {
+    "B08": "dev", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
+    "B20": "independent",
+}
+STREAMED_ARRAYS = ("additional_rhs", "additional_solution", "predictor_u", "predictor_q")
 
 
 def pin(path):
@@ -144,6 +152,14 @@ class NativeFamily:
         target = self.diagonal_scale * profile
         return self.matrix @ target, target
 
+    def sample_batch(self, indices):
+        """Return one bounded FP64 batch without staging a full teacher shard."""
+        rhs = np.empty((len(indices), self.matrix.shape[0]), np.float64)
+        target = np.empty_like(rhs)
+        for i, index in enumerate(indices):
+            rhs[i], target[i] = self.sample(int(index))
+        return rhs, target
+
     def sample_state(self, index):
         extra = index - self.record.get("original_tasks", self.task_count)
         if self.predictor_u is not None and 0 <= extra < len(self.predictor_u):
@@ -154,20 +170,59 @@ class NativeFamily:
         extra = index - self.record.get("original_tasks", self.task_count)
         if extra < 0:
             return "compatible"
+        if self.record.get("spectral_tasks", 0) and index >= self.task_count - self.record["spectral_tasks"]:
+            return "spectral_motion"
         return "accepted_predictor" if extra < len(self.predictor_u) else "prescribed_force"
+
+
+def validate_split(doc):
+    schema = doc.get("schema")
+    if schema not in (SCHEMA, STREAMING_SCHEMA):
+        raise ValueError("Use a registered P12 pre-origin split")
+    seen = set()
+    provenance_split = {}
+    for row in doc["families"]:
+        family = row["family"]
+        split = row["split"]
+        variant = (family, row["dt_s"]) if schema == STREAMING_SCHEMA and split == "train" else family
+        if (variant in seen or FAMILY_SPLIT.get(family) != split or row["clock_s"] >= CUTOFF
+                or FAMILY_GROUP.get(family) != row["group"]
+                or schema == SCHEMA and family in {"B16", "B17"}):
+            raise ValueError("A source family crosses a physical split or origin")
+        seen.add(variant)
+        for key in (("operator", row["matrix"]["matrix_digest"]), ("state", row["state"]["sha256"]),
+                    ("group", row["group"]), *(("state", key) for key in row.get("predictor_state_sha256", ()))):
+            previous = provenance_split.setdefault(key, split)
+            if previous != split:
+                raise ValueError("Physical provenance crosses an operator-family split")
+
+
+def _read_streaming_arrays(path, row):
+    shards = row.get("array_shards")
+    if not shards:
+        return {}
+    if set(shards) != set(STREAMED_ARRAYS):
+        raise ValueError("Streaming teacher record has missing or unknown array shards")
+    arrays = {}
+    for key in STREAMED_ARRAYS:
+        reference = shards[key]
+        name = reference["name"]
+        if Path(name).name != name or Path(name).suffix != ".npy":
+            raise ValueError("Streaming teacher shards must be local immutable NPY files")
+        shard = checked({"path": path.parent / name, "sha256": reference["sha256"]})
+        array = np.load(shard, mmap_mode="r", allow_pickle=False)
+        if array.dtype != np.float64 or tuple(reference["shape"]) != array.shape or array.ndim != 2:
+            raise ValueError("Streaming teacher shard changed its declared shape or FP64 layout")
+        arrays[key] = array
+    return arrays
 
 
 def load_family(path, split):
     path = Path(path).resolve()
     doc = read(path)
-    if doc.get("schema") != SCHEMA or split not in ("train", "dev", "independent"):
+    if split not in ("train", "dev", "independent"):
         raise ValueError("Use a registered P12 pre-origin split")
-    seen = set()
-    for row in doc["families"]:
-        family = row["family"]
-        if family in seen or FAMILY_SPLIT.get(family) != row["split"] or row["clock_s"] >= CUTOFF:
-            raise ValueError("A source family crosses a physical split or origin")
-        seen.add(family)
+    validate_split(doc)
     for row in doc["families"]:
         if row["split"] != split:
             continue
@@ -183,6 +238,10 @@ def load_family(path, split):
             raise ValueError("No valid SPD evidence for this native objective")
         with np.load(pin_path, allow_pickle=False) as data:
             arrays = {key: data[key] for key in data.files}
+        streamed = _read_streaming_arrays(path, row)
+        if streamed.keys() & arrays.keys():
+            raise ValueError("Duplicated inline and streamed teacher arrays")
+        arrays.update(streamed)
         context = None
         if "history_active" in arrays:
             from vkm_world.representations.world0.pse_full_domain import NativeMaterialContext
@@ -193,7 +252,7 @@ def load_family(path, split):
         original_tasks = row.get("original_tasks", row["tasks"])
         new_tasks = row["tasks"] - original_tasks
         if new_tasks and (
-            split != "train" or row["family"] not in ("B18", "B19")
+            split != "train"
             or arrays["additional_rhs"].shape != (new_tasks, matrix.shape[0])
             or arrays["additional_solution"].shape != arrays["additional_rhs"].shape
             or arrays["predictor_u"].shape != arrays["predictor_q"].shape
@@ -208,8 +267,8 @@ def load_family(path, split):
                            arrays.get("predictor_u"), arrays.get("predictor_q"))
 
 
-def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
-    """Read the archived rock predictor at accepted interval parents. No state advance."""
+def admitted_interval(source):
+    """Reconstruct the read-only linear context from an accepted PRE descriptor."""
     pre_path = checked(source["state_receipt"])
     branch = pre_path.parent
     pre = read(pre_path)
@@ -218,10 +277,14 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
     interval = read(checked(ledger["program"]))
     entry = checked(interval["program"])
     dependencies = [checked(ref) for ref in interval["dependencies"]]
-    dt_key = str(dt_s)
-    if ledger["factors"][dt_key] != operator["source"]:
-        raise ValueError("The archived interval uses a different native factor")
     rate = float(read(dependencies[0])["rate_per_s"])
+    family = source["family"]
+    if (family not in {"B16", "B17", "B18", "B19"} or pre["status"] != "READY_AT_PRE"
+            or pre["research_cursor"] != int(family[1:]) or pre["clock_s"] >= CUTOFF
+            or pre["clock_s"] != source["clock_s"] or pre["state"] != source["state"]
+            or interval["rock"] != ledger["rock_operator"]
+            or (ledger["steps"] and any(row["status"] != "PASS" for row in ledger["steps"]))):
+        raise ValueError("The factor and state do not belong to an admitted historical interval")
     if not np.isclose(rate * interval["tau_s"], 1., atol=0., rtol=1e-12):
         raise ValueError("Native Maxwell rate changed")
 
@@ -231,8 +294,6 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
         modern = __import__(entry.stem)
         if Path(modern.__file__).resolve() != entry:
             raise ValueError("The archived physical recipe did not resolve to its pinned implementation")
-        if not any(path.name == "compute_b18_b19_own.py" for path in dependencies):
-            raise ValueError("The accepted rock and fill recipe is not pinned")
         checkpoint = pre["checkpoint"]["sha256"]
         end_ref = {"path": branch / (checkpoint + ".json"), "sha256": checkpoint}
         end = read(checked(end_ref))
@@ -241,13 +302,32 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
             raise ValueError("The retained PRE and immutable descriptor disagree")
         end_state = dict(end["state"], path=branch / end["state"]["path"])
         with np.load(checked(end_state), allow_pickle=False) as fields:
-            context = modern.actual_post_rock(
-                branch, source["family"], end, {key[6:]: fields[key] for key in fields.files if key.startswith("field_")})
+            state_fields = {key[6:]: fields[key] for key in fields.files if key.startswith("field_")}
+            if family in {"B16", "B17"}:
+                context = modern.installed_context(branch, end, state_fields, family)
+                context["post_cut_operator"] = context["bindings"]["post_B15_operator"]
+            else:
+                if not any(path.name == "compute_b18_b19_own.py" for path in dependencies):
+                    raise ValueError("The accepted rock and fill recipe is not pinned")
+                context = modern.actual_post_rock(branch, family, end, state_fields)
     finally:
         sys.path[:] = prior
 
     if (context["post_cut_operator"] != ledger["rock_operator"]
-            or not np.array_equal(context["active"], raw)
+            or context["installed_cohort_bindings"] != interval["fill_bindings"]):
+        raise ValueError("The reconstructed rock or installed fill register changed")
+    return branch, end_ref, end, ledger, rate, dict(context, interval_program=interval)
+
+
+def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s, *,
+                        prepared_interval=None, sample_limit=6):
+    """Read the archived rock predictor at accepted interval parents. No state advance."""
+    data = admitted_interval(source) if prepared_interval is None else prepared_interval
+    branch, end_ref, end, ledger, rate, context = data
+    checkpoint = end_ref["sha256"]
+    if ledger["factors"][str(dt_s)] != operator["source"]:
+        raise ValueError("The archived interval uses a different native factor")
+    if (not np.array_equal(context["active"], raw)
             or not np.array_equal(context["D"][raw], coordinate_scale)):
         raise ValueError("The native coordinates or inherited fill register changed")
     k, s, scale, total = (context[key] for key in ("K", "S", "D", "F_total"))
@@ -261,7 +341,8 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
     if not eligible:
         raise ValueError("No accepted whole or first half steps match this operator")
     clocks = sorted(eligible)
-    chosen = set(np.array(clocks)[np.linspace(0, len(clocks) - 1, min(6, len(clocks)), dtype=int)])
+    chosen = (set(clocks) if sample_limit is None else
+              set(np.array(clocks)[np.linspace(0, len(clocks) - 1, min(sample_limit, len(clocks)), dtype=int)]))
     loads, u, q, rows = [], [], [], []
     current = end
     while current["clock_s"] >= clocks[0]:
@@ -276,7 +357,7 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
             loads.append((total + s @ (qp / scale / (1. + time_ratio)) - a @ (up / scale))[raw])
             u.append(up[raw])
             q.append(qp[raw])
-            rows.append(dict(parent_clock_s=current["clock_s"], native_state=state, dt_s=dt_s,
+            rows.append(dict(family=source["family"], parent_clock_s=current["clock_s"], native_state=state, dt_s=dt_s,
                              descriptor=dict(path=str(branch / (checkpoint + ".json")), sha256=checkpoint),
                              paired_accepted_row_end_s=eligible[current["clock_s"]]))
         if current["clock_s"] == clocks[0]:
@@ -285,7 +366,7 @@ def admitted_predictors(source, operator, matrix, raw, coordinate_scale, dt_s):
         current = read(checked({"path": branch / (checkpoint + ".json"), "sha256": checkpoint}))
     if len(rows) != len(chosen):
         raise ValueError("The accepted interval parent chain is incomplete")
-    return np.stack(loads), np.stack(u), np.stack(q), rows, dict(context, interval_program=interval)
+    return np.stack(loads), np.stack(u), np.stack(q), rows, context
 
 
 def force_patterns(xyz, raw, scale, exact_xyz, amplitudes, seed):

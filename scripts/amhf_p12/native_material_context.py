@@ -75,7 +75,7 @@ def build_material_context(source, operator, family, matrix, raw, coordinate_sca
     Constitutive card values are features of the accepted scenario. Coordinates
     through the enriched interface, fill or mixed material supports are masked.
     """
-    if family not in {"B08", "B18", "B19"}:
+    if family not in {"B08", "B16", "B17", "B18", "B19"}:
         raise ValueError("Material feature extraction is limited to accepted development and training families")
     receipt = read(checked(source["state_receipt"]))
     if (not receipt["status"].startswith("READY") or receipt["research_cursor"] != int(family[1:])
@@ -88,7 +88,7 @@ def build_material_context(source, operator, family, matrix, raw, coordinate_sca
         retained_context, rate, rate_pin = _b08_context(receipt)
     else:
         if retained_context is None:
-            raise ValueError("B18 and B19 material extraction requires their own accepted retained context")
+            raise ValueError("Training material extraction requires its own accepted retained context")
         program_pin = next(ref for ref in retained_context["interval_program"]["dependencies"]
                            if Path(ref["path"]).name == "RESUME.json")
         rate, rate_pin = read(checked(program_pin))["rate_per_s"], program_pin
