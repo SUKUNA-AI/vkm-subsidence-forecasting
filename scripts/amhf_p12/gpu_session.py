@@ -39,6 +39,14 @@ def write(path, value):
     os.replace(temporary, path)
 
 
+def write_new_grant(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def load_smoke(path, expected):
     path = Path(path).resolve()
     if sha(path) != expected:
@@ -74,7 +82,7 @@ def authorize(args):
         for key in ("bank", "plan"):
             pin = ready[key]
             path = Path(pin["path"]).resolve()
-            if sha(path) != pin["sha256"] or str(path) not in [str(Path(arg).resolve()) for arg in args.command]:
+            if sha(path) != pin["sha256"]:
                 raise ValueError(f"Requested training input differs from readiness: {key}")
         lease_provider = ready["lease_provider"]
         smoke_path = Path(args.smoke).resolve()
@@ -82,15 +90,13 @@ def authorize(args):
                 or args.smoke_sha256 != lease_provider["sha256"]
                 or sha(smoke_path) != lease_provider["sha256"]):
             raise ValueError("The requested shared GPU lease provider differs from readiness")
-        check_long_training(args.command, ready)
+        args.command = check_long_training(args.command, ready)
         grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
                      starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
                      wall_s=36000, reserve_mib=1024, max_reservation_mib=15360,
                      authority="Explicit owner invocation with --authorize-ten-hour",
                      public_commit=git_head, ready_sha256=sha(args.ready))
-        if args.grant.exists():
-            raise FileExistsError("Authorize each ten-hour session under a fresh grant path")
-        write(args.grant, grant)
+        write_new_grant(args.grant, grant)
         return grant
 
     grant = read(args.grant)
@@ -122,6 +128,9 @@ def check_long_training(command, ready):
     if (len(command) < 3 or command[0] != "train" or (len(command) - 3) % 2
             or launch["selection_policy"] != "p12-full-dev"):
         raise ValueError("The corrected P12 launch requires the full-development training entry")
+    plan_path, model_path = Path(command[1]).resolve(), Path(command[2]).resolve()
+    if plan_path != Path(ready["plan"]["path"]).resolve():
+        raise ValueError("The requested positional training plan differs from readiness")
     keys, values = command[3::2], command[4::2]
     supplied = dict(zip(keys, values, strict=True))
     expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()}
@@ -140,7 +149,7 @@ def check_long_training(command, ready):
             or record.get("development", {}).get("task_count") != 32):
         raise ValueError("The full B08 evaluation does not bind the exact P12 incumbent")
     if "--resume" in supplied:
-        expected["--resume"] = str(Path(command[2]) / "last.pt")
+        expected["--resume"] = str(model_path / "last.pt")
     else:
         expected.update({"--initial-checkpoint": initial["path"], "--initial-checkpoint-sha256": initial["sha256"]})
     native_library = launch.get("native_library")
@@ -153,6 +162,8 @@ def check_long_training(command, ready):
         raise ValueError("Requested training options differ from corrected P12 readiness")
     if "--resume" in supplied:
         check_resume_lineage(Path(supplied["--resume"]), initial["sha256"], record["source_optimizer_step"])
+    return [command[0], str(plan_path), str(model_path),
+            *(arg for key in keys for arg in (key, supplied[key]))]
 
 
 def child(manifest_file):
@@ -239,6 +250,9 @@ def stop_owned(process, grace_s):
 
 def launch(args):
     start = monotonic()
+    args.attempt = args.attempt.resolve()
+    args.grant = args.grant.resolve()
+    args.smoke = args.smoke.resolve()
     grant = authorize(args)
     cutoff = min(time() + min(args.wall_s, grant["wall_s"]), datetime.fromisoformat(grant["deadline"]).timestamp())
     reserve = 300 if grant["scope"] == "TEN_HOUR" else 30

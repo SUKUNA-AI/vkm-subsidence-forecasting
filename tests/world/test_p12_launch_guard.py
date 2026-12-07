@@ -18,7 +18,8 @@ def make_ready(tmp_path):
     record = dict(status="FROZEN_P12_INCUMBENT", policy="p12-full-dev", checkpoint_sha256=session.sha(weights),
                   source_optimizer_step=6656, plan_sha256="plan", bank_sha256="bank", development={"task_count": 32})
     incumbent.write_text(json.dumps(record), encoding="utf-8")
-    return dict(launch={"selection_policy": "p12-full-dev"}, plan={"sha256": "plan"},
+    return dict(launch={"selection_policy": "p12-full-dev"},
+                plan={"path": str(tmp_path / "plan.json"), "sha256": "plan"},
                 bank={"path": str(tmp_path / "BANK.json"), "sha256": "bank"},
                 warm_initialization={"path": str(weights), "sha256": session.sha(weights)},
                 incumbent_receipt={"path": str(incumbent), "sha256": session.sha(incumbent)},
@@ -81,7 +82,7 @@ def test_ten_hour_alternate_lock_provider_never_creates_grant(tmp_path, monkeypa
     ready_path.write_text(json.dumps(ready), encoding="utf-8")
     monkeypatch.setattr(session.subprocess, "check_output",
                         lambda args, **kw: "head\n" if args[0] == "git" else json.dumps(accepted).encode())
-    monkeypatch.setattr(session, "check_long_training", lambda *_: None)
+    monkeypatch.setattr(session, "check_long_training", lambda command, *_: command)
     args = SimpleNamespace(ready=ready_path, harness_status=harness, authorize_ten_hour=True, job="train",
                            smoke=alternate, smoke_sha256=session.sha(alternate), command=command,
                            grant=tmp_path / "grant.json")
@@ -95,6 +96,26 @@ def test_ten_hour_alternate_lock_provider_never_creates_grant(tmp_path, monkeypa
     args.smoke_sha256 = session.sha(approved)
     session.authorize(args)
     assert session.read(args.grant)["scope"] == "TEN_HOUR"
+    original = args.grant.read_bytes()
+    with pytest.raises(FileExistsError):
+        session.authorize(args)
+    assert args.grant.read_bytes() == original
+
+
+def test_long_training_normalizes_paths_before_changing_cwd(tmp_path, monkeypatch):
+    ready = make_ready(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    command = ["train", "plan.json", "model", "--selection-policy", "p12-full-dev",
+               "--bank", "BANK.json", "--bank-sha256", "bank", "--device", "cuda",
+               "--initial-checkpoint", "approved.pt",
+               "--initial-checkpoint-sha256", ready["warm_initialization"]["sha256"]]
+    normalized = session.check_long_training(command, ready)
+    assert normalized[1:3] == [str(tmp_path / "plan.json"), str(tmp_path / "model")]
+    assert normalized[normalized.index("--bank") + 1] == ready["bank"]["path"]
+    assert normalized[normalized.index("--initial-checkpoint") + 1] == ready["warm_initialization"]["path"]
+    command[1] = "different.json"
+    with pytest.raises(ValueError, match="positional training plan"):
+        session.check_long_training(command, ready)
 
 
 @pytest.mark.parametrize("stop_writable", [False, True])
