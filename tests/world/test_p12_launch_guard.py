@@ -101,6 +101,11 @@ def test_distinct_warm_start_requires_full_development_improvement(tmp_path):
     fresh = command + ["--initial-checkpoint", warm["path"], "--initial-checkpoint-sha256", warm["sha256"],
                        "--incumbent-checkpoint", frozen["path"], "--incumbent-checkpoint-sha256", frozen["sha256"]]
     assert session.check_long_training(fresh, ready) == fresh
+    ready["launch"]["reuse_actions"] = True
+    assert session.check_long_training(fresh + ["--reuse-actions"], ready) == fresh + ["--reuse-actions"]
+    with pytest.raises(ValueError, match="sparse action policy"):
+        session.check_long_training(fresh, ready)
+    ready["launch"].pop("reuse_actions")
     with pytest.raises(ValueError, match="options differ"):
         session.check_long_training(fresh[:-4], ready)
     pin = ready["warm_development_receipt"]

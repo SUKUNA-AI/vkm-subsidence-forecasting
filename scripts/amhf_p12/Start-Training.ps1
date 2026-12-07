@@ -42,7 +42,8 @@ if ($ready.launch.reuse_actions -eq $true) {
     $trainingArguments += '--reuse-actions'
 }
 foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'warmup_steps', 'unroll_steps',
-        'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps', 'min_lr_ratio')) {
+        'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps', 'min_lr_ratio',
+        'stale_validation_limit')) {
     if ($ready.launch.PSObject.Properties.Name -contains $key) {
         $trainingArguments += @("--$($key.Replace('_', '-'))", [string]$ready.launch.$key)
     }
