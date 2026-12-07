@@ -260,3 +260,27 @@ def test_oom_before_commit_preserves_terminal_selected_and_frontier(tmp_path, tr
     training.train(args(output, 1, resume=True, execution_policy="resident-fp32"), plan_data, ToyModel(), cpu)
     retried = json.loads((output / "TRAINING.json").read_bytes())
     assert retried["selected_optimizer_step"] == retried["durable_optimizer_steps"] == 1
+
+
+def test_resident_precision_stop_reports_only_committed_checkpoint(tmp_path, training_case, monkeypatch):
+    from vkm_world.representations.world0.pse_decoder import ResidentPrecisionError
+
+    args, plan_data, cpu, dev = training_case
+    output = tmp_path / "model"
+    evaluate = dev.selection_rows
+
+    def reject_precision(model, indices):
+        if model.weight.item() != 0.:
+            raise ResidentPrecisionError("Cannot represent residual in working precision")
+        return evaluate(model, indices)
+
+    monkeypatch.setattr(dev, "selection_rows", reject_precision)
+    training.train(args(output, 1, execution_policy="resident-fp32"), plan_data, ToyModel(), cpu)
+    terminal = json.loads((output / "TRAINING.json").read_bytes())
+    assert terminal["status"] == "STOP_PRECISION"
+    assert terminal["failure"] == "Cannot represent residual in working precision"
+    assert terminal["attempted_cursor"]["next_update"] == 1
+    assert terminal["durable_optimizer_steps"] == terminal["selected_optimizer_step"] == 0
+    assert not terminal["development_steps"]
+    assert training.digest(output / "last.pt") == terminal["last_checkpoint_sha256"]
+    assert training.digest(output / "selected.pt") == terminal["selected_checkpoint_sha256"]

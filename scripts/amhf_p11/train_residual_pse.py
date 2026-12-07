@@ -31,6 +31,7 @@ from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, S
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 
 from vkm_world.representations.world0.global_mechanics import GlobalAction
+from vkm_world.representations.world0.pse_decoder import ResidentPrecisionError
 from vkm_world.representations.world0.solver_capability import CholeskyBinding, classify, matrix_fingerprint
 from vkm_world.representations.world0.structured_pse import ResidentPSECarrier, UnifiedPhysicsPSE
 
@@ -1118,6 +1119,8 @@ def train(args, plan, model, device):
         finish("TRAINED")
     except NonfiniteTraining as error:
         finish("STOP_NONFINITE", committed_only=True, failure=str(error))
+    except ResidentPrecisionError as error:
+        finish("STOP_PRECISION", committed_only=True, failure=str(error))
     except (torch.OutOfMemoryError, MemoryError) as error:
         finish("STOP_RESOURCE", committed_only=True, failure=str(error))
     finally:
