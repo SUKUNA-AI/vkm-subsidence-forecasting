@@ -1,7 +1,11 @@
 """Sparse FP64 training operators and exact optimizer-boundary checkpoints."""
 
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 import os
 import random
 
@@ -13,6 +17,7 @@ import torch
 NATIVE_CURRICULUM = "full_domain_fixed_partition_v1"
 # Keep half the tasks on the inference anchor; alternate short and later PCG iterates.
 NATIVE_ITERATIONS = (0, 2, 0, 6)
+HP_POLICIES = ("resident-fp32-hp", "resident-bf16-static-hp")
 
 
 class NonfiniteTraining(FloatingPointError):
@@ -219,14 +224,40 @@ def _mode_scales(physics, residual, fine, coarse, *, packed=False):
 class ResidentCache:
     """Bound cache admission by explicit per-workset reservations."""
 
-    def __init__(self, budget_bytes):
+    def __init__(self, budget_bytes, *, host_budget_bytes=None):
         if type(budget_bytes) is not int or budget_bytes <= 0:
             raise ValueError("The resident cache needs a positive byte budget")
         self.budget_bytes = budget_bytes
+        self.host_budget_bytes = budget_bytes if host_budget_bytes is None else host_budget_bytes
+        if type(self.host_budget_bytes) is not int or self.host_budget_bytes <= 0:
+            raise ValueError("The host cache needs a positive byte budget")
         self.reserved_bytes = 0
         self.evictions = 0
         self.entries = OrderedDict()
         self.staging = None
+        self._host_lock = Lock()
+        self.host_entries = OrderedDict()
+        self.host_reserved_bytes = 0
+        self.host_evictions = 0
+
+    def get_host(self, key, reservation, build):
+        """Bound immutable CPU worksets separately from the device store."""
+        with self._host_lock:
+            if key in self.host_entries:
+                self.host_entries.move_to_end(key)
+                return self.host_entries[key][1]
+        if not 0 < reservation <= self.host_budget_bytes:
+            raise MemoryError("A native mechanical workset exceeds the host cache reservation")
+        # A miss must not block a concurrently consumed workset.
+        values = build()
+        with self._host_lock:
+            while self.host_reserved_bytes + reservation > self.host_budget_bytes:
+                _, (amount, _) = self.host_entries.popitem(last=False)
+                self.host_reserved_bytes -= amount
+                self.host_evictions += 1
+            self.host_entries[key] = reservation, values
+            self.host_reserved_bytes += reservation
+        return values
 
     def get(self, key, reservation, build):
         if key in self.entries:
@@ -249,6 +280,9 @@ class ResidentCache:
     def clear(self):
         self.entries.clear()
         self.reserved_bytes = 0
+        with self._host_lock:
+            self.host_entries.clear()
+            self.host_reserved_bytes = 0
 
 
 class PinnedStaging:
@@ -285,6 +319,136 @@ class PinnedStaging:
         self.slots[self.cursor] = buffer, event
         self.cursor = (self.cursor + 1) % len(self.slots)
         return tuple(result.unbind(0))
+
+
+@dataclass
+class _InputSlot:
+    ticket: object = None
+    active: bool = False
+    pinned: torch.Tensor | None = None
+    device: torch.Tensor | None = None
+    copied: torch.cuda.Event | None = None
+    consumed: torch.cuda.Event | None = None
+
+
+@dataclass(frozen=True)
+class _NativeBatchTicket:
+    slot: _InputSlot
+    batch: object
+    indices: tuple[int, ...]
+    epoch: int | None
+    future: Future
+
+
+@dataclass(frozen=True)
+class NativeDeviceRows:
+    """Borrowed inputs valid until the consumer has queued the complete backward pass."""
+
+    ticket: _NativeBatchTicket
+    arrays: tuple[torch.Tensor, ...]
+
+    def for_batch(self, batch, indices, epoch):
+        ticket = self.ticket
+        if (not ticket.slot.active or ticket.slot.ticket is not ticket or ticket.batch is not batch
+                or ticket.indices != tuple(indices) or ticket.epoch != epoch):
+            raise ValueError("Prefetched inputs do not bind this active physical minibatch")
+        return self.arrays
+
+
+class NativeBatchPipeline:
+    """Prepare physical examples on one host worker and stage H2D ahead of compute."""
+
+    def __init__(self, device, budget_bytes=64 * 1024**2):
+        if type(budget_bytes) is not int or budget_bytes < 16:
+            raise ValueError("The pipeline requires a positive two-slot byte budget")
+        self.device = torch.device(device)
+        self.capacity = budget_bytes // 16
+        self.stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
+        self.slots = [_InputSlot(), _InputSlot()]
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-curriculum")
+        self.closed = False
+        self.transferred_bytes = 0
+        self.reused_device_slots = 0
+
+    def submit(self, batch, indices, *, epoch=None):
+        if self.closed:
+            raise RuntimeError("The native batch pipeline has closed")
+        slot = next((item for item in self.slots if item.ticket is None), None)
+        if slot is None:
+            raise RuntimeError("Both input slots are leased")
+        selected = tuple(int(index) for index in indices)
+        if not selected:
+            raise ValueError("An input lease requires at least one physical task")
+        future = self.pool.submit(self._preload, slot, batch, selected, epoch)
+        ticket = _NativeBatchTicket(slot, batch, selected, epoch, future)
+        slot.ticket = ticket
+        return ticket
+
+    def _preload(self, slot, batch, selected, epoch):
+        with torch.profiler.record_function("AMHF.host_curriculum"):
+            arrays = batch.prepare_host(selected, epoch=epoch)
+        shape = (len(arrays), *arrays[0].shape)
+        if any(row.dtype != np.float64 or row.shape != arrays[0].shape for row in arrays):
+            raise ValueError("Native minibatch staging requires identical FP64 row carriers")
+        count = int(np.prod(shape))
+        if count > self.capacity:
+            raise MemoryError("A native minibatch exceeds the bounded input slots")
+        if self.stream is None:
+            return tuple(torch.from_numpy(row) for row in arrays)
+        if slot.pinned is None:
+            slot.pinned = torch.empty(self.capacity, dtype=torch.float64, pin_memory=True)
+            with torch.cuda.stream(self.stream):
+                slot.device = torch.empty(self.capacity, dtype=torch.float64, device=self.device)
+        if slot.copied is not None:
+            # Only the previous DMA can still own the pinned host bytes.
+            slot.copied.synchronize()
+            self.reused_device_slots += 1
+        host = slot.pinned[:count].view(shape)
+        for destination, source in zip(host, arrays, strict=True):
+            destination.copy_(torch.from_numpy(source))
+        with torch.profiler.record_function("AMHF.prefetched_H2D"), torch.cuda.stream(self.stream):
+            if slot.consumed is not None:
+                self.stream.wait_event(slot.consumed)
+            on_device = slot.device[:count].view(shape)
+            on_device.copy_(host, non_blocking=True)
+            slot.copied = torch.cuda.Event()
+            slot.copied.record(self.stream)
+        self.transferred_bytes += count * 8
+        return tuple(on_device.unbind(0))
+
+    @contextmanager
+    def consume(self, ticket):
+        slot = ticket.slot
+        if self.closed or not any(slot is item for item in self.slots) or slot.ticket is not ticket or slot.active:
+            raise RuntimeError("Input slot is not leased to this consumer")
+        stream = None
+        try:
+            arrays = ticket.future.result()
+            if self.stream is not None:
+                stream = torch.cuda.current_stream(self.device)
+                stream.wait_event(slot.copied)
+            slot.active = True
+            yield NativeDeviceRows(ticket, arrays)
+        finally:
+            if stream is not None:
+                slot.consumed = torch.cuda.Event()
+                slot.consumed.record(stream)
+            slot.active = False
+            slot.ticket = None
+
+    def close(self):
+        if self.closed:
+            return
+        if any(slot.active for slot in self.slots):
+            raise RuntimeError("Exit the active input lease before closing the pipeline")
+        self.closed = True
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.stream is not None:
+            for slot in self.slots:
+                for event in (slot.copied, slot.consumed):
+                    if event is not None:
+                        event.synchronize()
+        self.slots.clear()
 
 
 def partition_global_action(mechanics, capability):
@@ -336,6 +500,13 @@ class NativeSparseBatch:
         n = family.matrix.shape[0]
         self.weights = dict(plan["loss"])
         record = getattr(family, "record", {})
+        self.explicit_stages = tuple(record.get("solver_stages", ()))
+        if self.explicit_stages:
+            if not self.native_curriculum or not callable(getattr(family, "sample_solver_stage", None)):
+                raise ValueError("An explicit native curriculum requires its task-stage ledger")
+            if any(type(stage) is not int and stage not in ("protected", "global", "local")
+                   or type(stage) is int and stage not in (0, 4, 12, 24, 48) for stage in self.explicit_stages):
+                raise ValueError("Unknown explicit native curriculum stage")
         self.scope = dict(carrier=getattr(family, "carrier_id", record.get("family", digest[:12])),
                           n=self.n, dofs=n,
                           operator_sha256=digest, nnz=family.matrix.nnz, dt_s=family.dt_s,
@@ -349,6 +520,8 @@ class NativeSparseBatch:
             self.scope.update(native_curriculum=native_curriculum, pcg_iteration_stages=NATIVE_ITERATIONS,
                               global_partition_seed=("bound" if getattr(family, "global_action", None) is not None
                                                      else "partition_galerkin_unity"))
+        if self.explicit_stages:
+            self.scope.update(explicit_solver_stages=self.explicit_stages, untagged_parent_base="protected")
         if not self.scope["metrics_supported"]["surface"]:
             self.weights.pop("surface", None)
         self.weights.pop("ports", None)
@@ -356,12 +529,11 @@ class NativeSparseBatch:
         if self.native_curriculum:
             self.reservation += int(family.matrix.nnz * 16 + n * 128)
         self.model_signature = model.signature
+        self._host_build_lock = Lock()
+        self._cpu_solver_lock = Lock()
 
-    def workset(self, model):
+    def _host_workset(self):
         from vkm_world.representations.world0.pse_full_domain import build_full_domain
-
-        if model.signature != self.model_signature:
-            raise ValueError("Comparisons on a native workset require an explicit separately bound model")
 
         def build():
             case = self.family
@@ -370,18 +542,37 @@ class NativeSparseBatch:
             domain = build_full_domain(case.matrix, case.raw_addresses, protected=case.protected,
                                        coordinate_scale=case.coordinate_scale, xyz=case.xyz,
                                        history_mask=getattr(case, "history_mask", None) if material is None else None,
-                                       partition_size=self.partition_size, levels=model.signature["levels"],
+                                       partition_size=self.partition_size, levels=self.model_signature["levels"],
                                        carrier_id=self.scope["carrier"], **context)
-            resident = domain.resident(model, device=self.device, capability=case.capability)
             frame = domain.frame(case.U, case.Q, dt_s=case.dt_s)
+            return domain, frame, self._curriculum_operators(domain.mechanics)
+
+        key = (self.scope["operator_sha256"], id(self), self.native_curriculum)
+        with self._host_build_lock:
+            return self.cache.get_host(key, self.reservation, build)
+
+    def workset(self, model):
+        if model.signature != self.model_signature:
+            raise ValueError("Comparisons on a native workset require an explicit separately bound model")
+
+        def build():
+            case = self.family
+            domain, frame, curriculum = self._host_workset()
+            try:
+                resident = domain.resident(model, device=self.device, capability=case.capability)
+            finally:
+                # The device workset owns these tensors after construction.
+                # Host-only worksets must not pin stale device cache entries.
+                domain.binding.graph._tensor_cache.clear()
+                domain.binding._port_tensors.clear()
             goals = getattr(case, "goals", None)
             if goals is not None and goals.shape[1] != case.matrix.shape[0] and goals.shape[0] == case.matrix.shape[0]:
                 goals = goals.T
             objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
                                         goal_floor_m=self.goal_floor_m)
-            return resident, frame, objective, self._curriculum_operators(domain.mechanics), domain, OrderedDict()
+            return resident, frame, objective, curriculum, domain, OrderedDict()
 
-        key = (self.scope["operator_sha256"], id(self.family), model.schema.digest, self.native_curriculum,
+        key = (self.scope["operator_sha256"], id(self), model.schema.digest, self.native_curriculum,
                self.execution_policy)
         return self.cache.get(key, self.reservation, build)
 
@@ -395,9 +586,45 @@ class NativeSparseBatch:
         if global_action is None:
             global_action = partition_global_action(mechanics, self.family.capability)
         seed = FixedPartitionSeed(mechanics, global_action)
-        pcg = EquilibratedPcg(self.family.matrix, self.family.capability, max(NATIVE_ITERATIONS),
+        cap = max((*NATIVE_ITERATIONS, *(stage for stage in self.explicit_stages if type(stage) is int)))
+        pcg = EquilibratedPcg(self.family.matrix, self.family.capability, cap,
                               partition_mechanics=mechanics)
         return seed, pcg
+
+    def _trial_state(self, load, index, epoch, seed, pcg):
+        explicit = bool(self.explicit_stages) and epoch is not None
+        if explicit:
+            from vkm_world.representations.world0.forecast_learning import best_residual_line
+
+            stage = self.family.sample_solver_stage(index)
+            if isinstance(stage, bool) or (stage is not None and stage not in self.explicit_stages):
+                raise ValueError("A task refers to a native stage outside the bound curriculum")
+            if stage is None or isinstance(stage, str):
+                mechanics = seed.mechanics
+                protected, remaining = mechanics.complement_rhs(load)
+                if stage in (None, "protected"):
+                    return protected
+                if stage == "global":
+                    candidate = seed.global_action(load, operator_sha256=seed.operator_sha256)
+                else:
+                    candidate = protected + mechanics.local_precondition(remaining)
+                projected, _ = mechanics.complement_rhs(load, candidate)
+                return best_residual_line(mechanics.decoder.matrix, load, protected, projected - protected)
+            iterations = stage
+        else:
+            iterations = 0 if epoch is None else NATIVE_ITERATIONS[(index + epoch) % len(NATIVE_ITERATIONS)]
+        anchor = seed(load, operator_sha256=seed.operator_sha256)
+        if not iterations:
+            return anchor
+        with self._cpu_solver_lock:
+            trial = pcg.bounded_iterate(load, anchor, iterations)
+            stopped_at_cap = pcg.last_run["status"] > 0
+        if explicit or stopped_at_cap:
+            # Recover exact protected work after truncation. For the legacy
+            # rotating sampler, use the anchor if PCG has already converged.
+            trial, _ = seed.mechanics.complement_rhs(load, trial)
+            return trial
+        return anchor
 
     def host_rows(self, indices):
         if hasattr(self.family, "sample_batch"):
@@ -409,45 +636,49 @@ class NativeSparseBatch:
             raise NonfiniteTraining("A generated native teacher or load is nonfinite")
         return rhs, teacher
 
-    def prepare(self, model, indices, *, epoch=None, host_rows=None):
+    def prepare_host(self, indices, *, epoch=None, host_rows=None):
+        """Resolve teachers and deterministic trial motion entirely on the host."""
+        selected = tuple(indices)
+        with torch.profiler.record_function("AMHF.host_examples"):
+            rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
+        arrays = (rhs, teacher)
+        if self.native_curriculum:
+            _, _, curriculum = self._host_workset()
+            seed, pcg = curriculum
+            baselines = [self._trial_state(load, index, epoch, seed, pcg)
+                         for index, load in zip(selected, rhs, strict=True)]
+            arrays += (np.stack(baselines),)
+        return arrays
+
+    def prepare(self, model, indices, *, epoch=None, host_rows=None, device_rows=None, retain_staged_frames=False):
         carrier, frame, physics, curriculum, domain, resident_frames = self.workset(model)
         if self.resident_hot_path and isinstance(indices, torch.Tensor) and indices.device.type != "cpu":
             raise ValueError("Resident training sample IDs must be selected on the host")
         selected = indices.tolist() if isinstance(indices, torch.Tensor) else list(indices)
-        with torch.profiler.record_function("AMHF.host_examples"):
-            rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
-        arrays = (rhs, teacher)
-        if curriculum is not None:
-            seed, pcg = curriculum
-            baselines = []
-            for index, load in zip(selected, rhs, strict=True):
-                initial = seed(load, operator_sha256=seed.operator_sha256)
-                iterations = 0 if epoch is None else NATIVE_ITERATIONS[(index + epoch) % len(NATIVE_ITERATIONS)]
-                if iterations:
-                    trial = pcg.bounded_iterate(load, initial, iterations)
-                    if pcg.last_run["status"] > 0:
-                        # Recover protected work after truncation. Once PCG has
-                        # converged, use the anchor rather than fitting its noise.
-                        initial, _ = seed.mechanics.complement_rhs(load, trial)
-                baselines.append(initial)
-            arrays += (np.stack(baselines),)
-        with torch.profiler.record_function("AMHF.batch_ingress"):
-            if self.resident_hot_path and self.device.type == "cuda":
-                if self.cache.staging is None:
-                    self.cache.staging = PinnedStaging(self.device)
-                transferred = self.cache.staging.copy(arrays)
-            else:
-                transferred = tuple(torch.as_tensor(a, dtype=torch.float64, device=self.device) for a in arrays)
+        if device_rows is not None:
+            if host_rows is not None:
+                raise ValueError("Choose one physical input source per minibatch")
+            transferred = device_rows.for_batch(self, selected, epoch)
+        else:
+            arrays = self.prepare_host(selected, epoch=epoch, host_rows=host_rows)
+            with torch.profiler.record_function("AMHF.batch_ingress"):
+                if self.resident_hot_path and self.device.type == "cuda":
+                    if self.cache.staging is None:
+                        self.cache.staging = PinnedStaging(self.device)
+                    transferred = self.cache.staging.copy(arrays)
+                else:
+                    transferred = tuple(torch.as_tensor(a, dtype=torch.float64, device=self.device) for a in arrays)
         r, target = transferred[:2]
         base = transferred[2] if curriculum is not None else physics.protected_base(r)
         residual = r - physics.operator(base)
         frames = (frame,) * len(selected)
         if self.resident_hot_path:
             def staged(index):
+                parent = self.family.sample_parent_index(index) if hasattr(self.family, "sample_parent_index") else index
                 u, q = (self.family.sample_state(index) if self.native_curriculum and hasattr(self.family, "sample_state")
                         else (self.family.U, self.family.Q))
                 is_default = u is self.family.U and q is self.family.Q
-                key = None if is_default else index
+                key = None if is_default else parent
                 if key not in resident_frames:
                     physical = frame if is_default else domain.frame(u, q, dt_s=self.family.dt_s)
                     resident_frames[key] = carrier.stage_frame(physical, time_step_s=self.family.dt_s)
@@ -457,8 +688,10 @@ class NativeSparseBatch:
                 return resident_frames[key]
 
             with torch.profiler.record_function("AMHF.resident_pack"):
-                prepared = carrier.pack_device(tuple(staged(index) for index in selected), residual)
-            return carrier, prepared, target, r, base, residual, physics
+                staged_frames = tuple(staged(index) for index in selected)
+                prepared = carrier.pack_device(staged_frames, residual)
+            result = carrier, prepared, target, r, base, residual, physics
+            return (*result, staged_frames) if retain_staged_frames else result
         if self.native_curriculum and hasattr(self.family, "sample_state"):
             frames = []
             for index in selected:
@@ -472,27 +705,43 @@ class NativeSparseBatch:
     def _decoded_modes(self, model, carrier, prepared, physics):
         with torch.autocast(self.device.type, dtype=torch.bfloat16,
                             enabled=self.execution_policy == "resident-bf16"):
-            precision = {"neural_precision": "bf16-static"} if self.execution_policy == "resident-bf16-static" else {}
-            modes = model(carrier, prepared, separate_overlap=True, **precision)
+            options = {}
+            if self.execution_policy in ("resident-bf16-static", "resident-bf16-static-hp"):
+                options["neural_precision"] = "bf16-static"
+            if self.execution_policy in HP_POLICIES:
+                options["fast_graph"] = True
+            modes = model(carrier, prepared, separate_overlap=True, **options)
         if self.resident_hot_path:
             return physics.correction(torch.cat(modes).double()).chunk(2)
         return tuple(physics.correction(mode.double()) for mode in modes)
 
-    def loss(self, model, indices, *, epoch=0, host_rows=None):
-        carrier, prepared, target, rhs, base, residual, physics = self.prepare(model, indices, epoch=epoch,
-                                                                               host_rows=host_rows)
+    def loss(self, model, indices, *, epoch=0, host_rows=None, device_rows=None, unroll_steps=0):
+        if type(unroll_steps) is not int or unroll_steps not in (0, 1, 2):
+            raise ValueError("Native rollout permits zero, one or two additional corrector steps")
+        if unroll_steps and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
+            raise ValueError("Additional native corrector steps require the HP protected curriculum")
+        carrier, prepared, target, rhs, base, residual, physics, *staged = self.prepare(
+            model, indices, epoch=epoch, host_rows=host_rows, device_rows=device_rows,
+            retain_staged_frames=bool(unroll_steps))
         if not self.native_curriculum:
             return physics.loss(base + physics.correction(model(carrier, prepared).double()), rhs, target)
-        fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
-        scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)
-        trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
-        correction_target = target - base
-        if self.resident_hot_path:
-            return physics.paired_loss(fine + coarse, trial, residual, correction_target)
-        # Train both deployed directions and calibrated raw action. A zero
-        # nonnegative step remains learnable through the raw objective.
-        return .5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
-                     + physics.loss(trial, residual, correction_target))
+        losses = []
+        for step in range(unroll_steps + 1):
+            fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
+            scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)
+            trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+            correction_target = target - base
+            if self.resident_hot_path:
+                losses.append(physics.paired_loss(fine + coarse, trial, residual, correction_target))
+            else:
+                # The raw objective also trains modes whose safeguarded step is zero.
+                losses.append(.5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
+                                    + physics.loss(trial, residual, correction_target)))
+            if step < unroll_steps:
+                base = base + trial.detach()
+                residual = rhs - physics.operator(base)
+                prepared = carrier.pack_device(staged[0], residual)
+        return torch.stack(losses).mean() if unroll_steps else losses[0]
 
     @torch.no_grad()
     def selection_rows(self, model, indices):
