@@ -69,6 +69,16 @@ def run(args):
     model = UnifiedPhysicsPSE(residual_conditioned=True, full_domain=True, width=signature["width"],
                               processor_size=signature["processor_size"], levels=signature["levels"]).to(device).eval()
     load_schema_checkpoint(model, weights)
+    precision = weights["run_config"].get("execution_policy", "reference")
+    if args.native_library or args.native_library_sha256:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "amhf_p11"))
+        from train_residual_pse import load_training_library
+
+        load_training_library(args.native_library, args.native_library_sha256, device)
+        if weights["run_config"].get("native_library_sha256") != args.native_library_sha256:
+            raise ValueError("Frozen weights are bound to different native runtime bytes")
     args.output.mkdir(parents=True, exist_ok=False)
     output = []
     for family in load_family(args.bank, args.split):
@@ -111,14 +121,18 @@ def run(args):
         def proposal(rhs, *, local=False, ablate=False, separate=False):
             return model.propose(resident, frame, rhs, operator_sha256=decoder.operator_sha256,
                                  time_step_s=family.dt_s, global_action=anchor if local else None,
-                                 ablate_overlap=ablate, separate_overlap=separate)
+                                 ablate_overlap=ablate, separate_overlap=separate,
+                                 resident_inference=precision != "reference",
+                                 neural_precision={"resident-bf16": "bf16",
+                                                   "resident-bf16-static": "bf16-static"}.get(precision, "fp32"))
 
         rows = []
+        base_frame = frame
         for index in range(min(args.count, family.task_count)):
             rhs, target = family.sample(index)
             if hasattr(family, "sample_state"):
                 u, q = family.sample_state(index)
-                frame = case.frame(u, q, dt_s=family.dt_s)
+                frame = base_frame if u is family.U and q is family.Q else case.frame(u, q, dt_s=family.dt_s)
             oracle_action = a @ target
             native_action = gpu_operator(torch.as_tensor(target[None, :], dtype=torch.float64, device=device))
             sparse_parity = float(np.linalg.norm(native_action[0].cpu().numpy() - oracle_action)
@@ -161,7 +175,7 @@ def run(args):
     put(args.output / "NATIVE_NUMERICAL_READBACK.json", dict(
         status="SCOPED_NUMERICAL_CONTROL", scope="Whole operator, fixed original state, no physical calendar commit",
         split=args.split, device=str(device), bank_sha256=args.bank_sha256, checkpoint_sha256=args.checkpoint_sha256,
-        optimizer_step=step, families=output,
+        optimizer_step=step, families=output, execution_policy=precision,
         cuda_peak_reserved_bytes=None if device.type != "cuda" else torch.cuda.max_memory_reserved(device)))
 
 
@@ -173,6 +187,8 @@ if __name__ == "__main__":
         cli.add_argument(f"--{name}-sha256", required=True)
     cli.add_argument("--split", choices=("train", "dev", "independent"), default="independent")
     cli.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    cli.add_argument("--native-library", type=Path)
+    cli.add_argument("--native-library-sha256")
     cli.add_argument("--count", type=int, choices=range(1, 9), default=3)
     cli.add_argument("--maxiter", type=int, choices=range(4, 257), default=64)
     run(cli.parse_args())
