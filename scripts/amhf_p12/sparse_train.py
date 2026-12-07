@@ -131,10 +131,14 @@ class SparseObjective:
     def errors(self, value, rhs, target, *, training=False, energy_ref=None):
         error = value - target
         residual = self.operator(value) - rhs
-        norm2 = lambda x: x.square().sum(1)
-        rhs2, target2 = norm2(rhs), norm2(target)
         if energy_ref is None:
             energy_ref = (self.operator(target) * target).sum(1)
+        return self._errors_from_forces(error, rhs, target, residual, self.operator(error),
+                                       energy_ref, training=training)
+
+    def _errors_from_forces(self, error, rhs, target, residual, error_force, energy_ref, *, training):
+        norm2 = lambda x: x.square().sum(1)
+        rhs2, target2 = norm2(rhs), norm2(target)
         zeros = torch.zeros_like(rhs2)
         surface = zeros
         if self.goals is not None:
@@ -155,7 +159,7 @@ class SparseObjective:
             residual=self._ratio(norm2(residual), rhs2),
             weighted_residual=self._ratio(norm2(residual * self.root_invdiag), norm2(rhs * self.root_invdiag)),
             motion=self._ratio(norm2(error), target2),
-            energy=self._ratio((self.operator(error) * error).sum(1).clamp_min(0.), energy_ref),
+            energy=self._ratio((error_force * error).sum(1).clamp_min(0.), energy_ref),
             surface=surface, ports=ports,
             protected=self._ratio(norm2(self.protected.transpose(residual)), rhs2 * self.protected_norm2),
         )
@@ -174,9 +178,42 @@ class SparseObjective:
         energy_ref = (self.operator(target) * target).sum(1)
         errors = self.errors(torch.cat((raw, guarded)), torch.cat((rhs, rhs)),
                              torch.cat((target, target)), training=True, energy_ref=energy_ref.repeat(2))
+        return self._paired_weighted_loss(errors)
+
+    def _paired_weighted_loss(self, errors):
         raw_residual, guarded_residual = errors["residual"].chunk(2)
         errors["residual"] = torch.cat((raw_residual.log1p(), guarded_residual))
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
+
+    def protected_pair(self, fine, coarse, rhs, target):
+        """Share fixed RHS and the differentiable error action across the two losses."""
+        with torch.no_grad():
+            fine_force, coarse_force, target_force = self.operator(torch.cat((fine, coarse, target))).chunk(3)
+            images = torch.stack((fine_force, coarse_force), dim=1)
+            scales = _scales_from_images(rhs, images)
+            teacher_defect = target_force - rhs
+            energy_ref = (target_force * target).sum(1)
+
+        guarded = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+        values = torch.cat((fine + coarse, guarded))
+        paired_target, paired_rhs = target.repeat(2, 1), rhs.repeat(2, 1)
+        # Evaluate A(v - d*) directly. Both energy and residual use this action and
+        # its single CSR adjoint. Neither depends on subtracting two large A images.
+        error = values - paired_target
+        error_force = self.operator(error)
+        residual = error_force + teacher_defect.repeat(2, 1)
+        with torch.no_grad():
+            norm = lambda rows: torch.linalg.vector_norm(rows, dim=1)
+            rhs_norm = norm(rhs).repeat(2)
+            force_scale = norm(error_force) + norm(target_force).repeat(2) + rhs_norm
+            sensitive = (norm(residual) <= torch.maximum(1e-10 * rhs_norm,
+                         256 * torch.finfo(torch.float64).eps * force_scale))
+        # Around the strict residual scale, keep the direct original-force evaluation.
+        if bool(sensitive.any()):
+            residual = torch.where(sensitive[:, None], self.operator(values) - paired_rhs, residual)
+        errors = self._errors_from_forces(error, paired_rhs, paired_target, residual, error_force,
+                                         energy_ref.repeat(2), training=True)
+        return self._paired_weighted_loss(errors), guarded
 
 
 @torch.no_grad()
@@ -186,6 +223,11 @@ def _mode_scales(physics, residual, fine, coarse, *, packed=False):
         images = torch.stack(physics.operator(torch.cat((fine, coarse))).chunk(2), dim=1)
     else:
         images = torch.stack((physics.operator(fine), physics.operator(coarse)), dim=1)
+    return _scales_from_images(residual, images)
+
+
+@torch.no_grad()
+def _scales_from_images(residual, images):
     norms = torch.linalg.vector_norm(images, dim=2)
     usable = (norms > 0) & torch.isfinite(norms)
     safe_norms = torch.where(usable, norms, 1.)
@@ -718,11 +760,14 @@ class NativeSparseBatch:
             return physics.correction(torch.cat(modes).double()).chunk(2)
         return tuple(physics.correction(mode.double()) for mode in modes)
 
-    def loss(self, model, indices, *, epoch=0, host_rows=None, device_rows=None, unroll_steps=0):
+    def loss(self, model, indices, *, epoch=0, host_rows=None, device_rows=None, unroll_steps=0,
+             reuse_actions=False):
         if type(unroll_steps) is not int or unroll_steps not in (0, 1, 2):
             raise ValueError("Native rollout permits zero, one or two additional corrector steps")
         if unroll_steps and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
             raise ValueError("Additional native corrector steps require the HP protected curriculum")
+        if reuse_actions and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
+            raise ValueError("Sparse action reuse requires the HP protected curriculum")
         carrier, prepared, target, rhs, base, residual, physics, *staged = self.prepare(
             model, indices, epoch=epoch, host_rows=host_rows, device_rows=device_rows,
             retain_staged_frames=bool(unroll_steps))
@@ -731,15 +776,19 @@ class NativeSparseBatch:
         losses = []
         for step in range(unroll_steps + 1):
             fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
-            scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)
-            trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
             correction_target = target - base
-            if self.resident_hot_path:
-                losses.append(physics.paired_loss(fine + coarse, trial, residual, correction_target))
+            if reuse_actions:
+                loss, trial = physics.protected_pair(fine, coarse, residual, correction_target)
+                losses.append(loss)
             else:
-                # The raw objective also trains modes whose safeguarded step is zero.
-                losses.append(.5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
-                                    + physics.loss(trial, residual, correction_target)))
+                scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)
+                trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+                if self.resident_hot_path:
+                    losses.append(physics.paired_loss(fine + coarse, trial, residual, correction_target))
+                else:
+                    # The raw objective also trains modes whose safeguarded step is zero.
+                    losses.append(.5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
+                                        + physics.loss(trial, residual, correction_target)))
             if step < unroll_steps:
                 base = base + trial.detach()
                 residual = rhs - physics.operator(base)

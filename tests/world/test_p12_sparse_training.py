@@ -182,6 +182,45 @@ def test_training_mode_safeguard_matches_original_force_solve():
         assert np.linalg.norm(r - a @ selected) <= np.linalg.norm(r) + 1e-13
 
 
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_packed_force_reuse_matches_original_objective_and_adjoint(sensitive):
+    from scipy.linalg import cholesky
+    from types import SimpleNamespace
+
+    from sparse_train import _mode_scales
+
+    matrix = sparse.csr_matrix([[7., -3., 1.], [-3., 6., 0.], [1., 0., 4.]])
+    protected = sparse.csr_matrix(np.ones((3, 1)))
+    decoder = SimpleNamespace(matrix=matrix, lift=sparse.eye(3, format="csr"), protected=protected,
+                              lower=cholesky((protected.T @ matrix @ protected).toarray(), lower=True))
+    goal = sparse.csr_matrix([[0., -1., 1.]])
+    objective = SparseObjective(decoder, device=torch.device("cpu"), goals=goal, ports=goal,
+                                weights={name: 1. for name in ("residual", "weighted_residual", "motion",
+                                                               "energy", "surface", "ports", "protected")})
+    target = torch.tensor([[2., 1., -3.], [1., 3., 9.]], dtype=torch.float64)
+    rhs = objective.operator(target)
+    fine = torch.tensor([[1., 5., -4.], [-6., 2., 1.]], dtype=torch.float64, requires_grad=True)
+    coarse = (target - fine if sensitive else fine.flip(1) * .75).detach().requires_grad_()
+    scales = _mode_scales(objective, rhs, fine, coarse, packed=True)
+    guarded = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
+    expected = objective.paired_loss(fine + coarse, guarded, rhs, target)
+    reference = torch.autograd.grad(expected, (fine, coarse))
+    operator, batch_counts = objective.operator, []
+
+    def counted(rows):
+        batch_counts.append(len(rows))
+        return operator(rows)
+
+    objective.operator = counted
+    actual, trial = objective.protected_pair(fine, coarse, rhs, target)
+    gradient = torch.autograd.grad(actual, (fine, coarse))
+    assert batch_counts == ([6, 4, 4] if sensitive else [6, 4])
+    torch.testing.assert_close(trial, guarded, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    for result, wanted in zip(gradient, reference, strict=True):
+        torch.testing.assert_close(result, wanted, atol=1e-12, rtol=1e-12)
+
+
 @pytest.mark.amhf_model_runtime
 def test_native_curriculum_anchors_and_samples_actual_pcg_iterates():
     from types import SimpleNamespace
