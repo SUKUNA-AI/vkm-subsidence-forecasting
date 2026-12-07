@@ -44,6 +44,24 @@ def test_operator_variants_are_grouped_and_split_checks_provenance():
                                                             state=key("held"), predictors=()), split="train")]))
 
 
+def test_related_state_is_checked_against_every_split():
+    dev = row("B08", 2, operator=key("A"), state=key("dev-state"), predictors=(key("dev-parent"),))
+    related = dict(family="B17", state={"sha256": key("b17-state")}, clock_s=bank.CUTOFF - 1)
+    train = dict(row("B16", 4, operator=key("B"), state=key("b16-state")), related_physical_state=related)
+    bank.validate_split(dict(schema=bank.STREAMING_SCHEMA, families=[dev, train]))
+
+    for shared in (dev["state"]["sha256"], dev["predictor_state_sha256"][0]):
+        changed = dict(train, related_physical_state=dict(related, state={"sha256": shared}))
+        for order in ([dev, changed], [changed, dev]):
+            with pytest.raises(ValueError, match="Physical provenance crosses"):
+                bank.validate_split(dict(schema=bank.STREAMING_SCHEMA, families=order))
+
+    for changed in (dict(related, family="B08"), dict(related, family="B18"), dict(related, clock_s=bank.CUTOFF)):
+        with pytest.raises(ValueError, match="Related physical state crosses"):
+            bank.validate_split(dict(schema=bank.STREAMING_SCHEMA,
+                                     families=[dev, dict(train, related_physical_state=changed)]))
+
+
 def test_streaming_load_preserves_signed_fp64_labels_and_detects_tampering(tmp_path):
     matrix = sparse.diags([2., 3., 5.], format="csr")
     matrix_path = tmp_path / "matrix.npz"

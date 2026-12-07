@@ -190,8 +190,16 @@ def validate_split(doc):
                 or schema == SCHEMA and family in {"B16", "B17"}):
             raise ValueError("A source family crosses a physical split or origin")
         seen.add(variant)
-        for key in (("operator", row["matrix"]["matrix_digest"]), ("state", row["state"]["sha256"]),
-                    ("group", row["group"]), *(("state", key) for key in row.get("predictor_state_sha256", ()))):
+        states = [row["state"]["sha256"], *row.get("predictor_state_sha256", ())]
+        related = row.get("related_physical_state")
+        if related is not None:
+            related_family = related["family"]
+            if (schema != STREAMING_SCHEMA or FAMILY_SPLIT.get(related_family) != split
+                    or FAMILY_GROUP.get(related_family) != row["group"] or related["clock_s"] >= CUTOFF):
+                raise ValueError("Related physical state crosses a physical split or origin")
+            states.append(related["state"]["sha256"])
+        for key in (("operator", row["matrix"]["matrix_digest"]), ("group", row["group"]),
+                    *(("state", state_sha) for state_sha in states)):
             previous = provenance_split.setdefault(key, split)
             if previous != split:
                 raise ValueError("Physical provenance crosses an operator-family split")
