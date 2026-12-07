@@ -35,13 +35,15 @@ def assess(batches, model):
 
 def gradient_alignment(batch, model):
     """One fixed diagnostic backward per component, outside the timed updates."""
-    carrier, packed, target, rhs, anchor, remainder, physics = batch.prepare(model, torch.tensor([0]), epoch=1)
+    indices = torch.arange(min(batch.n, 4))
+    carrier, packed, target, _, anchor, remainder, physics = batch.prepare(model, indices, epoch=1)
     fine, coarse = (physics.correction(mode.double())
                     for mode in model(carrier, packed, separate_overlap=True))
     scales = _mode_scales(physics, remainder, fine, coarse)
-    raw = physics.errors(anchor + fine + coarse, rhs, target, training=True)
-    guarded = physics.errors(anchor + fine * scales[:, 0, None] + coarse * scales[:, 1, None],
-                             rhs, target, training=True)
+    correction_target = target - anchor
+    raw = physics.errors(fine + coarse, remainder, correction_target, training=True)
+    guarded = physics.errors(fine * scales[:, 0, None] + coarse * scales[:, 1, None],
+                             remainder, correction_target, training=True)
     objectives = {"raw_residual": raw["residual"].log1p().mean(), "guarded_residual": guarded["residual"].mean(),
                   **{name: guarded[name].mean() for name in ("weighted_residual", "energy", "motion", "surface")}}
     parameters = tuple(model.parameters())
@@ -51,7 +53,9 @@ def gradient_alignment(batch, model):
         vectors[label] = torch.cat([(torch.zeros_like(p) if g is None else g).flatten().double()
                                     for p, g in zip(parameters, derivatives, strict=True)])
     norms = {label: float(vector.norm()) for label, vector in vectors.items()}
-    return dict(norms=norms, cosine={left: {right: float(u @ v) / (norms[left] * norms[right])
+    return dict(carrier=batch.scope["carrier"], indices=indices.tolist(),
+                active_guarded_modes=int((scales != 0.).any(dim=1).sum()),
+                norms=norms, cosine={left: {right: float(u @ v) / (norms[left] * norms[right])
                                            if norms[left] and norms[right] else None for right, v in vectors.items()}
                                    for left, u in vectors.items()},
                 port_loss="NOT_RUN_NO_QUALIFIED_INTERFACE_MAP")
@@ -115,7 +119,7 @@ def run(args):
     data = build_groups(plan, initial, cpu, ("train", "dev"), args=binding)
     starting = assess(data["dev"], initial)
     initial.train()
-    alignment = gradient_alignment(data["train"][0], initial)
+    alignment = [gradient_alignment(batch, initial) for batch in data["train"]]
     rng = np.random.default_rng(args.seed)
     schedule = [(i % len(data["train"]), rng.integers(data["train"][i % len(data["train"])].n,
                                                      size=args.batch_size).tolist()) for i in range(args.steps)]
