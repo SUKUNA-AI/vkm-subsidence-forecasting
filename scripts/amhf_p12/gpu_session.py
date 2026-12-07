@@ -160,6 +160,10 @@ def check_warm_development(ready, initial, frozen, record):
 def check_long_training(command, ready):
     """Bind the owner-approved run to the full-bank selection and exact learner settings."""
     launch = ready["launch"]
+    reuse_actions = launch.get("reuse_actions", False)
+    if type(reuse_actions) is not bool or command.count("--reuse-actions") != int(reuse_actions):
+        raise ValueError("The FP64 sparse action policy differs from readiness")
+    command = [arg for arg in command if arg != "--reuse-actions"]
     if (len(command) < 3 or command[0] != "train" or (len(command) - 3) % 2
             or launch["selection_policy"] != "p12-full-dev"):
         raise ValueError("The corrected P12 launch requires the full-development training entry")
@@ -168,7 +172,8 @@ def check_long_training(command, ready):
         raise ValueError("The requested positional training plan differs from readiness")
     keys, values = command[3::2], command[4::2]
     supplied = dict(zip(keys, values, strict=True))
-    expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()}
+    expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()
+                if key != "reuse_actions"}
     expected.update({"--bank": ready["bank"]["path"], "--bank-sha256": ready["bank"]["sha256"], "--device": "cuda"})
     initial = ready["warm_initialization"]
     incumbent = ready["incumbent_receipt"]
@@ -219,7 +224,8 @@ def check_long_training(command, ready):
                              ready.get("resume_config"), immutable_sha=None if frozen is None else incumbent_sha,
                              warm_source_step=initial.get("source_optimizer_step"))
     return [command[0], str(plan_path), str(model_path),
-            *(arg for key in keys for arg in (key, supplied[key]))]
+            *(arg for key in keys for arg in (key, supplied[key])),
+            *(["--reuse-actions"] if reuse_actions else [])]
 
 
 def child(manifest_file):
