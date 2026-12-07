@@ -63,7 +63,7 @@ class TrainRows:
         return list(ids)
 
     def loss(self, model, ids, *, epoch, host_rows=None):
-        assert epoch == 1
+        assert epoch >= 1
         if host_rows is not None:
             assert host_rows == ids.tolist()
         return (model.weight - (ids.float().mean() + torch.rand(()) + 1.)).square().mean()
@@ -209,6 +209,25 @@ def test_stagnation_requires_flat_full_development_after_complete_epoch():
     assert training.flat_development_window(window, 24)["relative_spread"] < .002
     for changed in (dict(epoch=1), dict(best=True), dict(selection={"score": .8})):
         assert training.flat_development_window([{**window[0], **changed}, *window[1:]], 24) is None
+
+
+def test_stagnation_restores_the_terminal_optimizer_boundary(tmp_path, training_case):
+    args, plan_data, cpu, _ = training_case
+    output = tmp_path / "stagnation"
+    torch.manual_seed(42)
+    initial = args(output, None, stale_validation_limit=2)
+    initial.epochs = 5
+    training.train(initial, plan_data, ToyModel(), cpu)
+    report = json.loads((output / "TRAINING.json").read_bytes())
+    assert report["status"] == "STOP_STAGNATION"
+    assert report["stagnation"] == {"full_development_checks": 2, "relative_spread": 0.,
+                                    "first_step": 3, "last_step": 4}
+    before = training.digest(output / "last.pt")
+    resume = args(output, None, resume=True, stale_validation_limit=2)
+    resume.epochs = 5
+    training.train(resume, plan_data, ToyModel(), cpu)
+    assert training.digest(output / "last.pt") == before
+    assert json.loads((output / "TRAINING.json").read_bytes())["status"] == "STOP_STAGNATION"
 
 
 def test_failed_cold_start_preserves_final_path_and_existing_data(tmp_path, training_case, monkeypatch):
