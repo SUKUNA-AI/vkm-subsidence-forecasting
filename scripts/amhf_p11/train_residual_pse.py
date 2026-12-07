@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import file_digest, sha256
 from math import cos, pi
@@ -42,6 +43,7 @@ SHAPES = ((2, 2, 2), (3, 2, 2), (3, 3, 2), (3, 3, 3), (4, 3, 3), (4, 4, 3))
 CONTRASTS = (1., 3., 12., 50., 200., 1000., 5000., 50000.)
 AMPLITUDES = (1e-10, 1e-7, 1e-4, .01, 1., 10., 100., 1000.)
 METRICS = ("residual", "weighted_residual", "motion", "energy", "surface", "ports", "protected")
+EXECUTION_POLICIES = ("reference", "resident-fp32", "resident-bf16")
 
 
 def digest(path):
@@ -584,7 +586,8 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
                     if getattr(family, "manufactured", False) else args.partition_size),
                     goal_floor_m=PROTECTED_GOAL_TOLERANCE_M, **(
                         {"native_curriculum": CURRICULUM}
-                        if getattr(args, "selection_policy", None) == FULL_DEV_POLICY else {}))
+                        if getattr(args, "selection_policy", None) == FULL_DEV_POLICY else {}),
+                    execution_policy=getattr(args, "execution_policy", "reference"))
                 for family in exact
             ]
     else:
@@ -681,6 +684,12 @@ def train(args, plan, model, device):
         native_sources = native["sources"]
     bank_sha = check_bank(args)
     full_dev = getattr(args, "selection_policy", None) == FULL_DEV_POLICY
+    execution_policy = getattr(args, "execution_policy", "reference")
+    optimized = execution_policy != "reference"
+    if optimized and not full_dev:
+        raise ValueError("Resident precision policies require the whole-domain native curriculum")
+    if execution_policy == "resident-bf16" and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("BF16 neural execution requires device-native BF16 support")
     initial_sha = digest(args.initial_checkpoint) if args.initial_checkpoint else None
     if full_dev:
         if not (bank_sha and plan["model"].get("full_domain")):
@@ -700,7 +709,8 @@ def train(args, plan, model, device):
     data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
     if full_dev and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
         raise ValueError("P12 selection must use the exact B08 development family")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4,
+                                  **({"fused": True} if optimized and device.type == "cuda" else {}))
     if full_dev:
         def fixed_cosine(step):
             fraction = min(step / args.schedule_steps, 1.)
@@ -723,6 +733,10 @@ def train(args, plan, model, device):
         run_config.update(selection_metric=selection_metric, native_curriculum=CURRICULUM,
                           objective_revision="GUARDED_ORIGINAL_RESIDUAL_WITH_ROBUST_RAW_AUXILIARY",
                           scheduler_revision="fixed_cosine_clamped", sampler_revision="native_load_strata_v1")
+    if optimized:
+        run_config.update(execution_policy=execution_policy, resident_revision="FP64_PHYSICS_V1",
+                          batch_ingress="double_buffer_pinned" if device.type == "cuda" else "host",
+                          optimizer_revision="fused_adamw" if device.type == "cuda" else "adamw")
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -897,6 +911,8 @@ def train(args, plan, model, device):
         if selection_migration is not None:
             save_boundary()
     put(result_path, report)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-stage") if optimized else None
+    pending = None
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             if full_dev:
@@ -927,30 +943,46 @@ def train(args, plan, model, device):
                 losses = []
                 task_kinds = []
                 optimizer.zero_grad(set_to_none=True)
-                for group, ids in update:
+                for micro, (group, ids) in enumerate(update):
                     if stop_requested():
                         optimizer.zero_grad(set_to_none=True)
                         save_boundary()
                         finish("PARTIAL_TIMEBOX")
                         return
-                    sample_ids = torch.as_tensor(ids, device=device)
+                    sample_ids = torch.as_tensor(ids, device="cpu" if optimized else device)
+                    staged = None
+                    if pool is not None:
+                        if pending is not None:
+                            staged = pending.result()
+                        if micro + 1 < len(update):
+                            next_group, next_ids = update[micro + 1]
+                        elif cursor["next_update"] + 1 < len(order):
+                            next_group, next_ids = order[cursor["next_update"] + 1][0]
+                        else:
+                            next_group, next_ids = None, None
+                        pending = None if next_group is None else pool.submit(data["train"][next_group].host_rows, next_ids)
                     if full_dev:
                         batch = data["train"][group]
                         task_kinds.extend(dict(family=batch.scope["carrier"], index=index,
                                                kind=batch.family.sample_class(index)) for index in ids)
-                    loss = data["train"][group].loss(model, sample_ids,
-                                                     **({"epoch": cursor["epoch"]} if full_dev else {}))
-                    if not torch.isfinite(loss).item():
-                        raise NonfiniteTraining("Physical loss became nonfinite")
-                    (loss / len(update)).backward()
-                    losses.append(loss.item())
+                    with torch.profiler.record_function("AMHF.prepare_forward_objective"):
+                        loss = data["train"][group].loss(model, sample_ids,
+                            **({"epoch": cursor["epoch"]} if full_dev else {}),
+                            **({"host_rows": staged} if optimized else {}))
+                    with torch.profiler.record_function("AMHF.backward"):
+                        (loss / len(update)).backward()
+                    losses.append(loss.detach())
+                losses = torch.stack(losses).tolist()
+                if not all(np.isfinite(losses)):
+                    raise NonfiniteTraining("Physical loss became nonfinite")
                 if plan["model"].get("full_domain"):
                     gradient_norm = clip_fp64_gradients(model)
                 else:
                     gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.).item()
                     if not np.isfinite(gradient_norm):
                         raise NonfiniteTraining("Physical gradient norm became nonfinite")
-                optimizer.step()
+                with torch.profiler.record_function("AMHF.optimizer_step"):
+                    optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 cursor["next_update"] += 1
@@ -999,6 +1031,9 @@ def train(args, plan, model, device):
         finish("STOP_NONFINITE", failure=str(error))
     except (torch.OutOfMemoryError, MemoryError) as error:
         finish("STOP_RESOURCE", failure=str(error))
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
 
 def assess(args, plan, model, device):
@@ -1074,6 +1109,8 @@ def cli():
     commands.choices["train"].add_argument("--initial-checkpoint", type=Path)
     commands.choices["train"].add_argument("--initial-checkpoint-sha256")
     commands.choices["train"].add_argument("--selection-policy", choices=(FULL_DEV_POLICY,))
+    commands.choices["train"].add_argument("--execution-policy", choices=EXECUTION_POLICIES, default="reference",
+                                           help="Keep physical actions in FP64 with selectable neural arithmetic")
     commands.choices["train"].add_argument("--native-bank", type=Path)
     commands.choices["train"].add_argument("--native-bank-sha256")
     commands.choices["train"].add_argument("--max-steps", type=int)

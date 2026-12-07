@@ -120,12 +120,13 @@ class SparseObjective:
         valid = denominator > 0.
         return numerator / torch.where(valid, denominator, 1.)
 
-    def errors(self, value, rhs, target, *, training=False):
+    def errors(self, value, rhs, target, *, training=False, energy_ref=None):
         error = value - target
         residual = self.operator(value) - rhs
         norm2 = lambda x: x.square().sum(1)
         rhs2, target2 = norm2(rhs), norm2(target)
-        energy_ref = (self.operator(target) * target).sum(1)
+        if energy_ref is None:
+            energy_ref = (self.operator(target) * target).sum(1)
         zeros = torch.zeros_like(rhs2)
         surface = zeros
         if self.goals is not None:
@@ -160,11 +161,23 @@ class SparseObjective:
             errors["residual"] = errors["residual"].log1p()
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
+    def paired_loss(self, raw, guarded, rhs, target):
+        """One batched sparse action per physical term, with a shared teacher energy."""
+        energy_ref = (self.operator(target) * target).sum(1)
+        errors = self.errors(torch.cat((raw, guarded)), torch.cat((rhs, rhs)),
+                             torch.cat((target, target)), training=True, energy_ref=energy_ref.repeat(2))
+        raw_residual, guarded_residual = errors["residual"].chunk(2)
+        errors["residual"] = torch.cat((raw_residual.log1p(), guarded_residual))
+        return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
+
 
 @torch.no_grad()
-def _mode_scales(physics, residual, fine, coarse):
+def _mode_scales(physics, residual, fine, coarse, *, packed=False):
     """Nonnegative original-force least squares, with zero and rank-one boundaries."""
-    images = torch.stack((physics.operator(fine), physics.operator(coarse)), dim=1)
+    if packed:
+        images = torch.stack(physics.operator(torch.cat((fine, coarse))).chunk(2), dim=1)
+    else:
+        images = torch.stack((physics.operator(fine), physics.operator(coarse)), dim=1)
     norms = torch.linalg.vector_norm(images, dim=2)
     usable = (norms > 0) & torch.isfinite(norms)
     safe_norms = torch.where(usable, norms, 1.)
@@ -213,6 +226,7 @@ class ResidentCache:
         self.reserved_bytes = 0
         self.evictions = 0
         self.entries = OrderedDict()
+        self.staging = None
 
     def get(self, key, reservation, build):
         if key in self.entries:
@@ -235,6 +249,42 @@ class ResidentCache:
     def clear(self):
         self.entries.clear()
         self.reserved_bytes = 0
+
+
+class PinnedStaging:
+    """Two bounded staging slots. CUDA events guard host reuse and device ordering."""
+
+    def __init__(self, device, budget_bytes=64 * 1024**2):
+        self.device = device
+        self.capacity = budget_bytes // 16
+        self.stream = torch.cuda.Stream(device=device)
+        self.slots = [None, None]
+        self.cursor = 0
+
+    def copy(self, rows):
+        shape = (len(rows), *rows[0].shape)
+        count = int(np.prod(shape))
+        if count > self.capacity:
+            raise MemoryError("A native batch exceeds the bounded pinned staging slots")
+        previous = self.slots[self.cursor]
+        if previous is not None:
+            buffer, event = previous
+            event.synchronize()  # This slot's H2D only, never a device-wide synchronization.
+        if previous is None or buffer.numel() < count:
+            buffer = torch.empty(count, dtype=torch.float64, pin_memory=True)
+            event = torch.cuda.Event()
+        values = buffer[:count].view(shape)
+        for destination, source in zip(values, rows, strict=True):
+            destination.copy_(torch.from_numpy(source))
+        with torch.cuda.stream(self.stream):
+            result = values.to(device=self.device, non_blocking=True)
+            event.record(self.stream)
+        consumer = torch.cuda.current_stream(self.device)
+        consumer.wait_event(event)
+        result.record_stream(consumer)
+        self.slots[self.cursor] = buffer, event
+        self.cursor = (self.cursor + 1) % len(self.slots)
+        return tuple(result.unbind(0))
 
 
 def partition_global_action(mechanics, capability):
@@ -267,13 +317,16 @@ def partition_global_action(mechanics, capability):
 class NativeSparseBatch:
     """Recreate only the requested teacher rows on a certified whole-domain carrier."""
 
-    def __init__(self, family, model, device, plan, cache, *, partition_size, goal_floor_m, native_curriculum=None):
+    def __init__(self, family, model, device, plan, cache, *, partition_size, goal_floor_m, native_curriculum=None,
+                 execution_policy="reference"):
         from vkm_world.representations.world0.solver_capability import matrix_fingerprint
 
         self.family, self.device, self.cache = family, device, cache
         if native_curriculum not in (None, NATIVE_CURRICULUM):
             raise ValueError("Unknown native residual curriculum")
         self.native_curriculum = native_curriculum
+        self.execution_policy = execution_policy
+        self.resident_hot_path = execution_policy != "reference"
         self.partition_size = partition_size
         self.goal_floor_m = goal_floor_m
         self.n = family.task_count
@@ -290,6 +343,8 @@ class NativeSparseBatch:
                           full_domain=True, lazy_physical_samples=True, reference_operator="ORIGINAL_CSR",
                           train_goal_floor_m=goal_floor_m,
                           metrics_supported={"surface": getattr(family, "goals", None) is not None, "ports": False})
+        if self.resident_hot_path:
+            self.scope["execution_policy"] = execution_policy
         if self.native_curriculum:
             self.scope.update(native_curriculum=native_curriculum, pcg_iteration_stages=NATIVE_ITERATIONS,
                               global_partition_seed=("bound" if getattr(family, "global_action", None) is not None
@@ -324,9 +379,10 @@ class NativeSparseBatch:
                 goals = goals.T
             objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
                                         goal_floor_m=self.goal_floor_m)
-            return resident, frame, objective, self._curriculum_operators(domain.mechanics), domain
+            return resident, frame, objective, self._curriculum_operators(domain.mechanics), domain, OrderedDict()
 
-        key = self.scope["operator_sha256"], id(self.family), model.schema.digest, self.native_curriculum
+        key = (self.scope["operator_sha256"], id(self.family), model.schema.digest, self.native_curriculum,
+               self.execution_policy)
         return self.cache.get(key, self.reservation, build)
 
     def _curriculum_operators(self, mechanics):
@@ -343,18 +399,25 @@ class NativeSparseBatch:
                               partition_mechanics=mechanics)
         return seed, pcg
 
-    def prepare(self, model, indices, *, epoch=None):
-        carrier, frame, physics, curriculum, domain = self.workset(model)
-        selected = indices.cpu().tolist()
-        rows = [self.family.sample(int(i)) for i in selected]
-        rhs, teacher = [np.stack(arm) for arm in zip(*rows, strict=True)]
+    def host_rows(self, indices):
+        if hasattr(self.family, "sample_batch"):
+            rhs, teacher = self.family.sample_batch(indices)
+        else:
+            rows = [self.family.sample(int(i)) for i in indices]
+            rhs, teacher = (np.stack(arm) for arm in zip(*rows, strict=True))
         if not all(np.isfinite(arr).all() for arr in (rhs, teacher)):
             raise NonfiniteTraining("A generated native teacher or load is nonfinite")
-        r = torch.as_tensor(rhs, dtype=torch.float64, device=self.device)
-        target = torch.as_tensor(teacher, dtype=torch.float64, device=self.device)
-        if curriculum is None:
-            base = physics.protected_base(r)
-        else:
+        return rhs, teacher
+
+    def prepare(self, model, indices, *, epoch=None, host_rows=None):
+        carrier, frame, physics, curriculum, domain, resident_frames = self.workset(model)
+        if self.resident_hot_path and isinstance(indices, torch.Tensor) and indices.device.type != "cpu":
+            raise ValueError("Resident training sample IDs must be selected on the host")
+        selected = indices.tolist() if isinstance(indices, torch.Tensor) else list(indices)
+        with torch.profiler.record_function("AMHF.host_examples"):
+            rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
+        arrays = (rhs, teacher)
+        if curriculum is not None:
             seed, pcg = curriculum
             baselines = []
             for index, load in zip(selected, rhs, strict=True):
@@ -367,30 +430,64 @@ class NativeSparseBatch:
                         # converged, use the anchor rather than fitting its noise.
                         initial, _ = seed.mechanics.complement_rhs(load, trial)
                 baselines.append(initial)
-            base = torch.as_tensor(np.stack(baselines), dtype=torch.float64, device=self.device)
+            arrays += (np.stack(baselines),)
+        with torch.profiler.record_function("AMHF.batch_ingress"):
+            if self.resident_hot_path and self.device.type == "cuda":
+                if self.cache.staging is None:
+                    self.cache.staging = PinnedStaging(self.device)
+                transferred = self.cache.staging.copy(arrays)
+            else:
+                transferred = tuple(torch.as_tensor(a, dtype=torch.float64, device=self.device) for a in arrays)
+        r, target = transferred[:2]
+        base = transferred[2] if curriculum is not None else physics.protected_base(r)
         residual = r - physics.operator(base)
-        frames = (frame,) * len(rows)
+        frames = (frame,) * len(selected)
+        if self.resident_hot_path:
+            def staged(index):
+                u, q = (self.family.sample_state(index) if self.native_curriculum and hasattr(self.family, "sample_state")
+                        else (self.family.U, self.family.Q))
+                is_default = u is self.family.U and q is self.family.Q
+                key = None if is_default else index
+                if key not in resident_frames:
+                    physical = frame if is_default else domain.frame(u, q, dt_s=self.family.dt_s)
+                    resident_frames[key] = carrier.stage_frame(physical, time_step_s=self.family.dt_s)
+                    if len(resident_frames) > 32:
+                        resident_frames.popitem(last=False)
+                resident_frames.move_to_end(key)
+                return resident_frames[key]
+
+            with torch.profiler.record_function("AMHF.resident_pack"):
+                prepared = carrier.pack_device(tuple(staged(index) for index in selected), residual)
+            return carrier, prepared, target, r, base, residual, physics
         if self.native_curriculum and hasattr(self.family, "sample_state"):
             frames = []
             for index in selected:
                 U, Q = self.family.sample_state(index)
                 frames.append(frame if U is self.family.U and Q is self.family.Q
                               else domain.frame(U, Q, dt_s=self.family.dt_s))
-        prepared = carrier.pack(frames, residual.cpu().numpy(), time_step_s=self.family.dt_s)
+        with torch.profiler.record_function("AMHF.reference_pack_roundtrip"):
+            prepared = carrier.pack(frames, residual.cpu().numpy(), time_step_s=self.family.dt_s)
         return carrier, prepared, target, r, base, residual, physics
 
     def _decoded_modes(self, model, carrier, prepared, physics):
-        return tuple(physics.correction(mode.double())
-                     for mode in model(carrier, prepared, separate_overlap=True))
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.execution_policy == "resident-bf16"):
+            modes = model(carrier, prepared, separate_overlap=True)
+        if self.resident_hot_path:
+            return physics.correction(torch.cat(modes).double()).chunk(2)
+        return tuple(physics.correction(mode.double()) for mode in modes)
 
-    def loss(self, model, indices, *, epoch=0):
-        carrier, prepared, target, rhs, base, residual, physics = self.prepare(model, indices, epoch=epoch)
+    def loss(self, model, indices, *, epoch=0, host_rows=None):
+        carrier, prepared, target, rhs, base, residual, physics = self.prepare(model, indices, epoch=epoch,
+                                                                               host_rows=host_rows)
         if not self.native_curriculum:
             return physics.loss(base + physics.correction(model(carrier, prepared).double()), rhs, target)
         fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
-        scales = _mode_scales(physics, residual, fine, coarse)
+        scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)
         trial = fine * scales[:, 0, None] + coarse * scales[:, 1, None]
         correction_target = target - base
+        if self.resident_hot_path:
+            return physics.paired_loss(fine + coarse, trial, residual, correction_target)
         # Train both deployed directions and calibrated raw action. A zero
         # nonnegative step remains learnable through the raw objective.
         return .5 * (physics.loss(fine + coarse, residual, correction_target, robust_raw_residual=True)
