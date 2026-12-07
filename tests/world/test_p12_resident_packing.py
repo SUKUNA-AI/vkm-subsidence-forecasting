@@ -1,0 +1,107 @@
+"""Verify device residual packing against the original physical NumPy route."""
+
+import numpy as np
+import pytest
+from scipy import sparse
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_geometric")
+
+from vkm_world.representations.world0.pse_full_domain import NativeMaterialContext, build_full_domain
+from vkm_world.representations.world0.solver_capability import classify
+from vkm_world.representations.world0.structured_pse import ResidentPSECarrier, UnifiedPhysicsPSE
+
+
+@pytest.fixture(scope="module")
+def physical_domain():
+    n = 72
+    dofs = np.arange(n)
+    graph = sparse.diags((-np.ones(n - 1), np.linspace(2.5, 6., n), -np.ones(n - 1)),
+                         (-1, 0, 1), format="csr")
+    protected = sparse.csr_matrix(np.column_stack((dofs == 5, dofs == 67)), dtype=np.float64)
+    active = dofs < 15
+    context = NativeMaterialContext(active, dofs < 48, np.full(n, 2e8), np.where(active, 1e-10, np.nan))
+    domain = build_full_domain(graph, dofs, protected=protected, coordinate_scale=np.geomspace(.01, 2., n),
+                               xyz=np.column_stack((dofs, -dofs, dofs**2)), partition_size=6, material_context=context)
+    return domain, classify(graph)
+
+
+def _carrier(physical_domain):
+    domain, capability = physical_domain
+    return ResidentPSECarrier(domain.schema, domain.binding, domain.mechanics,
+                              device="cpu", capability=capability)
+
+
+def test_staged_signed_features_temporal_and_fp64_amplitude_match(physical_domain):
+    domain, _ = physical_domain
+    carrier = _carrier(physical_domain)
+    n = len(domain.permuted_rows)
+    coords = np.cos(np.arange(n))
+    left = domain.frame(.013 * coords, -.007 * coords, dt_s=0)
+    right = domain.frame(-.021 * coords, None, dt_s=309960)
+    frames = (left, right, right, left, right, left)
+    steps = (0, 309960, 309960, np.iinfo(np.int64).max, 309960, 0)
+    perturbed = coords.copy()
+    perturbed[3:5] = [1e-42, -1e-60]
+    r = np.stack((coords * 1e-240, -coords, np.zeros(n), 1e240 * coords, perturbed, coords))
+    expected = carrier.pack(frames, r, time_step_s=steps)
+    staged = tuple(carrier.stage_frame(frame, time_step_s=step) for frame, step in zip(frames, steps, strict=True))
+    actual = carrier.pack_device(staged, torch.from_numpy(r))
+    torch.testing.assert_close(actual.effort, expected.effort, atol=0., rtol=2e-7)
+    torch.testing.assert_close(actual.residual_amplitude, expected.residual_amplitude, atol=0., rtol=2e-15)
+    torch.testing.assert_close(actual.temporal, expected.temporal, atol=0., rtol=2e-7)
+    for lhs, rhs in zip(actual.fields, expected.fields, strict=True):
+        torch.testing.assert_close(lhs, rhs, atol=0., rtol=0.)
+    assert actual.effort.dtype == torch.float32 and actual.residual_amplitude.dtype == torch.float64
+    assert torch.count_nonzero(actual.effort[2]) == 0 and actual.residual_amplitude[2] == 0.
+    capped = carrier.pack_device((staged[0],) * 2, torch.from_numpy(r[:2]))
+    assert capped.fields[0].stride(0) == 0 and capped.temporal.stride(0) == 0
+
+
+def test_device_packing_rejects_mismatched_and_unrepresentable_frames(physical_domain):
+    domain, _ = physical_domain
+    carrier = _carrier(physical_domain)
+    n = len(domain.permuted_rows)
+    raw = domain.frame(np.zeros(n), None)
+    stage = carrier.stage_frame(raw)
+    value = torch.zeros((1, n), dtype=torch.float64)
+    with pytest.raises(ValueError, match="native FP64"):
+        carrier.pack_device([stage], value.float())
+    with pytest.raises(ValueError, match="bind this carrier"):
+        _carrier(physical_domain).pack_device([stage], value)
+    with pytest.raises(ValueError, match="bind this carrier"):
+        carrier.pack_device([stage], value, time_step_s=2)
+    with pytest.raises(ValueError, match="exact nonnegative time step"):
+        carrier.pack_device([raw], value, time_step_s=True)
+    value[0, :2] = torch.tensor([1e300, 1e-100], dtype=torch.float64)
+    with pytest.raises(ValueError, match="physical precision contract"):
+        carrier.pack_device([stage], value)
+    value[0, 0] = torch.inf
+    with pytest.raises(ValueError, match="physical precision contract"):
+        carrier.pack_device([stage], value)
+
+
+def test_device_packing_retains_model_actions_and_autograd(physical_domain):
+    pytest.importorskip("physicsnemo")
+    domain, capability = physical_domain
+    n = len(domain.permuted_rows)
+    coordinates = np.arange(n)
+    frame = domain.frame(np.sin(coordinates) * .001, None, dt_s=1000)
+    r = np.stack((np.cos(coordinates), np.sin(coordinates)))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(741)
+        model = UnifiedPhysicsPSE(width=8, residual_conditioned=True, full_domain=True).eval()
+    carrier = domain.resident(model, device="cpu", capability=capability)
+    staged = carrier.stage_frame(frame, time_step_s=1000)
+    old = model(carrier, carrier.pack((frame,) * 2, r, time_step_s=1000), separate_overlap=True)
+    inputs = torch.from_numpy(r).requires_grad_()
+    new = model(carrier, carrier.pack_device((staged,) * 2, inputs), separate_overlap=True)
+    for left, right in zip(old, new, strict=True):
+        torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-11)
+    weights = (model.overlap_encoder[0].weight, model.decode[-1].weight)
+    old_gradient = torch.autograd.grad(sum(mode.square().mean() for mode in old), weights)
+    gradients = torch.autograd.grad(sum(mode.square().mean() for mode in new), (*weights, inputs))
+    for left, right in zip(old_gradient, gradients[:2], strict=True):
+        assert torch.isfinite(right).all() and torch.count_nonzero(right)
+        torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-12)
+    assert torch.isfinite(gradients[-1]).all() and torch.count_nonzero(gradients[-1])

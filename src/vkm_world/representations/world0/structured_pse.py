@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from importlib import import_module
 from itertools import combinations
+from math import log, log1p
 
 import numpy as np
 import torch
@@ -231,6 +233,22 @@ class ResidentFrames:
                               None if self.temporal is None else self.temporal.index_select(0, rows))
 
 
+@dataclass(frozen=True)
+class StagedPhysicalFrame:
+    """Device copy of one validated, immutable physical feature frame."""
+
+    fields: tuple[torch.Tensor, ...]
+    temporal: torch.Tensor | None
+    carrier_token: object
+
+
+def _require_resident(valid, message):
+    if valid.device.type == "cuda":
+        torch._assert_async(valid, message)
+    elif not bool(valid):
+        raise ValueError(message)
+
+
 class ResidentPSECarrier:
     """Prepare tensors once for compatible RHS batches on one immutable physical carrier."""
 
@@ -246,7 +264,7 @@ class ResidentPSECarrier:
             raise ValueError("Residual-scaled PSE requires the declared FP32 graph precision")
         self.binding, self.blocks, self.schema = binding, blocks, schema
         self.device, self.dtype = torch.device(device), dtype
-        self._frame_token = object() if schema.residual_scaled else None
+        self._frame_token = object()
         self.inverse_stiffness_root = (
             torch.tensor(blocks.inverse_stiffness_root, device=self.device, dtype=torch.float64)
             if schema.residual_scaled else None
@@ -264,6 +282,8 @@ class ResidentPSECarrier:
         self.level_sizes = (view.graph.num_nodes, *(len(ids) for ids in view.mesh_ids))
         self._hierarchies = {}
         self._owners = None
+        self._device_restriction = None
+        self._native_residual = None
         self.two_level = blocks.two_level is not None
         if self.two_level:
             two_level = blocks.two_level
@@ -311,6 +331,149 @@ class ResidentPSECarrier:
         if frame.schema_sha256 != self.schema.digest or frame.physical.specs != self.schema.specs:
             raise ValueError("Frame has a different feature schema")
         self.binding.validate(frame.physical)
+
+    def _init_device_restriction(self):
+        if self._device_restriction is not None:
+            return
+        lift_columns = self.binding.decoder.lift.tocsc()
+        if np.all(np.diff(lift_columns.indptr) == 1):
+            rows = torch.tensor(lift_columns.indices, device=self.device, dtype=torch.int64)
+            weights = torch.tensor(lift_columns.data, device=self.device, dtype=torch.float64)
+            self._device_restriction = rows, weights
+            if (self.device.type == "cuda" and self.schema.residual_scaled and
+                    lift_columns.shape[0] == lift_columns.shape[1] and
+                    len(np.unique(lift_columns.indices)) == lift_columns.shape[0]):
+                module_name = f"{__package__}.p12_cuda_native"
+                try:
+                    native = import_module(module_name)
+                except ModuleNotFoundError as error:
+                    if error.name != module_name:
+                        raise
+                else:
+                    if native.available(self.device):
+                        self._native_residual = native.prepare_residual
+        else:
+            self._device_restriction = _torch_sparse(lift_columns.T, device=self.device, dtype=torch.float64)
+        if not self.schema.residual_scaled:
+            self._device_denominator = torch.tensor(self.blocks.diagonal * self.schema.coordinate_scale_m,
+                                                    dtype=torch.float64, device=self.device)
+
+    def stage_frame(self, frame, *, time_step_s=None):
+        """Validate a host frame once and stage its masked FP32 graph features."""
+        self.validate_frame(frame)
+        steps = self._time_steps(time_step_s, 1)
+        self._init_device_restriction()
+        if self._owners is None:
+            self._owners = tuple(torch.tensor(frame.physical.rows[s.name].owners, device=self.device)
+                                 for s in self.schema.specs)
+        packed = []
+        for spec in self.schema.specs:
+            row = frame.physical.rows[spec.name]
+            source = row.source
+            values = torch.tensor(source.values, device=self.device)
+            valid = torch.tensor(source.valid, device=self.device)
+            unknown_zero = torch.where(valid, values, 0.)
+            scaled = (unknown_zero / spec.scale).float()
+            _require_resident((torch.isfinite(scaled) & ((unknown_zero == 0.) | (scaled != 0.))).all(),
+                              "The fixed feature scale is outside the working precision range")
+            packed.append(torch.stack((scaled, valid, torch.tensor(row.row_slots, device=self.device,
+                                      dtype=torch.float32), torch.tensor(frame.structural_absent[spec.name],
+                                      device=self.device)), dim=1).to(self.dtype))
+        temporal = None
+        if self.schema.residual_conditioned:
+            size = self.level_sizes[0]
+            dt = steps[0]
+            if dt is None:
+                temporal = torch.zeros((size, 3), device=self.device, dtype=self.dtype)
+            else:
+                rate = frame.physical.rows["maxwell_rate"].source
+                available = torch.tensor(rate.valid, device=self.device)
+                rate_values = torch.tensor(rate.values, device=self.device)
+                exposure = torch.zeros_like(rate_values)
+                if dt:
+                    exposure = torch.where(available & (rate_values > 0.),
+                                           torch.logaddexp(exposure, rate_values.log() + log(dt)), 0.)
+                temporal = torch.stack((torch.full_like(exposure, log1p(dt)),
+                                        torch.ones_like(exposure), exposure), dim=1).float().to(self.dtype)
+        return StagedPhysicalFrame(tuple(packed), temporal, self._frame_token)
+
+    def _time_steps(self, steps, count):
+        if steps is None:
+            return (None,) * count
+        if not self.schema.residual_conditioned:
+            raise ValueError("Explicit temporal context requires a residual-conditioned carrier")
+        if isinstance(steps, (int, np.integer)):
+            steps = (steps,) * count
+        elif isinstance(steps, (tuple, list, np.ndarray)):
+            steps = tuple(steps)
+        else:
+            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
+        if len(steps) != count or any(
+                isinstance(dt, (bool, np.bool_)) or not isinstance(dt, (int, np.integer))
+                or not 0 <= dt <= np.iinfo(np.int64).max for dt in steps):
+            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
+        return steps
+
+    def _resident_effort(self, residual):
+        restriction = self._device_restriction
+        if isinstance(restriction, tuple):
+            rows, weights = restriction
+            if self._native_residual is not None and self.schema.residual_scaled and not residual.requires_grad:
+                return self._native_residual(residual.contiguous(), rows, weights, self.inverse_stiffness_root)
+            covector = residual.index_select(1, rows) * weights
+        else:
+            covector = torch.sparse.mm(restriction, residual.T.contiguous()).T
+        valid = torch.isfinite(residual).all(1)
+        if not self.schema.residual_scaled:
+            return covector / self._device_denominator, None, valid
+        whitened = covector * self.inverse_stiffness_root
+        valid = valid & (torch.isfinite(whitened) & ((covector == 0.) | (whitened != 0.))).all(1)
+        peak = whitened.abs().amax(dim=1, keepdim=True)
+        scaled = whitened / torch.where(peak > 0., peak, 1.)
+        norm = torch.linalg.vector_norm(scaled, dim=1, keepdim=True)
+        amplitude = (peak * norm).flatten()
+        direction = scaled / torch.where(norm > 0., norm, 1.)
+        valid = valid & torch.isfinite(amplitude) & ((whitened == 0.) | (direction != 0.)).all(1)
+        return direction, amplitude, valid
+
+    def pack_device(self, frames, complement_rhs, *, time_step_s=None):
+        """Prepare on-device residuals while retaining this carrier's precision and masks."""
+        frames = tuple(frames)
+        num_rows = self.binding.decoder.matrix.shape[0]
+        if (not frames or not isinstance(complement_rhs, torch.Tensor)
+                or complement_rhs.shape != (len(frames), num_rows) or complement_rhs.dtype != torch.float64
+                or complement_rhs.device != self.view.edges.device):
+            raise ValueError("Device packing requires one native FP64 residual per physical frame on this device")
+        if all(isinstance(frame, StagedPhysicalFrame) for frame in frames):
+            if time_step_s is not None or any(frame.carrier_token is not self._frame_token for frame in frames):
+                raise ValueError("Device frames must bind this carrier and their staged time step")
+        else:
+            if any(isinstance(frame, StagedPhysicalFrame) for frame in frames):
+                raise ValueError("Pack staged physical inputs or raw frames together")
+            steps = self._time_steps(time_step_s, len(frames))
+            frames = tuple(self.stage_frame(frame, time_step_s=dt) for frame, dt in zip(frames, steps, strict=True))
+
+        direction, amplitude, valid = self._resident_effort(complement_rhs)
+        effort = direction.to(self.dtype)
+        valid = valid & torch.isfinite(effort).all(1)
+        if self.schema.residual_scaled:
+            if self.two_level:
+                fp32 = torch.finfo(torch.float32)
+                roundtrip = torch.where(effort.abs() < fp32.tiny, 0., effort).double()
+                error = torch.linalg.vector_norm(roundtrip - direction, dim=1)
+                valid = valid & (error <= (4. * fp32.eps) * torch.linalg.vector_norm(direction, dim=1))
+            else:
+                valid = valid & ((direction == 0.) | (effort != 0.)).all(1)
+        _require_resident(valid.all(), "Device residual is outside the physical precision contract")
+
+        def batch(rows):
+            if all(row is rows[0] for row in rows):
+                return rows[0][None].expand(len(rows), -1, -1)
+            return torch.stack(rows)
+
+        fields = tuple(batch(field) for field in zip(*(frame.fields for frame in frames), strict=True))
+        temporal = batch(tuple(frame.temporal for frame in frames)) if self.schema.residual_conditioned else None
+        return ResidentFrames(fields, effort, amplitude, self._frame_token, temporal)
 
     def pack(self, frames, complement_rhs, *, time_step_s=None):
         frames = tuple(frames)
@@ -373,16 +536,7 @@ class ResidentPSECarrier:
         encoded = np.zeros((len(frames), size, 3), dtype=np.float32)
         if steps is None:
             return self.tensor(encoded)
-        if isinstance(steps, (int, np.integer)):
-            steps = (steps,) * len(frames)
-        elif isinstance(steps, (tuple, list, np.ndarray)):
-            steps = tuple(steps)
-        else:
-            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
-        if len(steps) != len(frames) or any(
-                isinstance(dt, (bool, np.bool_)) or not isinstance(dt, (int, np.integer))
-                or not 0 <= dt <= np.iinfo(np.int64).max for dt in steps):
-            raise ValueError("Temporal inputs require one exact nonnegative time step per parent")
+        steps = self._time_steps(steps, len(frames))
         for out, frame, dt in zip(encoded, frames, steps, strict=True):
             rate = frame.physical.rows["maxwell_rate"].source
             out[:, 0] = np.log1p(dt)
