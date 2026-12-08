@@ -27,11 +27,14 @@ HP_SCHEMA = "vkm.amhf.p12.full-native-bank/4"
 CUTOFF = 2240589600
 FAMILY_GROUP = {
     "B06": "B06_B07_RETAINED", "B07": "B06_B07_RETAINED", "B08": "B08_RETAINED",
+    "B12": "B12_RETAINED", "B13": "B13_B14_RETAINED", "B14": "B13_B14_RETAINED",
+    "B15": "B16_B17_RETAINED",
     "B16": "B16_B17_RETAINED", "B17": "B16_B17_RETAINED",
     "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED",
 }
 FAMILY_SPLIT = {
-    "B06": "train", "B07": "train", "B08": "dev", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
+    "B06": "train", "B07": "train", "B08": "dev", "B12": "train", "B13": "train", "B14": "train",
+    "B15": "train", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
     "B20": "independent",
 }
 STREAMED_ARRAYS = ("additional_rhs", "additional_solution", "predictor_u", "predictor_q")
@@ -284,7 +287,7 @@ def validate_split(doc):
                 raise ValueError("HP derivative recipes do not close on their parent scope")
         if (variant in seen or FAMILY_SPLIT.get(family) != split or row["clock_s"] >= CUTOFF
                 or FAMILY_GROUP.get(family) != row["group"]
-                or schema not in (TYPED_SCHEMA, HP_SCHEMA) and family in {"B06", "B07"}
+                or schema not in (TYPED_SCHEMA, HP_SCHEMA) and family in {"B06", "B07", "B12", "B13", "B14", "B15"}
                 or schema == SCHEMA and family in {"B16", "B17"}):
             raise ValueError("A source family crosses a physical split or origin")
         seen.add(variant)
@@ -328,14 +331,17 @@ def _read_streaming_arrays(path, row):
     return arrays
 
 
-def load_family(path, split):
+def load_family(path, split, *, operator_keys=None):
     path = Path(path).resolve()
     doc = read(path)
     if split not in ("train", "dev", "independent"):
         raise ValueError("Use a registered P12 pre-origin split")
     validate_split(doc)
+    selected = None if operator_keys is None else set(operator_keys)
     for row in doc["families"]:
         if row["split"] != split:
+            continue
+        if selected is not None and (row["family"], row["dt_s"]) not in selected:
             continue
         pin_path = path.parent / row["payload"]["name"]
         hp = None
