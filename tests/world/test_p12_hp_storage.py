@@ -70,6 +70,8 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
         assert writer.commit_family(row, None)["row"]["hp_shards"] == old_refs
         metadata = dict(checkpoint_sha256=EXACT_CHECKPOINT, checkpoint_step=28160)
         writer.append_stages(row, [(parent_id, {"model_1": (np.ones(3) / 4, metadata)})])
+        after_core_view = writer.snapshot(layers=["CORE"])
+        hard_view = writer.snapshot(layers=["HARD"])
         final = writer.finish()
     train, = bank.load_family(final, "train")
     assert train.task_count == 5
@@ -80,6 +82,9 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
     sample = found["model_1"]
     assert train.sample_parent_index(sample) == 0
     assert train.sample_metadata(sample)["parent_id"] == parent_id
+    assert train.sample_metadata(sample)["layer"] == "HARD"
+    assert train.sample_metadata(sample)["eligible_for_training"]
+    assert not train.sample_metadata(0)["eligible_for_training"]
     b, dstar = train.sample(sample)
     np.testing.assert_array_equal(b, core.rhs)
     np.testing.assert_array_equal(dstar, core.teacher)
@@ -88,6 +93,16 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
     del train
     earlier, = bank.load_family(core_view, "train")
     assert earlier.task_count == 3
+    core_after, = bank.load_family(after_core_view, "train")
+    assert core_after.task_count == 3
+    assert all(core_after.sample_metadata(i)["layer"] == "CORE" for i in core_after.supervised_indices())
+    hard, = bank.load_family(hard_view, "train")
+    assert hard.task_count == 2
+    hard_index, = hard.supervised_indices()
+    assert hard.sample_parent_index(hard_index) == 0
+    assert hard.sample_metadata(hard_index)["layer"] == "HARD"
+    assert hard.sample_metadata(hard_index)["parent_id"] == parent_id
+    np.testing.assert_array_equal(hard.sample(hard_index)[0], core.rhs)
     assert not list(bank.load_family(final, "train", operator_keys={('B06', 10)}))
     residual_ref = bank.read(final)["diagnostic_index"]["residual_only"]
     diagnostic, = bank.read(root / residual_ref["name"])

@@ -293,6 +293,8 @@ def _stage_rows(matrix, b, dstar, parent_id, stages):
         stage_id, iterate_sha = _id(parent_id, stage), _vector_sha(iterate)
         row = dict(parent_id=parent_id, stage=stage, stage_id=stage_id,
                    iterate_sha256=iterate_sha, certificate=proof, details=details)
+        if stage in MODEL_STAGES:
+            row["layer"] = "HARD"
         if proof["resolved"]:
             previous = seen.setdefault(iterate_sha, stage_id)
             if previous != stage_id:
@@ -657,7 +659,7 @@ class HPBankWriter:
             if item["operator_id"] != op:
                 raise ValueError("HP append references another operator")
             stage_refs.extend(item["references"])
-        row = dict(receipt["row"], hp_stage_appends=stage_refs)
+        row = dict(receipt["row"], hp_stage_appends=stage_refs, hp_layer_policy="STAGE_AWARE")
         if layers is not None:
             row["hp_layers"] = list(layers)
         if arithmetic_flags:
@@ -693,6 +695,7 @@ class HPBankWriter:
                         operator_variants=len({row["matrix"]["matrix_digest"] for row in rows}),
                         training_parent_groups=sorted({row["group"] for row in rows}),
                         total_train_tasks=sum(row["tasks"] for row in rows),
+                        supervised_recipes=sum(row["stage_certificates"]["qualified"] for row in rows),
                         parent_tasks=sum(row["parent_tasks"] for row in rows),
                         split_manifest=dict(train=[row["operator_id"] for row in rows],
                                             development=[], independent=[], protected=["B08", "B20", "B23"]))
@@ -763,8 +766,10 @@ class HPFamilyData:
         self.stage_directions = {}
         self.qualified = self.rejected = self.aliases = 0
         stages = defaultdict(list)
-        undisplayed = set()
+        parents, stage_rows = {}, []
         excluded = set(row.get("excluded_parent_ids", ()))
+        layers = set(row["hp_layers"]) if "hp_layers" in row else None
+        stage_aware = row.get("hp_layer_policy") == "STAGE_AWARE"
         for reference in (*row["hp_shards"], *row["hp_stage_appends"]):
             shard = _read_bound(self.root, reference)
             if shard["operator_id"] != row["operator_id"]:
@@ -778,34 +783,41 @@ class HPFamilyData:
                         or parent["operator_sha256"] != row["matrix"]["matrix_digest"]
                         or parent["lineage"] != row["group"] or parent["dt_s"] != row["dt_s"]
                         or not 0 <= parent["clock_s"] < bank.CUTOFF
-                        or parent_id in self.parent_by_id or parent_id in undisplayed):
+                        or parent_id in parents):
                     raise ValueError("HP parent is duplicated or outside strict original provenance")
-                if parent_id in excluded or "hp_layers" in row and parent.get("layer", "CORE") not in row["hp_layers"]:
-                    undisplayed.add(parent_id)
-                    continue
-                self.parent_by_id[parent_id] = len(self.parents)
-                self.parents.append((parent, arrays))
+                parents[parent_id] = parent, arrays
             for state in shard.get("states", ()):
                 slot = state["state_slot"]
                 if slot in self.states:
                     raise ValueError("Duplicated HP causal context")
                 self.states[slot] = (state["vector_row"], arrays)
-            for stage in shard["stages"]:
-                stage_id = stage["stage_id"]
-                if stage["parent_id"] in undisplayed:
+            stage_rows.extend((stage, arrays) for stage in shard["stages"])
+        all_stages = set()
+        for stage, arrays in stage_rows:
+            stage_id, parent_id = stage["stage_id"], stage["parent_id"]
+            if stage_id in all_stages or parent_id not in parents:
+                raise ValueError("HP stage does not reference a unique strict parent")
+            all_stages.add(stage_id)
+            parent_layer = parents[parent_id][0].get("layer", "CORE")
+            view_layer = _stage_layer(stage, parent_layer) if stage_aware else parent_layer
+            if parent_id in excluded or layers is not None and view_layer not in layers:
+                continue
+            self.stage_ids.add(stage_id)
+            if stage["certificate"]["resolved"]:
+                if "duplicate_of" in stage:
+                    self.aliases += 1
                     continue
-                if stage_id in self.stage_ids or stage["parent_id"] not in self.parent_by_id:
-                    raise ValueError("HP stage does not reference a unique strict parent")
-                self.stage_ids.add(stage_id)
-                if stage["certificate"]["resolved"]:
-                    if "duplicate_of" in stage:
-                        self.aliases += 1
-                        continue
-                    self.stage_directions[stage["parent_id"], stage["iterate_sha256"]] = stage_id
-                    self.qualified += 1
-                    stages[stage["parent_id"]].append((stage, arrays))
-                else:
-                    self.rejected += 1
+                self.stage_directions[parent_id, stage["iterate_sha256"]] = stage_id
+                self.qualified += 1
+                stages[parent_id].append((stage, arrays))
+            else:
+                self.rejected += 1
+        for parent_id, (parent, arrays) in parents.items():
+            if parent_id in excluded:
+                continue
+            if layers is None or parent.get("layer", "CORE") in layers or parent_id in stages:
+                self.parent_by_id[parent_id] = len(self.parents)
+                self.parents.append((parent, arrays))
         self.recipes = [(idx, None, None) for idx in range(len(self.parents))]
         for idx, (parent, _) in enumerate(self.parents):
             self.recipes.extend((idx, item, arrays) for item, arrays in stages[parent["parent_id"]])
@@ -813,7 +825,7 @@ class HPFamilyData:
             raise ValueError("HP recipe count changed after commit")
         if "parent_tasks" in row and len(self.parents) != row["parent_tasks"]:
             raise ValueError("HP parent count changed after commit")
-        if "source_parent_tasks" in row and len(self.parents) + len(undisplayed) != row["source_parent_tasks"]:
+        if "source_parent_tasks" in row and len(parents) != row["source_parent_tasks"]:
             raise ValueError("HP view changed its source parent count")
 
     def recipe(self, index):
@@ -848,7 +860,8 @@ class HPFamilyData:
         fields = ("lineage", "operator_sha256", "dt_s", "carrier", "split", "origin", "complexity", "direction",
                   "parent_id", "state_sha256", "clock_s", "certificate", "readback")
         return dict({name: parent[name] for name in fields},
-                    layer=parent.get("layer", "CORE"),
+                    layer=_stage_layer(stage, parent.get("layer", "CORE")),
+                    eligible_for_training=stage is not None,
                     stage=None if stage is None else stage["stage"],
                     stage_id=None if stage is None else stage["stage_id"],
                     stage_certificate=None if stage is None else stage["certificate"],
@@ -857,6 +870,10 @@ class HPFamilyData:
     def stage_iterate(self, index):
         _, stage, arrays = self.recipe(index)
         return None if stage is None or "vector_row" not in stage else self.maps.get(arrays["iterate"])[stage["vector_row"]].copy()
+
+
+def _stage_layer(stage, parent_layer):
+    return "HARD" if stage is not None and stage["stage"] in MODEL_STAGES else parent_layer
 
 
 def classical_stage_trajectory(batch, rhs):
