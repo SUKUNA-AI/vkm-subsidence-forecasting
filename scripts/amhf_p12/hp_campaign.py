@@ -172,6 +172,10 @@ def _new_directions(family, factor, evidence, *, variants, seed, goal_origin, re
         else:
             goals = hp.goal_directions(matrix, factor, family.goals, goal_sources, seed + 4,
                                        capability=family.capability, diagonal_scale=scale, rejections=rejections)
+            goal_probes = hp.goal_response_probes(matrix, family.goals, goal_sources, kinematics, xyz, seed + 5,
+                capability=family.capability, excluded_native_mask=np.diff(family.protected.indptr) > 0,
+                rejections=rejections)
+            goals = chain(goals, goal_probes)
     return chain(initial, spectrum, krylov, manufactured, goals, physical)
 
 
