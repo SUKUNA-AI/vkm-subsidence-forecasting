@@ -458,6 +458,7 @@ def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
                 held_back[item["operator_id"]].add(item["parent_id"])
     layers = doc.get("selected_layers")
     rank_grams = defaultdict(lambda: np.zeros((96, 96), dtype=np.float64))
+    verified_aliases = forward_aliases = 0
     for ref in doc["operator_receipts"]:
         path = checked_ref(root, ref)
         bank_files.add(path)
@@ -483,13 +484,10 @@ def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
             referenced_external.add(matrix)
             for item in row.get("legacy_predictor_shards", {}).values():
                 referenced_external.add(checked_ref(Path(item["root"]), item, verify=False))
-        selected_parents, outside_view = set(), set()
         withheld = held_back.get(op, set())
         if projected and withheld != set(projected.get("excluded_parent_ids", [])):
             raise ValueError("Published arithmetic holdback differs from the diagnostic index")
-        canonical_stages = {}
-        sketches = []
-        observed_tasks = offered = rejected = aliases = 0
+        source_parents, stage_index, candidates = {}, {}, []
         for shard_ref in (*row["hp_shards"], *(projected or {}).get("hp_stage_appends", [])):
             shard_path = checked_ref(root, shard_ref)
             bank_files.add(shard_path)
@@ -510,52 +508,70 @@ def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
                 candidate_id = parent["candidate_id"]
                 # Byte-identical proposals may be counted as repeated generation attempts.
                 all_candidates.add(candidate_id)
-                offered += 1
-                accepted = "vector_row" in parent
-                strict = parent["status"] == "STRICT_TEACHER"
-                if accepted:
+                candidates.append(parent)
+                if "vector_row" in parent:
                     parent_id = parent["parent_id"]
                     original = finite(parent["readback"]["original_relative"])
-                    if parent_id in all_parents or not strict or original is None or not 0 <= original < STRICT_LIMIT:
+                    if (parent_id in all_parents or parent["status"] != "STRICT_TEACHER"
+                            or original is None or not 0 <= original < STRICT_LIMIT):
                         raise ValueError("Published HP supervised target fails uniqueness or original strict evidence")
                     all_parents.add(parent_id)
-                if layers is not None and parent.get("layer", "CORE") not in layers:
-                    if accepted:
-                        outside_view.add(parent_id)
-                    continue
-                if accepted and parent_id in withheld:
-                    outside_view.add(parent_id)
-                elif accepted:
-                    selected_parents.add(parent_id)
-                    sketches.append(parent["direction_sketch"])
-                is_admitted = accepted and parent_id not in withheld
-                for group in groups:
-                    group.parent(parent, strict=strict, admitted=is_admitted)
+                    source_parents[parent_id] = parent
             for stage in shard["stages"]:
-                if stage["parent_id"] in outside_view:
-                    continue
-                if stage["parent_id"] not in selected_parents or stage["stage_id"] in all_stages:
-                    raise ValueError("Stage does not close on a unique strict parent in the current view")
-                all_stages.add(stage["stage_id"])
-                certificate = stage["certificate"]
-                resolved = certificate["resolved"]
-                relative = finite(certificate["original_closure_stage_relative"])
-                if resolved and (relative is None or not 0 <= relative < STRICT_LIMIT):
-                    raise ValueError("Resolved stage fails its own original-scale relative closure")
-                alias = stage.get("duplicate_of")
-                if alias is not None:
-                    target = (stage["parent_id"], stage["iterate_sha256"])
-                    if not resolved or canonical_stages.get(alias) != target or "vector_row" in stage:
-                        raise ValueError("Aliased stage does not point to the same resolved parent and iterate")
-                    aliases += 1
-                elif resolved:
-                    canonical_stages[stage["stage_id"]] = (stage["parent_id"], stage.get("iterate_sha256"))
-                for group in groups:
-                    group.stage(stage["stage"], certificate, qualified=resolved and alias is None, alias=alias is not None)
-                observed_tasks += resolved and alias is None
-                rejected += not resolved
-        if offered != receipt["candidates"]:
+                stage_id = stage["stage_id"]
+                if stage_id in all_stages:
+                    raise ValueError("The bank repeats a stage identifier")
+                all_stages.add(stage_id)
+                stage_index[stage_id] = (len(stage_index), stage)
+        if len(candidates) != receipt["candidates"]:
             raise ValueError("Published operator receipt has the wrong count of generation attempts")
+        stage_aware = bool(projected and projected.get("hp_layer_policy") == "STAGE_AWARE")
+        selected_parents, stage_parents = set(), set()
+        observed_tasks = rejected = aliases = 0
+        # Appends are ordered by shard names. An alias can rely on a canonical row
+        # that sorts later, or a canonical row in a layer excluded from this view.
+        for position, stage in stage_index.values():
+            parent_id = stage["parent_id"]
+            if parent_id not in source_parents:
+                raise ValueError("Stage does not close on a unique strict parent of the operator")
+            certificate = stage["certificate"]
+            resolved = certificate["resolved"]
+            relative = finite(certificate["original_closure_stage_relative"])
+            if resolved and (relative is None or not 0 <= relative < STRICT_LIMIT):
+                raise ValueError("Resolved stage fails its own original-scale relative closure")
+            alias = stage.get("duplicate_of")
+            if alias is not None:
+                anchor_position, anchor = stage_index.get(alias, (None, {}))
+                if (not resolved or not anchor.get("certificate", {}).get("resolved") or "duplicate_of" in anchor
+                        or anchor.get("parent_id") != parent_id or anchor.get("iterate_sha256") != stage["iterate_sha256"]
+                        or "vector_row" in stage):
+                    raise ValueError("Aliased stage does not point to the same resolved parent and iterate")
+                verified_aliases += 1
+                forward_aliases += anchor_position > position
+            layer = source_parents[parent_id].get("layer", "CORE")
+            if stage_aware and str(stage["stage"]).startswith("model_"):
+                layer = "HARD"
+            if parent_id in withheld or layers is not None and layer not in layers:
+                continue
+            qualified = resolved and alias is None
+            for group in groups:
+                group.stage(stage["stage"], certificate, qualified=qualified, alias=alias is not None)
+            if qualified:
+                stage_parents.add(parent_id)
+            observed_tasks += qualified
+            rejected += not resolved
+            aliases += alias is not None
+        sketches = []
+        for parent in candidates:
+            parent_id = parent.get("parent_id")
+            if layers is not None and parent.get("layer", "CORE") not in layers and parent_id not in stage_parents:
+                continue
+            is_admitted = "vector_row" in parent and parent_id not in withheld
+            if is_admitted:
+                selected_parents.add(parent_id)
+                sketches.append(parent["direction_sketch"])
+            for group in groups:
+                group.parent(parent, strict=parent["status"] == "STRICT_TEACHER", admitted=is_admitted)
         if projected is not None:
             expected_counts = {"aliases": 0} | projected["stage_certificates"]
             if (len(selected_parents) != projected["parent_tasks"]
@@ -574,6 +590,7 @@ def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
     classical_count, learned_count = counts["classical_recipes"], counts["frozen_recipes"]
     if (doc["parent_tasks"] != population.admitted
             or doc["total_train_tasks"] != population.admitted + classical_count + learned_count
+            or doc.get("supervised_recipes", classical_count + learned_count) != classical_count + learned_count
             or doc["operator_variants"] != len(population.operators)
             or sorted(doc["training_parent_groups"]) != sorted(population.groups)):
         raise ValueError("Published aggregate does not match operator shard readback")
@@ -584,9 +601,10 @@ def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
     return dict(population.report(), **counts, inputs=[pin(manifest)], selected_layers=layers,
                 observed_operator_receipts=len(all_operators), candidate_metadata_ids=len(all_candidates),
                 aliased_stage_directions=sum(population.aliased_stages.values()), diagnostic_records=diagnostics or None,
+                verified_stage_aliases=verified_aliases, forward_stage_aliases=forward_aliases,
                 strict_parents_held_back_for_arithmetic=expected_held_back,
                 matched_operator_population=matched,
-                loader_recipe_count=doc["total_train_tasks"],
+                loader_recipe_count=doc["total_train_tasks"], supervised_recipe_count=classical_count + learned_count,
                 direction_effective_rank_by_operator={key: effective_rank(gram) for key, gram in rank_grams.items()},
                 storage=dict(local_referenced_bytes=local_bytes, local_metadata_files=len(bank_files),
                              local_vector_files=len(array_files), verified_vector_sha=verify_arrays,
