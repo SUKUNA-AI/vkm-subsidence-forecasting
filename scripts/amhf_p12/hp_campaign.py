@@ -366,7 +366,7 @@ def archive_worker(baseline, output, worker_binding, archive, *, expansion=0, op
         return writer.finish()
 
 
-def _append_classical(writer, snapshot, configuration, *, complete, operators=None):
+def _append_classical(writer, snapshot, configuration, *, complete, operators=None, cache_pcg48=True):
     import torch
 
     from scripts.amhf_p12.hp_storage import _id, classical_stage_trajectory
@@ -392,7 +392,8 @@ def _append_classical(writer, snapshot, configuration, *, complete, operators=No
                     rhs, _ = family.sample(index)
                     stages = (classical_stage_trajectory(batch, rhs) if complete == "all" else
                               {"protected": mechanics.complement_rhs(rhs)[0]})
-                    yield parent, {name: (stages[name], {"materialize": name == 48}) for name in missing}
+                    yield parent, {name: (stages[name], {"materialize": cache_pcg48 and name == 48})
+                                   for name in missing}
 
         writer.append_stages(family.record, append_items(), append_id=f"offline-{complete}")
         cache.clear()
@@ -401,7 +402,7 @@ def _append_classical(writer, snapshot, configuration, *, complete, operators=No
     frozen.verify()
 
 
-def classical_worker(baseline, output, snapshot, *, complete, operators=None):
+def classical_worker(baseline, output, snapshot, *, complete, operators=None, cache_pcg48=True):
     """Complete classical recipes for disjoint operator scopes and publish append receipts."""
     from scripts.amhf_p12.hp_storage import HPBankWriter
 
@@ -413,13 +414,14 @@ def classical_worker(baseline, output, snapshot, *, complete, operators=None):
     arithmetic = document.get("arithmetic_holdback")
     diagnostic_ref = arithmetic.get("source") if isinstance(arithmetic, dict) else None
     configuration = document["configuration"]
-    if complete == "all":
+    if complete == "all" and cache_pcg48:
         n = max(original_rows[key]["matrix"]["shape"][0] for key in selected)
         parents = sum(original_rows[key]["parent_tasks"] for key in selected)
         _check_space(output, n, parents, 1)
     with HPBankWriter(output, baseline, configuration=configuration) as writer:
         scope_path = writer.root / "CLASSICAL_SCOPE.json"
-        scope = dict(snapshot=bank.pin(snapshot), complete=complete, operators=[list(key) for key in sorted(selected)])
+        scope = dict(snapshot=bank.pin(snapshot), complete=complete, cache_pcg48=cache_pcg48,
+                     operators=[list(key) for key in sorted(selected)])
         if scope_path.exists():
             if bank.read(scope_path) != scope:
                 raise ValueError("Classical completion restart has different bound inputs")
@@ -428,7 +430,8 @@ def classical_worker(baseline, output, snapshot, *, complete, operators=None):
         for key in sorted(selected):
             row = original_rows[key]
             writer.import_operator(snapshot.parent, row, stage_refs=row["hp_stage_appends"])
-        _append_classical(writer, snapshot, configuration, complete=complete, operators=selected)
+        _append_classical(writer, snapshot, configuration, complete=complete, operators=selected,
+                          cache_pcg48=cache_pcg48)
         return writer.finish(arithmetic_diagnostics=diagnostic_ref)
 
 

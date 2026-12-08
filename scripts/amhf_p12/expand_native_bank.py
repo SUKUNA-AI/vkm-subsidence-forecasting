@@ -398,6 +398,7 @@ if __name__ == "__main__":
     cli.add_argument("--archive-bank", type=Path, action="append")
     cli.add_argument("--archive-worker", type=Path, metavar="BOUND_WORKER_DIRECTORY")
     cli.add_argument("--classical-worker", type=Path, metavar="BOUND_R1_SNAPSHOT")
+    cli.add_argument("--classical-metadata-only", action="store_true", help="Qualify stages without writing new iterate vectors.")
     cli.add_argument("--archive-variants", type=int, default=0, choices=range(65), metavar="0..64")
     cli.add_argument("--arithmetic-diagnostics", type=Path)
     cli.add_argument("--complete-classical", choices=("protected", "all"))
@@ -417,7 +418,7 @@ if __name__ == "__main__":
         from scripts.amhf_p12.hp_campaign import classical_worker
 
         classical_worker(args.baseline, args.output, args.classical_worker, complete=args.complete_classical,
-                         operators=operators or None)
+                         operators=operators or None, cache_pcg48=not args.classical_metadata_only)
     elif args.archive_worker:
         if len(args.archive_bank or ()) != 1 or args.merge_worker:
             cli.error("--archive-worker requires an archive source bank and an existing campaign binding")
