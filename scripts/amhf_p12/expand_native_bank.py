@@ -394,34 +394,39 @@ if __name__ == "__main__":
     cli.add_argument("--stage-stride", type=int, default=1)
     cli.add_argument("--goal-origin", type=Path)
     cli.add_argument("--merge-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
-    cli.add_argument("--archive-bank", type=Path)
+    cli.add_argument("--archive-bank", type=Path, action="append")
     cli.add_argument("--archive-worker", type=Path, metavar="BOUND_WORKER_DIRECTORY")
+    cli.add_argument("--archive-variants", type=int, default=0, choices=range(65), metavar="0..64")
     cli.add_argument("--arithmetic-diagnostics", type=Path)
     cli.add_argument("--complete-classical", choices=("protected", "all"))
+    cli.add_argument("--live-workers", action="store_true", help="Use only operator receipts already committed by workers.")
+    cli.add_argument("--hard-job", type=Path, action="append", nargs=2, metavar=("CORE_SNAPSHOT", "HARD_DIRECTORY"))
     cli.add_argument("--finish", action="store_true", help="Finalize the assembled bank after all appends.")
     args = cli.parse_args()
+    operators = []
+    for value in args.operator or ():
+        family, separator, dt = value.partition(":")
+        if not separator or not dt.isdecimal():
+            cli.error("--operator requires FAMILY:DT with Δt in seconds")
+        operators.append((family, int(dt)))
     if args.archive_worker:
-        if args.archive_bank is None or args.merge_worker:
+        if len(args.archive_bank or ()) != 1 or args.merge_worker:
             cli.error("--archive-worker requires an archive source bank and an existing campaign binding")
         from scripts.amhf_p12.hp_campaign import archive_worker
 
-        archive_worker(args.baseline, args.output, args.archive_worker, args.archive_bank)
+        archive_worker(args.baseline, args.output, args.archive_worker, args.archive_bank[0],
+                       expansion=args.archive_variants, operators=operators or None)
     elif args.merge_worker:
         from scripts.amhf_p12.hp_campaign import assemble_r1
 
-        assemble_r1(args.baseline, args.output, args.merge_worker, archive=args.archive_bank,
-                    arithmetic=args.arithmetic_diagnostics, classical=args.complete_classical, finish=args.finish)
+        assemble_r1(args.baseline, args.output, args.merge_worker, archives=args.archive_bank or (),
+                    arithmetic=args.arithmetic_diagnostics, classical=args.complete_classical, finish=args.finish,
+                    live_workers=args.live_workers, hard_jobs=args.hard_job or ())
     elif args.r1:
         if args.typed or args.skip_early or args.admission is None or args.readback is None:
             cli.error("--r1 requires --admission and --readback and selects exact TRAIN operators")
         from scripts.amhf_p12.hp_campaign import build_r1
 
-        operators = []
-        for value in args.operator or ():
-            family, separator, dt = value.partition(":")
-            if not separator or not dt.isdecimal():
-                cli.error("--operator requires FAMILY:DT with Δt in seconds")
-            operators.append((family, int(dt)))
         build_r1(args.baseline, args.output, admission=args.admission, readback=args.readback,
                  recovery=args.recovery, operators=operators or None, variants=args.force_variants,
                  batch_size=args.rhs_batch, seed=args.seed, stage_plan=args.stage_plan,

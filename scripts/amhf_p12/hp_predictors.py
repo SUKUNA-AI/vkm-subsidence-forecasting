@@ -10,9 +10,11 @@ import numpy as np
 
 from scripts.amhf_p12 import native_bank as bank
 from scripts.amhf_p12.expand_native_bank import load_predecessor
+from scripts.amhf_p12.hp_extra_archive import EXTRA_ARCHIVE_GROUPS, load_extra_archive_interval
 
 
 ARCHIVE_GROUPS = {
+    **EXTRA_ARCHIVE_GROUPS,
     "B12": "B12_RETAINED",
     "B13": "B13_B14_RETAINED",
     "B14": "B13_B14_RETAINED",
@@ -72,6 +74,8 @@ def load_archive_interval(v3_manifest, family):
     """
     if family not in ARCHIVE_GROUPS:
         raise ValueError("Unregistered archive family or protected control")
+    if family in EXTRA_ARCHIVE_GROUPS:
+        return load_extra_archive_interval(v3_manifest, family)
     source = load_predecessor(v3_manifest, family)
     source = dict(source, split="train", group=ARCHIVE_GROUPS[family],
                   physical_lineage="research_calendar_01")

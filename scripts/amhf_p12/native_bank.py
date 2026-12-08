@@ -26,6 +26,8 @@ TYPED_SCHEMA = "vkm.amhf.p12.full-native-bank/3"
 HP_SCHEMA = "vkm.amhf.p12.full-native-bank/4"
 CUTOFF = 2240589600
 FAMILY_GROUP = {
+    "B05": "B06_B07_RETAINED", "B09": "B09_B10_B11_RETAINED", "B10": "B09_B10_B11_RETAINED",
+    "B11": "B09_B10_B11_RETAINED",
     "B06": "B06_B07_RETAINED", "B07": "B06_B07_RETAINED", "B08": "B08_RETAINED",
     "B12": "B12_RETAINED", "B13": "B13_B14_RETAINED", "B14": "B13_B14_RETAINED",
     "B15": "B16_B17_RETAINED",
@@ -33,6 +35,7 @@ FAMILY_GROUP = {
     "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED",
 }
 FAMILY_SPLIT = {
+    "B05": "train", "B09": "train", "B10": "train", "B11": "train",
     "B06": "train", "B07": "train", "B08": "dev", "B12": "train", "B13": "train", "B14": "train",
     "B15": "train", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
     "B20": "independent",
@@ -292,7 +295,8 @@ def validate_split(doc):
                 raise ValueError("HP derivative recipes do not close on their parent scope")
         if (variant in seen or FAMILY_SPLIT.get(family) != split or row["clock_s"] >= CUTOFF
                 or FAMILY_GROUP.get(family) != row["group"]
-                or schema not in (TYPED_SCHEMA, HP_SCHEMA) and family in {"B06", "B07", "B12", "B13", "B14", "B15"}
+                or schema not in (TYPED_SCHEMA, HP_SCHEMA) and family in {
+                    "B05", "B06", "B07", "B09", "B10", "B11", "B12", "B13", "B14", "B15"}
                 or schema == SCHEMA and family in {"B16", "B17"}):
             raise ValueError("A source family crosses a physical split or origin")
         seen.add(variant)

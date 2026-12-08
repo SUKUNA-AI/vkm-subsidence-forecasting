@@ -265,31 +265,99 @@ def _causal_parents(family, evidence):
         yield ParentCandidate(rhs, teacher, metadata, state_u=u, state_q=q)
 
 
-def _append_archive(writer, archive, configuration):
+def _adaptive_archive_directions(family, factor, evidence, *, ceiling, seed, goal_origin, report):
+    from scripts.amhf_p12.hp_krylov import DirectionalCoverage
+
+    coverage = DirectionalCoverage(family.matrix.shape[0], seed=seed, width=96)
+    scale = family.diagonal_scale
+    origins = {}
+    proposed = 0
+    for offset in range(0, ceiling, 4):
+        directions = _new_directions(family, factor, evidence, variants=min(4, ceiling - offset),
+                                     seed=seed + 1009 * offset, goal_origin=goal_origin,
+                                     rejections=report["geometry_exclusions"])
+        rank_before = coverage.report()["load"]["effective_rank"]
+        counts = dict(proposed=0, strict=0, selected=0)
+        for candidate in _qualified_directions(family, factor, directions, 8):
+            proposed += 1
+            counts["proposed"] += 1
+            proven = candidate.metadata["status"] == "STRICT_TEACHER"
+            metadata = dict(candidate.metadata, layer="EXTENDED")
+            if proven:
+                counts["strict"] += 1
+                origin = metadata["origin"]
+                novelty = coverage.novelty(candidate.rhs, scale, response=candidate.teacher)
+                metadata.update(directional_novelty=novelty)
+                selected = (origins.get(origin, 0) < 12 or
+                            max((value for value in novelty.values() if value is not None), default=0.) >= 0.60)
+                if selected:
+                    origins[origin] = origins.get(origin, 0) + 1
+                    coverage.add(candidate.rhs, scale, response=candidate.teacher)
+                    counts["selected"] += 1
+                else:
+                    report["sketch_diversity_exclusions"] += 1
+                    continue
+            yield replace(candidate, metadata=metadata)
+        rank_after = coverage.report()["load"]["effective_rank"]
+        report["windows"].append(dict(counts, rank_before=rank_before, rank_after=rank_after))
+        if (len(report["windows"]) >= 3 and all(window["selected"] < 6 for window in report["windows"][-2:])
+                and rank_before is not None and rank_after - rank_before < 0.25):
+            report["stop_reason"] = "measured_directional_saturation"
+            break
+    report.update(proposed=proposed, coverage=coverage.report(), selected_by_origin=origins)
+
+
+def _append_archive(writer, archive, configuration, *, expansion=0, operators=None):
     stage_plan = configuration["stage_plan"]
     if stage_plan:
         frozen, plan = _stage_runtime(bank.checked(stage_plan), bank.checked(configuration["stage_checkpoint"]))
-    for family in bank.load_family(archive, "train"):
+    for family in bank.load_family(archive, "train", operator_keys=operators):
         row = family.record
         if writer.committed_family(row) is not None:
             continue
         evidence = bank.read(_receipt_file(archive, row["evidence"]))
         candidates = _causal_parents(family, evidence)
+        if expansion:
+            factor, _, _ = bank.factor_witness(family.matrix, {"source": evidence["historical_factor"]})
+            goal_origin = configuration.get("goal_origin")
+            adaptive = dict(windows=[], geometry_exclusions=[], sketch_diversity_exclusions=0,
+                            stop_reason="bounded_operator_proposal_budget")
+            directions = _adaptive_archive_directions(family, factor, evidence, ceiling=expansion,
+                seed=configuration["seed"] + int(row["family"][1:]) + row["dt_s"],
+                goal_origin=bank.checked(goal_origin) if goal_origin else None, report=adaptive)
+            candidates = chain(candidates, directions)
         if stage_plan:
-            candidates = _qualify_stages(family, candidates, frozen, plan, stride=1)
-        writer.commit_family(row, candidates, source_bank=archive)
-        print(json.dumps({"archive_operator": _operator_key(row), "predictors": row["parent_tasks"]}), flush=True)
+            candidates = _qualify_stages(family, candidates, frozen, plan, stride=12 if expansion else 1)
+        receipt = writer.commit_family(row, candidates, source_bank=archive)
+        name, dt_s = _operator_key(row)
+        if expansion:
+            bank.put(writer.root / f"ADAPTIVE_{name}_{dt_s}.json", adaptive)
+        print(json.dumps({"archive_operator": (name, dt_s), "source_predictors": row["parent_tasks"],
+                          "strict_unique": receipt["row"]["parent_tasks"]}), flush=True)
     if stage_plan:
         frozen.verify()
 
 
-def archive_worker(baseline, output, worker_binding, archive):
+def archive_worker(baseline, output, worker_binding, archive, *, expansion=0, operators=None):
     """Qualify causal recipes while independent parent-generation workers run."""
     from scripts.amhf_p12.hp_storage import HPBankWriter
 
     configuration = bank.read(worker_binding / "HP_BINDING.json")["configuration"]
+    available = {_operator_key(row) for row in bank.read(archive)["families"] if row["split"] == "train"}
+    selected = available if operators is None else set(operators)
+    if not selected or selected - available:
+        raise ValueError("An archived worker must use explicit admitted TRAIN operator bindings")
+    n = max(row["matrix"]["shape"][0] for row in bank.read(archive)["families"] if _operator_key(row) in selected)
+    _check_space(output, n, len(selected) * (80 + expansion * 60), int(bool(configuration["stage_plan"])))
     with HPBankWriter(output, baseline, configuration=configuration) as writer:
-        _append_archive(writer, archive, configuration)
+        scope_path = writer.root / "ARCHIVE_SCOPE.json"
+        scope = dict(archive=bank.pin(archive), adaptive_variants=expansion, operators=[list(key) for key in sorted(selected)])
+        if scope_path.exists():
+            if bank.read(scope_path) != scope:
+                raise ValueError("An archived worker restart must use its original archive and proposal limit")
+        else:
+            bank.put(scope_path, scope)
+        _append_archive(writer, archive, configuration, expansion=expansion, operators=selected)
         return writer.finish()
 
 
@@ -328,33 +396,47 @@ def _append_classical(writer, snapshot, configuration, *, complete):
     frozen.verify()
 
 
-def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=None, classical=None, finish=False):
+def assemble_r1(baseline, output, worker_outputs, *, archives=(), arithmetic=None, classical=None,
+                hard_jobs=(), finish=False, live_workers=False):
     """Publish immutable views over operator shards and extend them with admitted archive states."""
-    from scripts.amhf_p12.hp_storage import HPBankWriter
+    from scripts.amhf_p12.hp_storage import HPBankWriter, _operator_id
 
     baseline, output = baseline.resolve(), output.resolve()
     configuration = bank.read(worker_outputs[0] / "HP_BINDING.json")["configuration"]
     arithmetic_ref = bank.pin(arithmetic) if arithmetic is not None else None
     allowed = {_operator_key(row): row for row in bank.read(baseline)["families"] if row["split"] == "train"}
-    if archive is not None:
+    for archive in archives:
         for row in bank.read(archive)["families"]:
             key = _operator_key(row)
             if row["split"] != "train" or key in allowed:
                 raise ValueError("The causal archive must introduce separate operator/state bindings")
             allowed[key] = row
     imported = set()
+    if finish and live_workers:
+        raise ValueError("An early view cannot finalize an ongoing campaign")
     with HPBankWriter(output, baseline, configuration=configuration) as writer:
         for directory in worker_outputs:
-            doc = bank.read(directory / "BANK.json")
-            for row in doc["families"]:
-                key = _operator_key(row)
+            manifest = directory / "BANK.json"
+            if live_workers and not manifest.exists():
+                path = directory / "GENERATION_SCOPE.json"
+                if not path.exists():
+                    path = directory / "ARCHIVE_SCOPE.json"
+                scope = bank.read(path)["operators"]
+                keys = [tuple(key) for key in scope]
+                if set(keys) - allowed.keys():
+                    raise ValueError("An active R1 worker has an unauthorized operator scope")
+                keys = [key for key in keys if
+                        (directory / f"HP_OPERATOR-{_operator_id(allowed[key])}.json").exists()]
+            else:
+                keys = [_operator_key(row) for row in bank.read(manifest)["families"]]
+            for key in keys:
                 if key not in allowed or key in imported:
                     raise ValueError("The R1 workers contain overlapping or unauthorized operator scopes")
                 writer.import_operator(directory, allowed[key])
                 imported.add(key)
         core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"core_sampled_stages": str(core), "operators": len(imported)}), flush=True)
-        if archive is not None:
+        for archive in archives:
             _append_archive(writer, archive, configuration)
         extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
         if classical is not None:
@@ -365,6 +447,16 @@ def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=No
             extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"core": str(core)}), flush=True)
         print(json.dumps({"extended": str(extended), "operators": len(imported)}), flush=True)
+        if hard_jobs:
+            from scripts.amhf_p12.hp_hard_bank import append_hard_stages
+
+            for snapshot, hard_output in hard_jobs:
+                for receipt in append_hard_stages(writer, snapshot, hard_output):
+                    print(json.dumps({"hard_operator": receipt["operator_id"],
+                                      "append_id": receipt["append_id"]}), flush=True)
+            hard = writer.snapshot(layers=("HARD",), arithmetic_diagnostics=arithmetic_ref)
+            combined = writer.snapshot(layers=("CORE", "EXTENDED", "HARD"), arithmetic_diagnostics=arithmetic_ref)
+            print(json.dumps({"hard": str(hard), "combined": str(combined)}), flush=True)
         return (core, extended, writer.finish(arithmetic_diagnostics=arithmetic_ref) if finish else None)
 
 
