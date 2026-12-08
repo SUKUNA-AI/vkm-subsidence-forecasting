@@ -123,11 +123,8 @@ def _r1_inputs(bank, layers):
     groups, labels, indices, parents = [], [], [], []
     found_layers = set()
     for family in load_family(bank, "train"):
-        # Root tasks have no explicit solver stage and are not training recipes.
         eligible = []
-        for index in range(family.task_count):
-            if family.sample_solver_stage(index) is None:
-                continue
+        for index in family.supervised_indices():
             row = family.sample_metadata(index)
             layer = row["layer"]
             found_layers.add(layer)
@@ -153,6 +150,8 @@ def _one_summary(order, data, window_sizes, replay_offsets=()):
             tags = {
                 "lineage": group.lineage,
                 "operator_dt": f"{group.carrier}|{group.dt_s}|{group.operator}",
+                "physical_context": group.physical_binding or f"{group.lineage}|{group.carrier}|{group.dt_s}|{group.operator}",
+                "matrix_dt": f"{group.dt_s}|{group.operator}",
                 "origin": row.origin,
                 "complexity": row.complexity,
                 "direction": row.direction,
@@ -217,7 +216,10 @@ def _one_summary(order, data, window_sizes, replay_offsets=()):
             for axis, value in population[key][1].items():
                 global_counts[axis][value] += 1
     presentations = sum(map(len, examples))
-    switches = sum(a[0][0] != b[0][0] for a, b in zip(examples, examples[1:]))
+    group_order = [items[0][0] for items in examples]
+    matrix_order = [(data.groups[group].operator, data.groups[group].dt_s) for group in group_order]
+    context_switches = sum(a != b for a, b in zip(group_order, group_order[1:]))
+    matrix_switches = sum(a != b for a, b in zip(matrix_order, matrix_order[1:]))
     return dict(
         optimizer_updates=0,
         scheduled_updates=len(order),
@@ -227,8 +229,10 @@ def _one_summary(order, data, window_sizes, replay_offsets=()):
         scheduled_presentations=presentations,
         static_replay_presentations=len(seen_replay),
         effective_epoch=presentations / recipe_total,
-        operator_switches=switches,
-        updates_per_operator_run=len(order) / (switches + 1),
+        operator_switches=context_switches,
+        physical_context_switches=context_switches,
+        original_csr_dt_switches=matrix_switches,
+        updates_per_operator_run=len(order) / (context_switches + 1),
         full_distributions={axis: {key: {"count": value, "share": value / presentations}
                                    for key, value in counts.items()} for axis, counts in global_counts.items()},
         windows=windows,
