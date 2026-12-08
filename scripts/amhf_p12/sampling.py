@@ -162,25 +162,40 @@ class RecipeStratum:
     direction: str
     stage: str | int | None
     parent_id: str | None = None
+    recipe_index: int | None = None
 
 
 def hierarchical_inputs(families, eligible_indices=None):
-    """Bind the native loader's train-only metadata to the sampler's index space."""
-    if eligible_indices is None:
-        eligible_indices = [range(family.task_count) for family in families]
+    """Bind qualified presentations to their original native loader indices."""
+    default_selection = eligible_indices is None
+    if default_selection:
+        selections = ((family, range(family.task_count)) for family in families)
+    else:
+        selections = zip(families, eligible_indices, strict=True)
     task_classes, groups = [], []
-    for family, indices in zip(families, eligible_indices, strict=True):
+    for family, indices in selections:
+        hp_view = getattr(family, "hp_data", None) is not None
         group = None
         classes = []
         for index in indices:
             row = family.sample_metadata(index)
+            if hp_view:
+                # HP parent roots provide custody and targets for derived recipes.
+                # A training presentation must be a stored, qualified stage.
+                if row["stage"] is None:
+                    if default_selection:
+                        continue
+                    raise ValueError("An HP parent root is not an eligible stage recipe")
+                proof = row.get("stage_certificate")
+                if not row.get("stage_id") or not isinstance(proof, dict) or proof.get("resolved") is not True:
+                    raise ValueError("HP sampling requires an explicit qualified stage recipe")
             current = OperatorStratum(row["lineage"], row["operator_sha256"], row["dt_s"],
                                       row["carrier"], row["split"])
             if group is not None and current != group:
                 raise ValueError("A native family must bind one lineage/operator/dt/split")
             group = current
             classes.append(RecipeStratum(row["origin"], row["complexity"], row["direction"], row["stage"],
-                                         row.get("parent_id")))
+                                         row.get("parent_id"), index))
         if group is None:
             raise ValueError("A native train family has no eligible recipe")
         groups.append(group)
@@ -254,7 +269,8 @@ def _validate_recipe(row):
             or (isinstance(row.stage, str) and not row.stage.strip())
             or (type(row.stage) is int and row.stage < 0)
             or (row.parent_id is not None
-                and (not isinstance(row.parent_id, str) or not row.parent_id.strip()))):
+                and (not isinstance(row.parent_id, str) or not row.parent_id.strip()))
+            or (row.recipe_index is not None and (type(row.recipe_index) is not int or row.recipe_index < 0))):
         raise ValueError("Every recipe needs origin, complexity, direction and a valid stage")
 
 
@@ -319,7 +335,7 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
 
     rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence([seed, epoch, 4])))
     if eligible_indices is None:
-        eligible_indices = [range(len(classes)) for classes in task_classes]
+        eligible_indices = [None] * len(task_classes)
     allowed = ([frozenset(indices) for indices in replay_eligible]
                if replay_eligible is not None else [frozenset() for _ in task_classes])
     digest = sha256()
@@ -336,6 +352,15 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
         if group_key in operator_keys:
             raise ValueError("Duplicate lineage/operator/dt group")
         operator_keys.add(group_key)
+        for row in classes:
+            _validate_recipe(row)
+        if indices is None:
+            indices = [row.recipe_index for row in classes]
+            if all(index is None for index in indices):
+                indices = range(len(classes))
+        if any(row.recipe_index is not None and row.recipe_index != index
+               for index, row in zip(indices, classes)):
+            raise ValueError("Sampler indices differ from the bound native recipe indices")
         index_set = set(indices)
         if (not classes or len(classes) != len(indices) or len(index_set) != len(indices)
                 or any(type(index) is not int or index < 0 for index in index_set)):
@@ -346,7 +371,6 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
         origin_counts = Counter()
         parent_by_index = {}
         for index, row in zip(indices, classes, strict=True):
-            _validate_recipe(row)
             _hash_row(digest, [index, row.origin, row.complexity, row.direction, row.stage, row.parent_id])
             origin_counts[row.origin] += 1
             if row.parent_id is not None:
