@@ -12,6 +12,7 @@ from vkm_world.representations.world0.solver_capability import matrix_fingerprin
 
 
 GENERATOR_REVISION = "amhf-hp-r1-directions/3"
+GOAL_PROBE_REVISION = "amhf-hp-r1-manufactured-goal-probes/1"
 ADJOINT_TOLERANCE = 1e-10
 
 
@@ -437,6 +438,102 @@ def local_goal_covectors(goals, goal_sources, kinematics, coordinates, *, count_
                     center_m=anchor.tolist(), radius_m=float(radius),
                     retained_nonzero_native_rows=int(np.count_nonzero(restricted)))))
     return np.asarray(localized).reshape(-1, lift.shape[1]), definitions
+
+
+def goal_response_probes(matrix, goals, goal_sources, kinematics, coordinates, seed, *, capability,
+                         excluded_native_mask=None, work_mask=None, count_per_goal=6,
+                         physical_motion_l2_m=1e-4, rejections=None):
+    """Prescribe matched nodal motions on the injective signed vertical trace.
+
+    On selected columns with u_i = L[r,i] d_i, the physical covector is
+    h_i = g_i / L[r,i]. The full-support probe follows h, while local probes
+    follow compactly weighted h. All use the original sparse action b = A d.
+    """
+    _verify_spd(matrix, capability)
+    xyz = np.asarray(coordinates, dtype=np.float64)
+    rows = np.asarray(goals, dtype=np.float64)
+    lift = kinematics.lift.tocsc(copy=False)
+    if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.size != lift.shape[0] or not np.isfinite(xyz).all()
+            or rows.shape != (len(goal_sources), matrix.shape[0]) or lift.shape[1] != matrix.shape[0]
+            or not np.isfinite(rows).all() or count_per_goal < 0
+            or not 0. < physical_motion_l2_m < np.inf):
+        raise ValueError("Goal response probes need a qualified covector and its exact signed map")
+    allowed = np.ones(lift.shape[1], dtype=bool)
+    if excluded_native_mask is not None:
+        excluded = np.asarray(excluded_native_mask)
+        if excluded.shape != allowed.shape or excluded.dtype.kind != "b":
+            raise ValueError("Protected goal probe coordinates need a boolean native mask")
+        allowed &= ~excluded
+    candidates = np.flatnonzero(allowed & (kinematics.axis == 2) & (np.diff(lift.indptr) == 1))
+    addresses = lift.indices[lift.indptr[candidates]]
+    row_nnz = np.diff(kinematics.lift.indptr)
+    bijective = (addresses % 3 == 2) & (row_nnz[addresses] == 1)
+    if work_mask is not None:
+        permitted = np.asarray(work_mask)
+        if permitted.shape != xyz.shape or permitted.dtype.kind != "b":
+            raise ValueError("A physical goal work mask must select XYZ rows")
+        bijective &= permitted.ravel()[addresses]
+    columns, physical_rows = candidates[bijective], addresses[bijective]
+    signed_scale = lift.data[lift.indptr[columns]]
+    if not np.isfinite(signed_scale).all() or np.any(signed_scale == 0.):
+        raise ValueError("The injective physical motion map is singular or nonfinite")
+
+    for goal, source in zip(rows, goal_sources, strict=True):
+        if any(not source.get(key) for key in ("source_id", "observation_mapping", "unit")):
+            raise ValueError("A goal response probe requires a qualified observation binding")
+        covector = goal[columns] / signed_scale
+        covector_norm = linalg.norm(covector)
+        if covector_norm <= 0.:
+            _reject(rejections, "manufactured_goal_response", "no_exact_physical_goal_support",
+                    goal_source=source["source_id"])
+            continue
+        restricted = np.zeros_like(goal)
+        restricted[columns] = goal[columns]
+        local, local_sources = local_goal_covectors(
+            restricted[None, :], [source], kinematics, xyz, count_per_goal=count_per_goal)
+        payloads = [(restricted, dict(source, scope="exact_vertical_goal_support"))]
+        payloads.extend(zip(local, local_sources, strict=True))
+        emitted = []
+        for selected, direction_source in payloads:
+            weighted = selected[columns] / signed_scale
+            gain = linalg.norm(weighted)
+            if gain == 0.:
+                _reject(rejections, "manufactured_goal_response", "empty_local_goal_support",
+                        goal_source=direction_source["source_id"])
+                continue
+            unit_motion = weighted / gain
+            if any(abs(unit_motion @ previous) >= 1. - 1e-8 for previous in emitted):
+                _reject(rejections, "manufactured_goal_response", "collinear_physical_projection",
+                        goal_source=direction_source["source_id"])
+                continue
+            physical = unit_motion * physical_motion_l2_m
+            motion = np.zeros(matrix.shape[0])
+            motion[columns] = physical / signed_scale
+            traced = kinematics.lift @ motion
+            expected = np.zeros_like(traced)
+            expected[physical_rows] = physical
+            map_error = linalg.norm(traced - expected) / physical_motion_l2_m
+            response = float(goal @ motion)
+            physical_response = float(covector @ traced[physical_rows])
+            response_error = abs(response - physical_response) / (covector_norm * physical_motion_l2_m)
+            if not (np.isfinite(response) and response > 0. and map_error < 2e-14 and response_error < 2e-14):
+                raise ArithmeticError("Original covector and the signed physical trace disagree")
+            rhs = matrix @ motion
+            if not np.isfinite(rhs).all() or linalg.norm(rhs) == 0.:
+                raise ArithmeticError("Manufactured goal motion has no resolvable original action")
+            emitted.append(unit_motion)
+            metadata = _metadata(
+                "goal", "manufactured_goal_response", seed, source_space="signed_physical_nodal_motion",
+                construction="physical_goal_projection_and_original_sparse_action",
+                goal_source=source, direction_source=direction_source, goal_response=response,
+                goal_response_unit=source["unit"], physical_motion_l2_m=float(linalg.norm(traced)),
+                maximum_nodal_motion_m=float(np.max(np.abs(traced))),
+                maximum_response_at_l2_budget=float(covector_norm * physical_motion_l2_m),
+                retained_covector_l2_fraction=float(linalg.norm(restricted) / linalg.norm(goal)),
+                traced_nonzero_rows=int(np.count_nonzero(traced)), signed_motion_relative_defect=float(map_error),
+                goal_work_duality_defect=float(response_error),
+            )
+            yield Direction(rhs, dict(metadata, generator_revision=GOAL_PROBE_REVISION), motion)
 
 
 def goal_directions(matrix, factor, goals, goal_sources, seed, *, capability, diagonal_scale,
