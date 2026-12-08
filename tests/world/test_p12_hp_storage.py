@@ -122,3 +122,62 @@ def test_hp_rejects_protected_state_and_unqualified_strict_teacher(tmp_path):
         candidate.teacher *= 1.001
         with pytest.raises(ValueError, match="failed original operator readback"):
             writer.commit_family(row, [candidate])
+
+
+def test_hp_restart_from_a_partial_operator_reuses_verified_shard(tmp_path):
+    source_path, row, matrix = source(tmp_path)
+    root = tmp_path / "bank"
+    first = parent(matrix, [1., 2., 3.])
+    second = parent(matrix, [1., -2., 3.])
+
+    def interrupted():
+        yield first
+        raise RuntimeError("interrupted generator")
+
+    with HPBankWriter(root, source_path, configuration={}, shard_rows=1) as writer:
+        with pytest.raises(RuntimeError, match="interrupted generator"):
+            writer.commit_family(row, interrupted())
+    shard, = root.glob("HP_SHARD-*.json")
+    previous = bank.pin(shard)
+    assert not list(root.glob("HP_OPERATOR-*.json"))
+
+    with HPBankWriter(root, source_path, configuration={}, shard_rows=1) as writer:
+        with pytest.raises(ValueError, match="ended before an existing checkpoint"):
+            writer.commit_family(row, [])
+        result = writer.commit_family(row, [first, second])
+        output = writer.finish()
+    assert bank.pin(shard) == previous
+    assert result["candidates"] == 2
+    family, = bank.load_family(output, "train")
+    np.testing.assert_array_equal(family.sample(1)[0], second.rhs)
+
+
+def test_hp_arithmetic_holdback_filters_only_flagged_recovery_and_stages(tmp_path):
+    source_path, row, matrix = source(tmp_path)
+    baseline = parent(matrix, [1., 2., 3.])
+    baseline.metadata["archive_parent_index"] = 42
+    recovery = parent(matrix, [1., -2., 3.], layer="EXTENDED", stages={"protected": np.zeros(3)})
+    recovery.metadata.update(archive_parent_index=42, recovery_receipt={"sha256": key("recovery")},
+                             arithmetic_robustness="DIAGNOSTIC_PENDING")
+    csv_path = tmp_path / "arithmetic.csv"
+    csv_path.write_text("family,dt_s,operator_digest,v3_parent_index,original_fp64_pass,formal_teacher_status,"
+                        "original_fp64_relative,compensated_below_threshold,compensated_full_relative\n"
+                        f"B16,10,{row['matrix']['matrix_digest']},42,True,STRICT_TEACHER,1e-12,False,2e-10\n",
+                        encoding="utf-8")
+    root = tmp_path / "bank"
+    with HPBankWriter(root, source_path, configuration={}, shard_rows=1) as writer:
+        commit = writer.commit_family(row, [baseline, recovery])
+        before = writer.snapshot()
+        output = writer.finish(arithmetic_diagnostics=bank.pin(csv_path))
+    family, = bank.load_family(before, "train")
+    assert family.task_count == 3
+    family, = bank.load_family(output, "train")
+    assert family.task_count == 1
+    np.testing.assert_array_equal(family.sample(0)[0], baseline.rhs)
+    result = bank.read(output)
+    assert result["arithmetic_holdback"]["excluded_strict_parents"] == 1
+    assert family.record["hp_shards"] == commit["row"]["hp_shards"]
+    diagnostic, = bank.read(root / result["diagnostic_index"]["exclusions"]["name"])
+    assert diagnostic["admission"] == "STRICT_TEACHER"
+    assert diagnostic["reason"] == "COMPENSATED_GE_STRICT_THRESHOLD"
+    assert not diagnostic["eligible_for_training"]
