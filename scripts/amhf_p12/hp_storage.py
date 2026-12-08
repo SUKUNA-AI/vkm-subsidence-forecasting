@@ -1,0 +1,745 @@
+"""Immutable FP64 shards and parent/stage lineage for the P12 HP bank."""
+
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+import json
+import os
+import re
+from tempfile import NamedTemporaryFile
+from threading import RLock
+from typing import Callable
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse.linalg import cg
+
+from scripts.amhf_p12 import native_bank as bank
+
+STRICT_LIMIT = 1e-10
+MODEL_STAGES = ("model_1", "model_2", "model_4", "model_8")
+ADMISSION = {"STRICT_TEACHER", "RESIDUAL_ONLY", "NUMERICALLY_UNRESOLVED", "INVALID_PHYSICS"}
+EXACT_CHECKPOINT = "e66962c3c95ca0da797a57c1a2387c96adc81cd6cb3506f70c6fea278732ed3f"
+
+
+def _encode(data):
+    return json.dumps(data, ensure_ascii=True, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _id(*values):
+    return sha256(_encode(values)).hexdigest()
+
+
+def _vector_sha(value):
+    return sha256(memoryview(np.ascontiguousarray(value, dtype="<f8"))).hexdigest()
+
+
+def _vector(value, shape):
+    value = np.asarray(value, dtype=np.float64)
+    if value.shape != shape or not np.isfinite(value).all():
+        raise ValueError("An HP vector is outside its finite FP64 operator space")
+    return value
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def _ref(root, reference):
+    name = reference["name"]
+    path = (root / name).resolve()
+    if Path(name).name != name or path.parent != root.resolve():
+        raise ValueError("HP shard references must be local names")
+    return bank.checked({"path": path, "sha256": reference["sha256"]})
+
+
+def _atomic(root, prefix, suffix, write, *, name=None):
+    """Publish a flushed file before any manifest can reference its contents."""
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=root, suffix=".partial", delete=False) as out:
+            temporary = Path(out.name)
+            write(out)
+            out.flush()
+            os.fsync(out.fileno())
+        digest = bank.sha(temporary)
+        path = root / (name or f"{prefix}-{digest}{suffix}")
+        if path.exists():
+            if bank.sha(path) != digest:
+                raise ValueError(f"Immutable HP object has different bytes: {path.name}")
+        else:
+            os.replace(temporary, path)
+        return {"name": path.name, "sha256": digest}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _json(root, prefix, payload, *, name=None):
+    return _atomic(root, prefix, ".json", lambda stream: stream.write(_encode(payload) + b"\n"), name=name)
+
+
+def _npy(root, prefix, rows):
+    data = np.stack(rows)
+    reference = _atomic(root, prefix, ".npy", lambda stream: np.save(stream, data, allow_pickle=False))
+    return dict(reference, shape=list(data.shape))
+
+
+def _read_bound(root, reference):
+    return bank.read(_ref(root, reference))
+
+
+@contextmanager
+def _exclusive(root):
+    # A dead writer cannot leave a stale owner.
+    with (root / "HP_WRITER.lock").open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if not handle.tell():
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@dataclass
+class ParentCandidate:
+    rhs: np.ndarray | None
+    teacher: np.ndarray | None
+    metadata: dict
+    state_u: np.ndarray | None = field(default=None, kw_only=True)
+    state_q: np.ndarray | None = field(default=None, kw_only=True)
+    stages: dict | Callable[[], dict] | None = field(default=None, kw_only=True)
+
+
+class _Mmaps:
+    def __init__(self, root, limit=24):
+        self.root, self.limit = root, limit
+        self.open = OrderedDict()
+        self.lock = RLock()
+
+    def get(self, reference):
+        key = (reference["name"], reference["sha256"], tuple(reference["shape"]))
+        with self.lock:
+            if key in self.open:
+                self.open.move_to_end(key)
+                return self.open[key]
+            array = np.load(_ref(self.root, reference), mmap_mode="r", allow_pickle=False)
+            if array.dtype != np.float64 or array.ndim != 2 or array.shape != key[2]:
+                raise ValueError("HP vector object changed its declared shape or FP64 layout")
+            self.open[key] = array
+            if len(self.open) > self.limit:
+                self.open.popitem(last=False)
+            return array
+
+
+class _Directions:
+    """Compare sketches in the same context, then verify candidates in full space."""
+
+    def __init__(self, scale):
+        self.scale = scale
+        rng = np.random.default_rng(81471)
+        self.buckets = rng.integers(96, size=len(scale))
+        self.signs = rng.choice([-1., 1.], size=len(scale))
+        self.exact = {}
+        self.bands = defaultdict(list)
+        self.gram = np.zeros((96, 96))
+
+    def sketch(self, rhs):
+        value = rhs * self.scale
+        length = np.linalg.norm(value)
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("A nonzero load is required for scaled direction indexing")
+        value /= length
+        sketch = np.bincount(self.buckets, weights=value * self.signs, minlength=96)
+        return value, sketch
+
+    def _keys(self, context, sketch):
+        for band, bits in enumerate(np.split(sketch >= 0, 8)):
+            key = int.from_bytes(np.packbits(bits).tobytes(), "big") >> 4
+            yield context, band, min(key, key ^ 4095)
+
+    def equivalent(self, context, rhs_sha, value, sketch, lookup):
+        exact = self.exact.get((context, rhs_sha))
+        if exact is not None:
+            return exact, "EXACT_RHS"
+        near = set()
+        for key in self._keys(context, sketch):
+            near.update(self.bands[key])
+        for parent_id in sorted(near):
+            other = lookup(parent_id, sketch)
+            if other is None:
+                continue
+            scaled = other * self.scale
+            cosine = abs(float(np.dot(value, scaled) / np.linalg.norm(scaled)))
+            if cosine >= 1. - 1e-8:
+                return parent_id, "SCALE_OR_NEAR_COLLINEAR"
+        return None, None
+
+    def add(self, context, rhs_sha, parent_id, sketch):
+        self.exact[context, rhs_sha] = parent_id
+        for key in self._keys(context, sketch):
+            self.bands[key].append(parent_id)
+        self.gram += np.outer(sketch, sketch)
+
+    def effective_rank(self):
+        spectrum = np.maximum(np.linalg.eigvalsh(self.gram), 0.)
+        power = float(np.dot(spectrum, spectrum))
+        return float(spectrum.sum() ** 2 / power) if power else 0.
+
+
+def _allowed_row(source):
+    name = source["family"]
+    if (bank.FAMILY_SPLIT.get(name) != "train" or source["split"] != "train"
+            or bank.FAMILY_GROUP.get(name) != source["group"]
+            or not 0 <= source["clock_s"] < bank.CUTOFF or source["dt_s"] <= 0
+            or not _digest(source["matrix"]["matrix_digest"]) or not _digest(source["state"]["sha256"])):
+        raise ValueError("HP generation is restricted to registered pre-origin TRAIN families")
+    related = source.get("related_physical_state")
+    if related is not None and (bank.FAMILY_SPLIT.get(related["family"]) != "train"
+                                or bank.FAMILY_GROUP.get(related["family"]) != source["group"]
+                                or not 0 <= related["clock_s"] < bank.CUTOFF):
+        raise ValueError("HP related physical state is outside its TRAIN lineage")
+
+
+def _operator_id(row):
+    return _id(row["group"], row["family"], row["state"]["sha256"], row["dt_s"],
+               row["matrix"]["matrix_digest"])
+
+
+def _stage_certificate(matrix, b, dstar, iterate):
+    residual, target = bank.residual_pair(matrix, b, dstar, iterate)
+    bnorm = float(np.linalg.norm(b))
+    rnorm = float(np.linalg.norm(residual))
+    tnorm = float(np.linalg.norm(target))
+    closure = float(np.linalg.norm(residual - matrix @ target))
+    stage_relative = closure / rnorm if rnorm > 0 else None
+    resolved = bool(np.isfinite([bnorm, rnorm, tnorm, closure]).all() and bnorm > 0 and
+                    rnorm > 0 and tnorm > 0 and stage_relative is not None and stage_relative < STRICT_LIMIT)
+    return dict(parent_rhs_norm=bnorm, stage_rhs_norm=rnorm, correction_norm=tnorm,
+                original_closure_absolute=closure, original_closure_parent_relative=closure / bnorm,
+                original_closure_stage_relative=stage_relative, resolved=resolved)
+
+
+def _stage_rows(matrix, b, dstar, parent_id, stages):
+    if callable(stages):
+        stages = stages()
+    for stage, item in (stages or {}).items():
+        if isinstance(stage, bool) or stage not in (*bank.SOLVER_STAGES, *MODEL_STAGES):
+            raise ValueError(f"Unsupported HP stage {stage!r}")
+        iterate, details = item if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict) else (item, {})
+        iterate = _vector(iterate, b.shape).copy()
+        if stage in MODEL_STAGES and (details.get("checkpoint_sha256") != EXACT_CHECKPOINT
+                                      or details.get("checkpoint_step") != 28160):
+            raise ValueError("HP learned stages require the exact frozen selected checkpoint")
+        proof = _stage_certificate(matrix, b, dstar, iterate)
+        yield dict(parent_id=parent_id, stage=stage, stage_id=_id(parent_id, stage),
+                   iterate_sha256=_vector_sha(iterate), certificate=proof, details=details), iterate
+
+
+class HPBankWriter:
+    """Serial, restartable publisher. Each operator and append has its own receipt."""
+
+    def __init__(self, output, source_bank, *, configuration, shard_rows=16):
+        self.root = Path(output).resolve()
+        self.source = Path(source_bank).resolve()
+        self.configuration = configuration
+        self.shard_rows = int(shard_rows)
+        if not 1 <= self.shard_rows <= 64:
+            raise ValueError("HP shards must hold 1 to 64 rows")
+        self.lock = None
+
+    def __enter__(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = _exclusive(self.root)
+        self.lock.__enter__()
+        try:
+            binding = dict(schema=bank.HP_SCHEMA, source=bank.pin(self.source), configuration=self.configuration,
+                           shard_rows=self.shard_rows)
+            _json(self.root, "binding", binding, name="HP_BINDING.json")
+        except BaseException:
+            self.lock.__exit__(None, None, None)
+            self.lock = None
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.__exit__(*exc)
+        self.lock = None
+
+    def _writeable(self):
+        if self.lock is None or (self.root / "BANK.json").exists():
+            raise ValueError("HP publication requires an active writer and an unpublished bank")
+
+    def committed_family(self, source_row):
+        _allowed_row(source_row)
+        operator = _operator_id(source_row)
+        path = self.root / f"HP_OPERATOR-{operator}.json"
+        if path.exists():
+            receipt = bank.read(path)
+            if receipt["operator_id"] != operator:
+                raise ValueError("HP operator receipt changed its physical binding")
+            return receipt
+        return None
+
+    def _source(self, row, manifest):
+        receipt = bank.pin(manifest)
+        document = bank.read(manifest)
+        bank.validate_split(document)
+        if not any(other == row for other in document["families"] if other["split"] == "train"):
+            raise ValueError("HP writer requires the exact source TRAIN row in its bound bank")
+        protected = {foreign["state"]["sha256"] for foreign in document["families"] if foreign["split"] != "train"}
+        protected.update(state for foreign in document["families"] if foreign["split"] != "train"
+                         for state in foreign.get("predictor_state_sha256", ()))
+        return receipt, protected
+
+    def commit_family(self, source_row, candidates, *, source_bank=None):
+        self._writeable()
+        _allowed_row(source_row)
+        manifest = self.source if source_bank is None else Path(source_bank).resolve()
+        source_ref, protected = self._source(source_row, manifest)
+        if manifest != self.source:
+            protected.update(foreign["state"]["sha256"] for foreign in bank.read(self.source)["families"]
+                             if foreign["split"] != "train")
+        previous = self.committed_family(source_row)
+        if previous is not None:
+            if previous["source_bank"] != source_ref:
+                raise ValueError("HP operator resume changed its pinned source bank")
+            return previous
+        op = _operator_id(source_row)
+        matrix = sparse.load_npz(bank.checked(source_row["matrix"])).tocsr()
+        if bank.native_operator_digest(matrix) != source_row["matrix"]["matrix_digest"]:
+            raise ValueError("Original HP operator digest changed")
+        if np.any(matrix.diagonal() <= 0):
+            raise ValueError("HP direction scaling requires a positive diagonal")
+        widths = (matrix.shape[0],)
+        directions = _Directions(1. / np.sqrt(matrix.diagonal()))
+        maps = _Mmaps(self.root)
+        existing, staged, state_pins = {}, {}, {}
+        pieces, pending = [], []
+        completed = 0
+
+        payload_path = _ref(manifest.parent, source_row["payload"])
+        with np.load(payload_path, allow_pickle=False) as data:
+            static = {key: data[key] for key in data.files if key not in bank.STREAMED_ARRAYS}
+        payload = _atomic(self.root, "payload", ".npz", lambda out: np.savez(out, **static))
+
+        legacy_proof = None
+        legacy_rows = source_row.get("array_shards", {})
+        if legacy_rows and source_row.get("evidence"):
+            proof_path = _ref(manifest.parent, source_row["evidence"])
+            legacy_proof = bank.read(proof_path).get("predictor_rows", ())
+
+        def get_candidate(parent_id, probe):
+            row, value = staged.get(parent_id, (None, None))
+            if row is None:
+                row, shard = existing[parent_id]
+                value = None
+            other = np.asarray(row["direction_sketch"])
+            if np.linalg.norm(probe - other) > 0.1 and np.linalg.norm(probe + other) > 0.1:
+                return None
+            return value if value is not None else maps.get(shard["rhs"])[row["vector_row"]]
+
+        def flush():
+            nonlocal completed
+            rows, rhs, teachers, stages, stage_vectors, states, state_vectors = ([] for _ in range(7))
+            for row, b, dstar, stage_items, state in pending:
+                rows.append(row)
+                if dstar is None:
+                    continue
+                row["vector_row"] = len(rhs)
+                rhs.append(b)
+                teachers.append(dstar)
+                if state is not None:
+                    state_slot, u, q = state
+                    states.append({"state_slot": state_slot, "vector_row": len(state_vectors)})
+                    state_vectors.append((u, q))
+                for stage, iterate in stage_items:
+                    if _materialize(stage):
+                        stage["vector_row"] = len(stage_vectors)
+                        stage_vectors.append(iterate)
+                    stages.append(stage)
+            references = {}
+            if rhs:
+                references["rhs"] = _npy(self.root, "rhs", rhs)
+                references["teacher"] = _npy(self.root, "teacher", teachers)
+            if state_vectors:
+                references["u"] = _npy(self.root, "state-u", [u for u, _ in state_vectors])
+                references["q"] = _npy(self.root, "state-q", [q for _, q in state_vectors])
+            if stage_vectors:
+                references["iterate"] = _npy(self.root, "iterate", stage_vectors)
+            piece = dict(schema="vkm.amhf.hp-operator-shard/1", operator_id=op,
+                         candidate_start=completed, parents=rows, stages=stages, states=states, arrays=references)
+            ref = _json(self.root, "operator-shard", piece,
+                        name=f"HP_SHARD-{op}-{len(pieces):06d}.json")
+            pieces.append(ref)
+            completed += len(pending)
+            for row in rows:
+                if "vector_row" in row:
+                    existing[row["parent_id"]] = (row, references)
+            pending.clear()
+            staged.clear()
+
+        for candidate in candidates:
+            metadata = dict(candidate.metadata)
+            status = metadata.get("status")
+            if status not in ADMISSION:
+                raise ValueError("Unknown HP teacher admission status")
+            if not isinstance(metadata.get("origin"), str) or not isinstance(metadata.get("certificate"), dict):
+                raise ValueError("HP admission requires explicit origin and numerical certificate")
+            state_sha = metadata.get("state_sha256", source_row["state"]["sha256"])
+            clock_s = metadata.get("clock_s", source_row["clock_s"])
+            if not _digest(state_sha) or state_sha in protected or not 0 <= clock_s < bank.CUTOFF:
+                raise ValueError("HP parent requires a pinned causal pre-origin state")
+            if status == "STRICT_TEACHER" and metadata.get("layer", "CORE") not in {"CORE", "EXTENDED", "HARD"}:
+                raise ValueError("Strict HP parents must declare a supported supervised layer")
+            source_family = metadata.get("family", source_row["family"])
+            if (bank.FAMILY_SPLIT.get(source_family) != "train"
+                    or bank.FAMILY_GROUP.get(source_family) != source_row["group"]):
+                raise ValueError("HP parent state crosses an operator-family split")
+            row = dict(metadata, status=status, state_sha256=state_sha, clock_s=clock_s,
+                       lineage=source_row["group"], operator_sha256=source_row["matrix"]["matrix_digest"],
+                       dt_s=source_row["dt_s"], carrier=source_row["family"], split="train",
+                       complexity=metadata.get("complexity", "unspecified"),
+                       direction=metadata.get("direction", "unspecified"))
+            rhs = teacher = state = None
+            stage_items = ()
+            if candidate.rhs is not None:
+                rhs = _vector(candidate.rhs, widths).copy()
+                rhs_sha = _vector_sha(rhs)
+                row["rhs_sha256"] = rhs_sha
+            if status == "STRICT_TEACHER":
+                if rhs is None or candidate.teacher is None:
+                    raise ValueError("A supervised HP parent requires native RHS and target")
+                dstar = _vector(candidate.teacher, widths).copy()
+                bnorm = float(np.linalg.norm(rhs))
+                if not np.isfinite(bnorm) or bnorm <= 0:
+                    raise ValueError("A supervised HP parent requires finite positive original RHS norm")
+                original_abs = float(np.linalg.norm(rhs - matrix @ dstar))
+                original_rel = original_abs / bnorm
+                if not np.isfinite(original_rel) or original_rel >= STRICT_LIMIT:
+                    raise ValueError("An HP parent marked STRICT_TEACHER failed original operator readback")
+                row["readback"] = dict(rhs_norm=bnorm, original_absolute=original_abs, original_relative=original_rel)
+                context = (source_row["group"], state_sha)
+                vector, sketch = directions.sketch(rhs)
+                duplicate, reason = directions.equivalent(context, rhs_sha, vector, sketch, get_candidate)
+                if duplicate:
+                    row.update(storage_status="DUPLICATE", duplicate_of=duplicate, duplicate_reason=reason)
+                else:
+                    parent_id = _id(op, state_sha, rhs_sha)
+                    row.update(parent_id=parent_id, teacher_sha256=_vector_sha(dstar),
+                               direction_sketch=sketch.tolist())
+                    directions.add(context, rhs_sha, parent_id, sketch)
+                    staged[parent_id] = (row, rhs)
+                    teacher = dstar
+                    if candidate.state_u is not None or candidate.state_q is not None:
+                        if candidate.state_u is None or candidate.state_q is None:
+                            raise ValueError("HP context needs the causal U/Q pair")
+                        u = _vector(candidate.state_u, widths).copy()
+                        q = _vector(candidate.state_q, widths).copy()
+                        state_slot = _id(op, state_sha)
+                        field_hashes = (_vector_sha(u), _vector_sha(q))
+                        if state_slot not in state_pins:
+                            state = state_slot, u, q
+                            state_pins[state_slot] = field_hashes
+                        elif state_pins[state_slot] != field_hashes:
+                            raise ValueError("A causal state SHA was bound to inconsistent U/Q fields")
+                        row["state_slot"] = state_slot
+                    elif "v3_parent_index" in metadata:
+                        index = metadata["v3_parent_index"]
+                        if (type(index) is not int or legacy_proof is None or not 0 <= index < len(legacy_proof)
+                                or legacy_proof[index]["native_state"]["sha256"] != state_sha):
+                            raise ValueError("Legacy predictor index does not bind to the same causal state")
+                        row["legacy_predictor_index"] = index
+                    elif state_sha != source_row["state"]["sha256"]:
+                        raise ValueError("A nondefault physical state needs pinned U/Q or a legacy predictor binding")
+                    stage_items = tuple(_stage_rows(matrix, rhs, dstar, parent_id, candidate.stages))
+            candidate_id = _id(op, state_sha, metadata, row.get("rhs_sha256"), row.get("teacher_sha256"),
+                               [stage["iterate_sha256"] for stage, _ in stage_items])
+            row["candidate_id"] = candidate_id
+            pending.append((row, rhs, teacher, stage_items, state))
+            if len(pending) >= self.shard_rows:
+                flush()
+        if pending:
+            flush()
+
+        bound = dict(source_row)
+        for key in ("array_shards", "teacher_summary", "evidence", "predictor_state_sha256", "tasks"):
+            bound.pop(key, None)
+        bound.update(payload=payload, operator_id=op, original_tasks=0, spectral_tasks=0,
+                     parent_tasks=len(existing), solver_stages=bank.SOLVER_STAGES,
+                     legacy_predictor_shards={key: dict(legacy_rows[key], root=str(manifest.parent))
+                                               for key in ("predictor_u", "predictor_q") if key in legacy_rows},
+                     hp_shards=pieces, hp_stage_appends=[])
+        receipt = dict(operator_id=op, source_bank=source_ref, row=bound, candidates=completed,
+                       rank_sketch_96=directions.effective_rank())
+        _json(self.root, "operator", receipt, name=f"HP_OPERATOR-{op}.json")
+        return receipt
+
+    def append_stages(self, source_row, items, *, append_id="frozen"):
+        self._writeable()
+        receipt = self.committed_family(source_row)
+        if receipt is None:
+            raise ValueError("HP stage append requires a committed parent operator")
+        if re.fullmatch(r"[a-z0-9_-]+", append_id) is None:
+            raise ValueError("HP stage append ID must be portable")
+        op = receipt["operator_id"]
+        append_receipt = f"HP_APPEND-{op}-{append_id}.json"
+        if (self.root / append_receipt).exists():
+            result = bank.read(self.root / append_receipt)
+            for reference in result["references"]:
+                _read_bound(self.root, reference)
+            return result
+        data = HPFamilyData(self.root, self._bound_row(receipt))
+        row = receipt["row"]
+        matrix = sparse.load_npz(bank.checked(row["matrix"])).tocsr()
+        if bank.native_operator_digest(matrix) != row["matrix"]["matrix_digest"]:
+            raise ValueError("HP model stage append original operator digest changed")
+        seen = set(data.stage_ids)
+        pending, pieces = [], []
+
+        def flush():
+            rows, values = [], []
+            for entry, iterate in pending:
+                if _materialize(entry):
+                    entry["vector_row"] = len(values)
+                    values.append(iterate)
+                rows.append(entry)
+            arrays = {"iterate": _npy(self.root, "iterate", values)} if values else {}
+            piece = dict(operator_id=op, stages=rows, arrays=arrays)
+            ref = _json(self.root, "stage-shard", piece,
+                        name=f"HP_STAGE_SHARD-{op}-{append_id}-{len(pieces):06d}.json")
+            pieces.append(ref)
+            pending.clear()
+
+        for parent_id, stages in items:
+            b, teacher = data.sample_parent(data.parent_by_id[parent_id])
+            for entry, iterate in _stage_rows(matrix, b, teacher, parent_id, stages):
+                if entry["stage_id"] in seen:
+                    raise ValueError("A parent stage recipe cannot be appended more than once")
+                seen.add(entry["stage_id"])
+                pending.append((entry, iterate))
+                if len(pending) >= self.shard_rows:
+                    flush()
+        if pending:
+            flush()
+        result = dict(operator_id=op, append_id=append_id, references=pieces)
+        _json(self.root, "append", result, name=append_receipt)
+        return result
+
+    def _bound_row(self, receipt, layers=None):
+        op = receipt["operator_id"]
+        stage_refs = []
+        for path in sorted(self.root.glob(f"HP_APPEND-{op}-*.json")):
+            item = bank.read(path)
+            if item["operator_id"] != op:
+                raise ValueError("HP append references another operator")
+            stage_refs.extend(item["references"])
+        row = dict(receipt["row"], hp_stage_appends=stage_refs)
+        if layers is not None:
+            row["hp_layers"] = list(layers)
+            row["source_parent_tasks"] = row.pop("parent_tasks")
+        dataset = HPFamilyData(self.root, row)
+        row.update(tasks=len(dataset.recipes), parent_tasks=len(dataset.parents),
+                   predictor_state_sha256=sorted({parent["state_sha256"] for parent, _ in dataset.parents}),
+                   stage_certificates=dict(qualified=dataset.qualified, rejected=dataset.rejected),
+                   direction_effective_rank_sketch=receipt["rank_sketch_96"])
+        return row
+
+    def _manifest(self, layers=None):
+        source = bank.pin(self.source)
+        commits = [bank.read(path) for path in sorted(self.root.glob("HP_OPERATOR-*.json"))]
+        rows = [self._bound_row(receipt, layers) for receipt in commits]
+        operator_receipts = [{"name": path.name, "sha256": bank.sha(path)}
+                             for path in sorted(self.root.glob("HP_OPERATOR-*.json"))]
+        rows = [row for row in rows if row["parent_tasks"]]
+        manifest = dict(schema=bank.HP_SCHEMA, status="DATA_ONLY", cutoff_s=bank.CUTOFF, previous_bank=source,
+                        configuration=self.configuration, families=rows, no_field_targets=True,
+                        operator_receipts=operator_receipts, selected_layers=layers,
+                        operator_variants=len({row["matrix"]["matrix_digest"] for row in rows}),
+                        training_parent_groups=sorted({row["group"] for row in rows}),
+                        total_train_tasks=sum(row["tasks"] for row in rows),
+                        parent_tasks=sum(row["parent_tasks"] for row in rows),
+                        split_manifest=dict(train=[row["operator_id"] for row in rows],
+                                            development=[], independent=[], protected=["B08", "B20", "B23"]))
+        bank.validate_split(manifest)
+        return manifest
+
+    def snapshot(self, *, layers=None):
+        """Write an immutable manifest view without copying any parent/stage shards."""
+        self._writeable()
+        layers = tuple(layers) if layers is not None else None
+        if layers is not None and (not layers or not set(layers) <= {"CORE", "EXTENDED", "HARD"}):
+            raise ValueError("HP views must select supported supervised layers")
+        manifest = self._manifest(layers)
+        if not manifest["parent_tasks"]:
+            raise ValueError("HP snapshot contains no strict parent")
+        return self.root / _json(self.root, "HP_SNAPSHOT", manifest)["name"]
+
+    def finish(self):
+        self._writeable()
+        manifest = self._manifest()
+        if not manifest["parent_tasks"]:
+            raise ValueError("HP bank contains no strict parent")
+        return self.root / _json(self.root, "bank", manifest, name="BANK.json")["name"]
+
+
+def _materialize(stage):
+    return stage["certificate"]["resolved"] and (
+        stage["stage"] in MODEL_STAGES or stage["details"].get("materialize", True))
+
+
+class HPFamilyData:
+    """Read only the requested FP64 rows; the index contains metadata and byte pins."""
+
+    def __init__(self, root, row):
+        self.root, self.row = Path(root), row
+        self.maps = _Mmaps(self.root)
+        self.legacy_maps = {}
+        self.states, self.parents, self.parent_by_id = {}, [], {}
+        self.stage_ids = set()
+        self.qualified = self.rejected = 0
+        stages = defaultdict(list)
+        undisplayed = set()
+        for reference in (*row["hp_shards"], *row["hp_stage_appends"]):
+            shard = _read_bound(self.root, reference)
+            if shard["operator_id"] != row["operator_id"]:
+                raise ValueError("HP shard has a different physical operator binding")
+            arrays = shard["arrays"]
+            for parent in shard.get("parents", ()):
+                if "vector_row" not in parent:
+                    continue
+                parent_id = parent["parent_id"]
+                if (parent["status"] != "STRICT_TEACHER" or parent["split"] != "train"
+                        or parent["operator_sha256"] != row["matrix"]["matrix_digest"]
+                        or parent["lineage"] != row["group"] or parent["dt_s"] != row["dt_s"]
+                        or not 0 <= parent["clock_s"] < bank.CUTOFF
+                        or parent_id in self.parent_by_id or parent_id in undisplayed):
+                    raise ValueError("HP parent is duplicated or outside strict original provenance")
+                if "hp_layers" in row and parent.get("layer", "CORE") not in row["hp_layers"]:
+                    undisplayed.add(parent_id)
+                    continue
+                self.parent_by_id[parent_id] = len(self.parents)
+                self.parents.append((parent, arrays))
+            for state in shard.get("states", ()):
+                slot = state["state_slot"]
+                if slot in self.states:
+                    raise ValueError("Duplicated HP causal context")
+                self.states[slot] = (state["vector_row"], arrays)
+            for stage in shard["stages"]:
+                stage_id = stage["stage_id"]
+                if stage["parent_id"] in undisplayed:
+                    continue
+                if stage_id in self.stage_ids or stage["parent_id"] not in self.parent_by_id:
+                    raise ValueError("HP stage does not reference a unique strict parent")
+                self.stage_ids.add(stage_id)
+                if stage["certificate"]["resolved"]:
+                    self.qualified += 1
+                    stages[stage["parent_id"]].append((stage, arrays))
+                else:
+                    self.rejected += 1
+        self.recipes = [(idx, None, None) for idx in range(len(self.parents))]
+        for idx, (parent, _) in enumerate(self.parents):
+            self.recipes.extend((idx, item, arrays) for item, arrays in stages[parent["parent_id"]])
+        if "tasks" in row and row["tasks"] != len(self.recipes):
+            raise ValueError("HP recipe count changed after commit")
+        if "parent_tasks" in row and len(self.parents) != row["parent_tasks"]:
+            raise ValueError("HP parent count changed after commit")
+        if "source_parent_tasks" in row and len(self.parents) + len(undisplayed) != row["source_parent_tasks"]:
+            raise ValueError("HP view changed its source parent count")
+
+    def recipe(self, index):
+        if not 0 <= index < len(self.recipes):
+            raise IndexError("HP recipe index outside its bound native family")
+        return self.recipes[index]
+
+    def sample_parent(self, index):
+        parent, arrays = self.parents[index]
+        slot = parent["vector_row"]
+        return self.maps.get(arrays["rhs"])[slot].copy(), self.maps.get(arrays["teacher"])[slot].copy()
+
+    def sample_state(self, index):
+        parent, _ = self.parents[index]
+        slot = parent.get("state_slot")
+        if slot is not None:
+            offset, arrays = self.states[slot]
+            return self.maps.get(arrays["u"])[offset].copy(), self.maps.get(arrays["q"])[offset].copy()
+        if "legacy_predictor_index" in parent:
+            offset = parent["legacy_predictor_index"]
+            fields = []
+            for key in ("predictor_u", "predictor_q"):
+                ref = self.row["legacy_predictor_shards"][key]
+                mmap = self.legacy_maps.setdefault(ref["root"], _Mmaps(Path(ref["root"]), limit=2))
+                fields.append(mmap.get(ref)[offset].copy())
+            return tuple(fields)
+        return None
+
+    def metadata(self, index):
+        parent_index, stage, _ = self.recipe(index)
+        parent, _ = self.parents[parent_index]
+        fields = ("lineage", "operator_sha256", "dt_s", "carrier", "split", "origin", "complexity", "direction",
+                  "parent_id", "state_sha256", "clock_s", "certificate", "readback")
+        return dict({name: parent[name] for name in fields},
+                    layer=parent.get("layer", "CORE"),
+                    stage=None if stage is None else stage["stage"],
+                    stage_id=None if stage is None else stage["stage_id"],
+                    stage_certificate=None if stage is None else stage["certificate"],
+                    recipe_id=_id(parent["parent_id"], None if stage is None else stage["stage_id"]))
+
+    def stage_iterate(self, index):
+        _, stage, arrays = self.recipe(index)
+        return None if stage is None or "vector_row" not in stage else self.maps.get(arrays["iterate"])[stage["vector_row"]].copy()
+
+
+def classical_stage_trajectory(batch, rhs):
+    """Run one legacy-equivalent FP64 CG trajectory and capture its four checkpoints."""
+    from vkm_world.representations.world0.forecast_learning import best_residual_line
+
+    _, _, (seed, pcg) = batch._host_workset()
+    mechanics = seed.mechanics
+    protected, remaining = mechanics.complement_rhs(rhs)
+    global_trial = seed.global_action(rhs, operator_sha256=seed.operator_sha256)
+    local_trial = protected + mechanics.local_precondition(remaining)
+    anchor = seed(rhs, operator_sha256=seed.operator_sha256)
+    iterations = (4, 12, 24, 48)
+    captured = {}
+    count = 0
+
+    def checkpoint(value):
+        nonlocal count
+        count += 1
+        if count in iterations:
+            captured[count], _ = mechanics.complement_rhs(rhs, value / pcg.scale)
+
+    last, info = cg(pcg.matrix, rhs / pcg.scale, x0=anchor * pcg.scale,
+                    M=pcg.preconditioner, rtol=2e-12, atol=0., maxiter=48, callback=checkpoint)
+    if info < 0 or not np.isfinite(last).all():
+        raise ValueError("HP shared PCG did not produce finite compatible snapshots")
+    last, _ = mechanics.complement_rhs(rhs, last / pcg.scale)
+    projected_global, _ = mechanics.complement_rhs(rhs, global_trial)
+    projected_local, _ = mechanics.complement_rhs(rhs, local_trial)
+    return {
+        "protected": protected,
+        "global": best_residual_line(mechanics.decoder.matrix, rhs, protected, projected_global - protected),
+        "local": best_residual_line(mechanics.decoder.matrix, rhs, protected, projected_local - protected),
+        0: anchor,
+        **{stage: captured.get(stage, last) for stage in iterations},
+    }
