@@ -387,7 +387,7 @@ def _append_classical(writer, snapshot, configuration, *, complete, operators=No
                     rhs, _ = family.sample(index)
                     stages = (classical_stage_trajectory(batch, rhs) if complete == "all" else
                               {"protected": mechanics.complement_rhs(rhs)[0]})
-                    yield parent, {name: (stages[name], {"materialize": name in (24, 48)}) for name in missing}
+                    yield parent, {name: (stages[name], {"materialize": name == 48}) for name in missing}
 
         writer.append_stages(family.record, append_items(), append_id=f"offline-{complete}")
         cache.clear()
@@ -411,7 +411,7 @@ def classical_worker(baseline, output, snapshot, *, complete, operators=None):
     if complete == "all":
         n = max(original_rows[key]["matrix"]["shape"][0] for key in selected)
         parents = sum(original_rows[key]["parent_tasks"] for key in selected)
-        _check_space(output, n, parents, 2)
+        _check_space(output, n, parents, 1)
     with HPBankWriter(output, baseline, configuration=configuration) as writer:
         scope_path = writer.root / "CLASSICAL_SCOPE.json"
         scope = dict(snapshot=bank.pin(snapshot), complete=complete, operators=[list(key) for key in sorted(selected)])
