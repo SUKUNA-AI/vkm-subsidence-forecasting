@@ -153,6 +153,7 @@ class OperatorStratum:
     dt_s: int
     carrier: str
     split: str = "TRAIN"
+    physical_binding: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,7 @@ def hierarchical_inputs(families, eligible_indices=None):
     task_classes, groups = [], []
     for family, indices in selections:
         hp_view = getattr(family, "hp_data", None) is not None
+        physical_binding = family.record["operator_id"] if hp_view else None
         group = None
         classes = []
         for index in indices:
@@ -190,7 +192,7 @@ def hierarchical_inputs(families, eligible_indices=None):
                 if not row.get("stage_id") or not isinstance(proof, dict) or proof.get("resolved") is not True:
                     raise ValueError("HP sampling requires an explicit qualified stage recipe")
             current = OperatorStratum(row["lineage"], row["operator_sha256"], row["dt_s"],
-                                      row["carrier"], row["split"])
+                                      row["carrier"], row["split"], physical_binding)
             if group is not None and current != group:
                 raise ValueError("A native family must bind one lineage/operator/dt/split")
             group = current
@@ -281,7 +283,10 @@ def _validate_group(group):
             or group.carrier != group.carrier.strip().upper()
             or group.carrier in PROTECTED_TRAIN_CARRIERS
             or group.split not in ("TRAIN", "train")
-            or type(group.dt_s) is not int or group.dt_s < 1):
+            or type(group.dt_s) is not int or group.dt_s < 1
+            or (group.physical_binding is not None
+                and (not isinstance(group.physical_binding, str) or len(group.physical_binding) != 64
+                     or any(c not in "0123456789abcdef" for c in group.physical_binding)))):
         raise ValueError("A sampler group must be an unprotected TRAIN lineage/operator/dt")
 
 
@@ -342,15 +347,21 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
     _hash_row(digest, [HIERARCHICAL_REVISION, bank_sha256, seed, epoch, batch_size, accumulation,
                        burst_updates, replay_percent])
     operator_keys = set()
+    physical_bindings = set()
     lineages = {}
     availability = []
     parent_lookup = []
     for group_index, (group, classes, indices, replay) in enumerate(
             zip(operator_groups, task_classes, eligible_indices, allowed, strict=True)):
         _validate_group(group)
-        group_key = group.lineage, group.operator, group.dt_s
+        group_key = (group.lineage, group.operator, group.dt_s, group.carrier)
+        if group.physical_binding is not None:
+            if group.physical_binding in physical_bindings:
+                raise ValueError("Duplicate physical operator binding")
+            physical_bindings.add(group.physical_binding)
+            group_key += (group.physical_binding,)
         if group_key in operator_keys:
-            raise ValueError("Duplicate lineage/operator/dt group")
+            raise ValueError("Duplicate lineage/operator/dt/carrier group")
         operator_keys.add(group_key)
         for row in classes:
             _validate_recipe(row)
@@ -367,7 +378,7 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
             raise ValueError("Sampler labels must bind nonempty distinct task indices")
         if not replay <= index_set or any(type(index) is not int for index in replay):
             raise ValueError("Replay contains an unqualified recipe index")
-        _hash_row(digest, [*group_key, group.carrier, sorted(replay)])
+        _hash_row(digest, [*group_key, sorted(replay)])
         origin_counts = Counter()
         parent_by_index = {}
         for index, row in zip(indices, classes, strict=True):

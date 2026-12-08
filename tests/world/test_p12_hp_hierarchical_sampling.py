@@ -141,6 +141,7 @@ def test_parent_and_stage_coverages_remain_distinct_across_windows():
 
 class HPView:
     hp_data = object()
+    record = {"operator_id": "1" * 64}
 
     def __init__(self, layers):
         self.rows = [row for row in (("CORE", None, True), ("EXTENDED", None, True),
@@ -182,3 +183,27 @@ def test_hp_sampler_rejects_uncertified_stage_instead_of_using_it_as_a_label():
     view.rows[1] = ("CORE", "protected", False)
     with pytest.raises(ValueError, match="explicit qualified stage"):
         hierarchical_inputs([view])
+
+
+def test_shared_original_matrix_does_not_merge_distinct_causal_carriers():
+    groups = [
+        OperatorStratum("lineage", "same-original-csr", 1, "B13", physical_binding="1" * 64),
+        OperatorStratum("lineage", "same-original-csr", 1, "B14", physical_binding="2" * 64),
+        OperatorStratum("lineage", "same-original-csr", 1, "B14", physical_binding="3" * 64),
+    ]
+    labels = [[RecipeStratum("accepted_predictor", "known", "physical", 0, f"parent-{i}")]
+              for i in range(len(groups))]
+    schedule, state = hierarchical_epoch(labels, 5, 1, 2, 1, operator_groups=groups)
+    assert set(positions(schedule)) == {(0, 0), (1, 0), (2, 0)}
+    assert state["parents_seen"] == 3 and state["base_population"] == 3
+    with pytest.raises(ValueError, match="Duplicate physical operator binding"):
+        hierarchical_epoch(labels[:2], 5, 1, 2, 1, operator_groups=[groups[0], groups[0]])
+
+
+def test_same_original_operator_without_physical_binding_is_scoped_to_its_carrier():
+    groups = [OperatorStratum("lineage", "same-original-csr", 1, carrier) for carrier in ("B15", "B16")]
+    recipes = [[RecipeStratum("force", "known", "x", 0)] for _ in groups]
+    order, _ = hierarchical_epoch(recipes, 5, 1, 2, 1, operator_groups=groups)
+    assert set(positions(order)) == {(0, 0), (1, 0)}
+    with pytest.raises(ValueError, match="Duplicate lineage/operator/dt/carrier"):
+        hierarchical_epoch(recipes, 5, 1, 2, 1, operator_groups=[groups[0], groups[0]])
