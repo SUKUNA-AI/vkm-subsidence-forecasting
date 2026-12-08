@@ -234,6 +234,97 @@ def _qualify_stages(family, candidates, frozen, plan, *, stride):
         cache.clear()
 
 
+def _stage_runtime(stage_plan, checkpoint):
+    import torch
+
+    from scripts.amhf_p12.hp_residuals import load_frozen_model
+
+    p11 = str(Path(__file__).resolve().parents[1] / "amhf_p11")
+    if p11 not in sys.path:
+        sys.path.insert(0, p11)
+    torch.set_num_threads(1)
+    return load_frozen_model(checkpoint, stage_plan, torch.device("cpu")), bank.read(stage_plan)
+
+
+def _causal_parents(family, evidence):
+    from scripts.amhf_p12.hp_storage import ParentCandidate
+
+    for index, row in enumerate(evidence["predictor_rows"]):
+        if (row["dt_s"] != family.dt_s or row["family"] != family.record["family"]
+                or row["certificate"]["status"] != "STRICT_TEACHER"):
+            raise ValueError("An archived causal predictor is outside its qualified time step or teacher subset")
+        rhs, teacher = family.sample(index)
+        u, q = family.sample_state(index)
+        metadata = dict(origin="accepted_predictor", direction="causal_predictor", layer="EXTENDED",
+                        family=row["family"], dt_s=row["dt_s"], state_sha256=row["native_state"]["sha256"],
+                        state_locator=row["native_state"], clock_s=row["parent_clock_s"],
+                        predictor_descriptor=row["descriptor"], status=row["certificate"]["status"],
+                        certificate=row["certificate"], coordinate_space="original_constrained_solver",
+                        rhs_units="native_work_dual", generator_revision="archive_predictor/1",
+                        seed=family.record["seed"], archive_source_index=row["source_index"])
+        yield ParentCandidate(rhs, teacher, metadata, state_u=u, state_q=q)
+
+
+def _append_archive(writer, archive, configuration):
+    stage_plan = configuration["stage_plan"]
+    if stage_plan:
+        frozen, plan = _stage_runtime(bank.checked(stage_plan), bank.checked(configuration["stage_checkpoint"]))
+    for family in bank.load_family(archive, "train"):
+        row = family.record
+        if writer.committed_family(row) is not None:
+            continue
+        evidence = bank.read(_receipt_file(archive, row["evidence"]))
+        candidates = _causal_parents(family, evidence)
+        if stage_plan:
+            candidates = _qualify_stages(family, candidates, frozen, plan, stride=1)
+        writer.commit_family(row, candidates, source_bank=archive)
+        print(json.dumps({"archive_operator": _operator_key(row), "predictors": row["parent_tasks"]}), flush=True)
+    if stage_plan:
+        frozen.verify()
+
+
+def archive_worker(baseline, output, worker_binding, archive):
+    """Qualify causal recipes while independent parent-generation workers run."""
+    from scripts.amhf_p12.hp_storage import HPBankWriter
+
+    configuration = bank.read(worker_binding / "HP_BINDING.json")["configuration"]
+    with HPBankWriter(output, baseline, configuration=configuration) as writer:
+        _append_archive(writer, archive, configuration)
+        return writer.finish()
+
+
+def assemble_r1(baseline, output, worker_outputs, *, archive=None, finish=False):
+    """Publish immutable views over operator shards and extend them with admitted archive states."""
+    from scripts.amhf_p12.hp_storage import HPBankWriter
+
+    baseline, output = baseline.resolve(), output.resolve()
+    configuration = bank.read(worker_outputs[0] / "HP_BINDING.json")["configuration"]
+    allowed = {_operator_key(row): row for row in bank.read(baseline)["families"] if row["split"] == "train"}
+    if archive is not None:
+        for row in bank.read(archive)["families"]:
+            key = _operator_key(row)
+            if row["split"] != "train" or key in allowed:
+                raise ValueError("The causal archive must introduce separate operator/state bindings")
+            allowed[key] = row
+    imported = set()
+    with HPBankWriter(output, baseline, configuration=configuration) as writer:
+        for directory in worker_outputs:
+            doc = bank.read(directory / "BANK.json")
+            for row in doc["families"]:
+                key = _operator_key(row)
+                if key not in allowed or key in imported:
+                    raise ValueError("The R1 workers contain overlapping or unauthorized operator scopes")
+                writer.import_operator(directory, allowed[key])
+                imported.add(key)
+        core = writer.snapshot(layers=("CORE",))
+        print(json.dumps({"core": str(core), "operators": len(imported)}), flush=True)
+        if archive is not None:
+            _append_archive(writer, archive, configuration)
+        extended = writer.snapshot(layers=("CORE", "EXTENDED"))
+        print(json.dumps({"extended": str(extended), "operators": len(imported)}), flush=True)
+        return (core, extended, writer.finish() if finish else None)
+
+
 def build_r1(baseline, output, *, admission, readback, recovery=None, operators=None, variants=24,
              batch_size=8, seed=28160, stage_plan=None, stage_checkpoint=None, stage_stride=1, goal_origin=None):
     """Publish immutable R1 shards from frozen V3 receipts plus new native force/motion directions."""
@@ -275,16 +366,7 @@ def build_r1(baseline, output, *, admission, readback, recovery=None, operators=
     proposed = sum(allowed[key]["parent_tasks"] + 24 * variants + 170 for key in selected)
     _check_space(output, largest, proposed, int(stage_enabled))
     if stage_enabled:
-        import torch
-
-        from scripts.amhf_p12.hp_residuals import load_frozen_model
-
-        p11 = str(Path(__file__).resolve().parents[1] / "amhf_p11")
-        if p11 not in sys.path:
-            sys.path.insert(0, p11)
-        torch.set_num_threads(1)
-        frozen = load_frozen_model(stage_checkpoint, stage_plan, torch.device("cpu"))
-        plan = bank.read(stage_plan)
+        frozen, plan = _stage_runtime(stage_plan, stage_checkpoint)
     with HPBankWriter(output, baseline, configuration=configuration) as writer:
         scope_path = output / "GENERATION_SCOPE.json"
         scope = dict(operators=[list(key) for key in sorted(selected)])
