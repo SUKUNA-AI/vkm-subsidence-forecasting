@@ -293,7 +293,42 @@ def archive_worker(baseline, output, worker_binding, archive):
         return writer.finish()
 
 
-def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=None, finish=False):
+def _append_classical(writer, snapshot, configuration, *, complete):
+    import torch
+
+    from scripts.amhf_p12.hp_storage import _id, classical_stage_trajectory
+    from scripts.amhf_p12.sparse_train import NATIVE_CURRICULUM, NativeSparseBatch, ResidentCache
+
+    frozen, plan = _stage_runtime(bank.checked(configuration["stage_plan"]),
+                                  bank.checked(configuration["stage_checkpoint"]))
+    for family in bank.load_family(snapshot, "train"):
+        started = perf_counter()
+        cache = ResidentCache(1_500_000_000)
+        batch = NativeSparseBatch(family, frozen.model, torch.device("cpu"), plan, cache,
+                                  partition_size=frozen.run_config["partition_size"], goal_floor_m=1e-4,
+                                  native_curriculum=NATIVE_CURRICULUM)
+        _, _, (seed, _) = batch._host_workset()
+        targets = bank.SOLVER_STAGES if complete == "all" else ("protected",)
+
+        def append_items():
+            data = family.hp_data
+            for index in range(family.record["parent_tasks"]):
+                parent = family.sample_metadata(index)["parent_id"]
+                missing = [stage for stage in targets if _id(parent, stage) not in data.stage_ids]
+                if missing:
+                    rhs, _ = family.sample(index)
+                    stages = (classical_stage_trajectory(batch, rhs) if complete == "all" else
+                              {"protected": seed.mechanics.complement_rhs(rhs)[0]})
+                    yield parent, {name: (stages[name], {"materialize": name in (24, 48)}) for name in missing}
+
+        writer.append_stages(family.record, append_items(), append_id=f"offline-{complete}")
+        cache.clear()
+        print(json.dumps({"classical_completion": complete, "operator": _operator_key(family.record),
+                          "elapsed_s": perf_counter() - started}), flush=True)
+    frozen.verify()
+
+
+def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=None, classical=None, finish=False):
     """Publish immutable views over operator shards and extend them with admitted archive states."""
     from scripts.amhf_p12.hp_storage import HPBankWriter
 
@@ -318,10 +353,17 @@ def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=No
                 writer.import_operator(directory, allowed[key])
                 imported.add(key)
         core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
-        print(json.dumps({"core": str(core), "operators": len(imported)}), flush=True)
+        print(json.dumps({"core_sampled_stages": str(core), "operators": len(imported)}), flush=True)
         if archive is not None:
             _append_archive(writer, archive, configuration)
         extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
+        if classical is not None:
+            if not configuration["stage_plan"]:
+                raise ValueError("Classical completion requires the bound frozen carrier")
+            _append_classical(writer, extended, configuration, complete=classical)
+            core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
+            extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
+        print(json.dumps({"core": str(core)}), flush=True)
         print(json.dumps({"extended": str(extended), "operators": len(imported)}), flush=True)
         return (core, extended, writer.finish(arithmetic_diagnostics=arithmetic_ref) if finish else None)
 
