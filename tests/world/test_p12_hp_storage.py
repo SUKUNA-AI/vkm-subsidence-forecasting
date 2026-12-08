@@ -9,7 +9,8 @@ import pytest
 from scipy import sparse
 
 from scripts.amhf_p12 import native_bank as bank
-from scripts.amhf_p12.hp_storage import EXACT_CHECKPOINT, HPBankWriter, ParentCandidate
+from scripts.amhf_p12 import hp_checkpoint
+from scripts.amhf_p12.hp_storage import HPBankWriter, ParentCandidate
 from vkm_world.representations.world0.solver_capability import CholeskyBinding, matrix_fingerprint
 
 
@@ -47,7 +48,10 @@ def parent(matrix, d, *, layer="CORE", stages=None, **extra):
     return ParentCandidate(matrix @ target, target, meta, stages=stages, **extra)
 
 
-def test_hp_views_dedup_and_stream_original_stage(tmp_path):
+def test_hp_views_dedup_and_stream_original_stage(tmp_path, monkeypatch):
+    checkpoint_sha = key("synthetic checkpoint")
+    commitment = key(f"AMHF-HP-R1/selected/{hp_checkpoint.CHECKPOINT_STEP}:{checkpoint_sha}")
+    monkeypatch.setattr(hp_checkpoint, "CHECKPOINT_COMMITMENT", commitment)
     source_path, row, matrix = source(tmp_path)
     root = tmp_path / "bank"
     core = parent(matrix, [1., 2., 3.], stages={"protected": np.zeros(3), 4: np.array([.5, 1., 1.5]),
@@ -68,7 +72,10 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
 
     with HPBankWriter(root, source_path, configuration={"seed": 1}, shard_rows=2) as writer:
         assert writer.commit_family(row, None)["row"]["hp_shards"] == old_refs
-        metadata = dict(checkpoint_sha256=EXACT_CHECKPOINT, checkpoint_step=28160)
+        wrong_checkpoint = dict(checkpoint_sha256=key("wrong checkpoint"), checkpoint_step=28160)
+        with pytest.raises(ValueError, match="exact frozen selected checkpoint"):
+            writer.append_stages(row, [(parent_id, {"model_1": (np.ones(3) / 4, wrong_checkpoint)})])
+        metadata = dict(checkpoint_sha256=checkpoint_sha, checkpoint_step=28160)
         writer.append_stages(row, [(parent_id, {"model_1": (np.ones(3) / 4, metadata)})])
         after_core_view = writer.snapshot(layers=["CORE"])
         hard_view = writer.snapshot(layers=["HARD"])

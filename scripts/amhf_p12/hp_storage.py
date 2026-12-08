@@ -20,11 +20,11 @@ from scipy import sparse
 from scipy.sparse.linalg import cg
 
 from scripts.amhf_p12 import native_bank as bank
+from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 
 STRICT_LIMIT = 1e-10
 MODEL_STAGES = ("model_1", "model_2", "model_4", "model_8")
 ADMISSION = {"STRICT_TEACHER", "RESIDUAL_ONLY", "NUMERICALLY_UNRESOLVED", "INVALID_PHYSICS"}
-EXACT_CHECKPOINT = "e66962c3c95ca0da797a57c1a2387c96adc81cd6cb3506f70c6fea278732ed3f"
 
 
 def _encode(data):
@@ -287,8 +287,8 @@ def _stage_rows(matrix, b, dstar, parent_id, stages):
             raise ValueError(f"Unsupported HP stage {stage!r}")
         iterate, details = item if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict) else (item, {})
         iterate = _vector(iterate, b.shape).copy()
-        if stage in MODEL_STAGES and (details.get("checkpoint_sha256") != EXACT_CHECKPOINT
-                                      or details.get("checkpoint_step") != 28160):
+        if stage in MODEL_STAGES and (not matches_selected_checkpoint(details.get("checkpoint_sha256"))
+                                      or details.get("checkpoint_step") != CHECKPOINT_STEP):
             raise ValueError("HP learned stages require the exact frozen selected checkpoint")
         proof = _stage_certificate(matrix, b, dstar, iterate)
         stage_id, iterate_sha = _id(parent_id, stage), _vector_sha(iterate)

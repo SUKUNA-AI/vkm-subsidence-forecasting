@@ -6,14 +6,14 @@ import argparse
 from pathlib import Path
 
 from scripts.amhf_p12 import native_bank as bank
-from scripts.amhf_p12.hp_storage import EXACT_CHECKPOINT
+from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, hierarchical_epoch, hierarchical_inputs
 
 
 def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulation, cursor=None):
     source = bank.pin(manifest)
     weights = bank.pin(checkpoint)
-    if weights["sha256"] != EXACT_CHECKPOINT:
+    if not matches_selected_checkpoint(weights["sha256"]):
         raise ValueError("An R1 window must bind the exact frozen selected checkpoint")
     document = bank.read(manifest)
     if document["schema"] != bank.HP_SCHEMA:
@@ -40,7 +40,7 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
     runs = [[dict(loader_group=loader_groups[group], indices=indices, recipes=[recipe(group, index) for index in indices])
              for group, indices in update] for update in order]
     return dict(schema="vkm.amhf.hp-representative-window/1", bank=source, frozen_checkpoint=weights,
-                frozen_checkpoint_step=28160, sampler_revision=HIERARCHICAL_REVISION, updates_limit=updates,
+                frozen_checkpoint_step=CHECKPOINT_STEP, sampler_revision=HIERARCHICAL_REVISION, updates_limit=updates,
                 seed=seed, batch_size=batch_size, accumulation=accumulation, incoming_cursor=cursor,
                 coverage=coverage, scheduled_updates=len(runs),
                 scheduled_presentations=sum(len(item["indices"]) for update in runs for item in update),

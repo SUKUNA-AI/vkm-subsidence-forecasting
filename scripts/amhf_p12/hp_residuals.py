@@ -13,6 +13,7 @@ from scipy.linalg import norm
 import torch
 
 from scripts.amhf_p12 import native_bank as bank
+from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.sampling import PROTECTED_TRAIN_CARRIERS
 from vkm_world.representations.world0.correction_contract import _relative
 from vkm_world.representations.world0.forecast_learning import best_residual_modes, measure_seed_gain
@@ -21,8 +22,6 @@ from vkm_world.representations.world0.pse_schema import load_schema_checkpoint
 from vkm_world.representations.world0.structured_pse import UnifiedPhysicsPSE
 
 
-CHECKPOINT_SHA256 = "e66962c3c95ca0da797a57c1a2387c96adc81cd6cb3506f70c6fea278732ed3f"
-CHECKPOINT_STEP = 28_160
 HORIZONS = (1, 2, 4, 8)
 STRICT_TOLERANCE = 1e-10
 MIN_SEED_GAIN = 1e-8
@@ -42,6 +41,7 @@ def _digest_model(model):
 class FrozenAMHF:
     model: UnifiedPhysicsPSE
     path: Path
+    checkpoint_sha256: str
     tensor_sha256: str
     run_config: dict
 
@@ -49,7 +49,9 @@ class FrozenAMHF:
         if self.model.training or any(parameter.requires_grad or parameter.grad is not None
                                       for parameter in self.model.parameters()):
             raise ValueError("The AMHF data campaign requires frozen eval-only weights")
-        if bank.sha(self.path) != CHECKPOINT_SHA256 or _digest_model(self.model) != self.tensor_sha256:
+        if (not matches_selected_checkpoint(self.checkpoint_sha256)
+                or bank.sha(self.path) != self.checkpoint_sha256
+                or _digest_model(self.model) != self.tensor_sha256):
             raise ValueError("The AMHF source checkpoint or loaded weights changed")
 
 
@@ -58,14 +60,15 @@ def load_frozen_model(checkpoint, plan, device):
     checkpoint, plan, device = Path(checkpoint), Path(plan), torch.device(device)
     if device.type == "cuda" and os.environ.get("P12_CUDA_LEASE") != "ACTIVE":
         raise ValueError("Frozen CUDA inference must run under the existing P12 lease")
-    if bank.sha(checkpoint) != CHECKPOINT_SHA256:
+    checkpoint_sha256 = bank.sha(checkpoint)
+    if not matches_selected_checkpoint(checkpoint_sha256):
         raise ValueError("AMHF-HP-DATA-R1 requires the original selected.pt bytes")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if saved["cursor"].get("completed_steps") != CHECKPOINT_STEP or saved["plan_sha256"] != bank.sha(plan):
         raise ValueError("Selected weights do not match the HP step or frozen architecture plan")
     model = UnifiedPhysicsPSE(**bank.read(plan)["model"]).to(device).eval().requires_grad_(False)
     load_schema_checkpoint(model, saved)
-    return FrozenAMHF(model, checkpoint.resolve(), _digest_model(model), dict(saved["run_config"]))
+    return FrozenAMHF(model, checkpoint.resolve(), checkpoint_sha256, _digest_model(model), dict(saved["run_config"]))
 
 
 @dataclass(frozen=True)
@@ -213,7 +216,7 @@ def iter_guarded_rollout(batch, frozen, parent_indices, *, stage="protected", ho
     protected = domain.binding.decoder.protected
     alive = list(range(len(indices)))
     workset_seconds = perf_counter() - begin
-    identity = dict(checkpoint_sha256=CHECKPOINT_SHA256, checkpoint_step=CHECKPOINT_STEP,
+    identity = dict(checkpoint_sha256=frozen.checkpoint_sha256, checkpoint_step=CHECKPOINT_STEP,
                     anchor=stage, execution_policy=batch.execution_policy, optimizer_updates=0,
                     teacher_tolerance=STRICT_TOLERANCE, workset_seconds=workset_seconds)
     for step in range(1, horizons[-1] + 1):
