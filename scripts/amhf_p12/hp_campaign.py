@@ -209,7 +209,8 @@ def _qualified_directions(family, factor, candidates, batch_size):
 def _check_space(output, n, proposal_limit, stage_caches):
     existing = sum(path.stat().st_size for path in output.glob("*.npy"))
     estimate = n * 8 * proposal_limit * (2 + stage_caches)
-    free = disk_usage(output.parent).free
+    volume = next(path for path in (output, *output.parents) if path.exists())
+    free = disk_usage(volume).free
     if free - max(0, estimate - existing) < MIN_FREE_BYTES:
         raise OSError(f"Estimated FP64 shards need {estimate} bytes and would consume the disk reserve")
 
