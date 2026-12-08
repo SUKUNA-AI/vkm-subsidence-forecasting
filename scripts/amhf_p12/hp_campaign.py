@@ -375,10 +375,10 @@ def _append_classical(writer, snapshot, configuration, *, complete, operators=No
         batch = NativeSparseBatch(family, frozen.model, torch.device("cpu"), plan, cache,
                                   partition_size=frozen.run_config["partition_size"], goal_floor_m=1e-4,
                                   native_curriculum=NATIVE_CURRICULUM)
-        _, _, (seed, _) = batch._host_workset()
         targets = bank.SOLVER_STAGES if complete == "all" else ("protected",)
 
         def append_items():
+            mechanics = batch._host_workset()[2][0].mechanics if complete == "protected" else None
             data = family.hp_data
             for index in range(family.record["parent_tasks"]):
                 parent = family.sample_metadata(index)["parent_id"]
@@ -386,7 +386,7 @@ def _append_classical(writer, snapshot, configuration, *, complete, operators=No
                 if missing:
                     rhs, _ = family.sample(index)
                     stages = (classical_stage_trajectory(batch, rhs) if complete == "all" else
-                              {"protected": seed.mechanics.complement_rhs(rhs)[0]})
+                              {"protected": mechanics.complement_rhs(rhs)[0]})
                     yield parent, {name: (stages[name], {"materialize": name in (24, 48)}) for name in missing}
 
         writer.append_stages(family.record, append_items(), append_id=f"offline-{complete}")
@@ -474,8 +474,6 @@ def assemble_r1(baseline, output, worker_outputs, *, archives=(), arithmetic=Non
                 writer.import_operator(directory, allowed[key])
         core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"core_sampled_stages": str(core), "operators": len(imported)}), flush=True)
-        for archive in archives:
-            _append_archive(writer, archive, configuration)
         extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
         if classical is not None:
             if not configuration["stage_plan"]:
