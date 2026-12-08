@@ -380,10 +380,37 @@ if __name__ == "__main__":
     cli.add_argument("baseline", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--typed", action="store_true", help="Build V3 signed physical rows and derivative recipes.")
+    cli.add_argument("--r1", action="store_true", help="Build signed R1 streaming shards with strict FP64 admission.")
     cli.add_argument("--force-variants", type=int, default=16)
     cli.add_argument("--skip-early", action="store_true", help="Run V3 for B16–B19 when qualifying this subset.")
+    cli.add_argument("--admission", type=Path)
+    cli.add_argument("--readback", type=Path)
+    cli.add_argument("--recovery", type=Path)
+    cli.add_argument("--operator", action="append", metavar="FAMILY:DT")
+    cli.add_argument("--rhs-batch", type=int, default=8)
+    cli.add_argument("--seed", type=int, default=28160)
+    cli.add_argument("--stage-plan", type=Path)
+    cli.add_argument("--stage-checkpoint", type=Path)
+    cli.add_argument("--stage-stride", type=int, default=1)
+    cli.add_argument("--goal-origin", type=Path)
     args = cli.parse_args()
-    if args.force_variants < 4:
-        cli.error("--force-variants must be at least 4")
-    expand(args.baseline, args.output, typed=args.typed, force_variants=args.force_variants,
-           early=not args.skip_early)
+    if args.r1:
+        if args.typed or args.skip_early or args.admission is None or args.readback is None:
+            cli.error("--r1 requires --admission and --readback and selects exact TRAIN operators")
+        from scripts.amhf_p12.hp_campaign import build_r1
+
+        operators = []
+        for value in args.operator or ():
+            family, separator, dt = value.partition(":")
+            if not separator or not dt.isdecimal():
+                cli.error("--operator requires FAMILY:DT with Δt in seconds")
+            operators.append((family, int(dt)))
+        build_r1(args.baseline, args.output, admission=args.admission, readback=args.readback,
+                 recovery=args.recovery, operators=operators or None, variants=args.force_variants,
+                 batch_size=args.rhs_batch, seed=args.seed, stage_plan=args.stage_plan,
+                 stage_checkpoint=args.stage_checkpoint, stage_stride=args.stage_stride, goal_origin=args.goal_origin)
+    else:
+        if args.force_variants < 4:
+            cli.error("--force-variants must be at least 4")
+        expand(args.baseline, args.output, typed=args.typed, force_variants=args.force_variants,
+               early=not args.skip_early)

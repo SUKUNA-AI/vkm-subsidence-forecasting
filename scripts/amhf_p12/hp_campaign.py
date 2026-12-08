@@ -1,0 +1,330 @@
+"""Bind the R1 source evidence, qualify native directions, and publish the same streaming bank."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import asdict, replace
+from hashlib import sha256
+from itertools import chain, islice
+import json
+from pathlib import Path
+from shutil import disk_usage
+import sys
+from time import perf_counter
+
+import numpy as np
+from scipy import sparse
+from scipy.io import loadmat
+
+from scripts.amhf_p12 import native_bank as bank
+
+
+REVISION = "amhf-hp-data-r1/1"
+STRICT_LIMIT = 1e-10
+MIN_FREE_BYTES = 16 * 1024**3
+NO_GENERATION = {"B08", "B20", "B23"}
+
+
+def _receipt_file(path, ref):
+    return bank.checked({"path": path.parent / ref["name"], "sha256": ref["sha256"]})
+
+
+def _operator_key(row):
+    return row["family"], int(row["dt_s"])
+
+
+def _absolute_path(value):
+    return str(Path(value).resolve()) if value is not None else None
+
+
+def _physical_origin(kind):
+    if kind in {"local_nodal", "dipole", "balanced_dipole"}:
+        return "local_dipole"
+    if kind.startswith("interface"):
+        return "interface"
+    return "distributed"
+
+
+def _archived_parents(family, strict, evidence, readback, admission_sha):
+    from scripts.amhf_p12.hp_storage import ParentCandidate
+
+    record = family.record
+    predictors = evidence["predictor_rows"]
+    accepted_forces = [row for row in evidence["force_rows"] if row["accepted"]]
+    if len(strict) != len(set(strict)) or strict != sorted(strict):
+        raise ValueError("The strict V3 indices must be unique and ordered")
+    for index in strict:
+        old = readback[index]
+        if old["strict_eligible"].lower() != "true" or not float(old["rhs_relative"]) < STRICT_LIMIT:
+            raise ValueError("The V3 audit disagrees with the immutable admission list")
+        metadata = dict(status="STRICT_TEACHER", seed=record["seed"], generator_revision="V3",
+                        archive_parent_index=index, coordinate_space="original_constrained_solver",
+                        rhs_units="native_work_dual", state_sha256=old["state_sha256"],
+                        clock_s=int(old["state_clock_s"]), state_receipt_sha256=old["state_receipt_sha256"],
+                        certificate=dict(original_relative_residual=float(old["rhs_relative"]),
+                                         rhs_norm=float(old["rhs_l2"]),
+                                         response_amplification=float(old["response_amplification"]),
+                                         cancellation_amplification=float(old["cancellation_amplification"]),
+                                         frozen_readback_sha256=admission_sha))
+        category = old["sample_class"]
+        if category == "accepted_predictor":
+            source = predictors[index]
+            metadata.update(origin="accepted_predictor", direction="causal_predictor", family=source["family"],
+                            v3_parent_index=index, state_locator=source["native_state"],
+                            predictor_descriptor=source["descriptor"])
+        elif category == "spectral_motion":
+            metadata.update(origin="spectral", direction="v3_ritz", ritz_value=float(old["ritz_value"]))
+        else:
+            source = accepted_forces[index - len(predictors)]
+            metadata.update(origin=_physical_origin(source["kind"]), direction=source["kind"],
+                            physical_axis=source["physical_axis"], nominal_force_l2_N=source["nominal_force_l2_N"])
+        rhs, teacher = family.sample(index)
+        yield ParentCandidate(rhs, teacher, metadata)
+
+
+def _recovered_parents(family, root, *, supplemental=False):
+    from scripts.amhf_p12.hp_storage import ParentCandidate
+
+    record = family.record
+    name, dt_s = _operator_key(record)
+    path = root / f"{name}_{dt_s}" / "receipt.json"
+    if supplemental and not path.exists():
+        return
+    recovery = bank.read(path)
+    if (recovery["split"] != "train" or _operator_key(recovery) != (name, dt_s)
+            or recovery["operator_digest"] != record["matrix"]["matrix_digest"]
+            or recovery["state"] != record["state"] or recovery["threshold"] != STRICT_LIMIT
+            or recovery.get("comparison", "strictly_less_than" if supplemental else None) != "strictly_less_than"):
+        raise ValueError("V3 recovery does not match the pinned operator and strict threshold")
+    arrays = {key: np.load(_receipt_file(path, ref), mmap_mode="r", allow_pickle=False)
+              for key, ref in recovery["shards"].items()}
+    pin = bank.pin(path)
+    for row in recovery["rows"]:
+        index = row["strict_index"]
+        certificate = row["certificate"]
+        metadata = dict(archive_parent_index=row["v3_parent_index"], proposal_index=row["proposal_index"],
+                        origin=_physical_origin(row["origin"]), direction=row["origin"],
+                        state_sha256=row["state_sha256"], clock_s=record["clock_s"],
+                        status=certificate["status"], certificate=certificate, recovery_receipt=pin,
+                        seed=record["seed"], generator_revision="V3 recovery",
+                        coordinate_space="original_constrained_solver", rhs_units="native_work_dual",
+                        layer="EXTENDED", arithmetic_robustness="DIAGNOSTIC_PENDING")
+        if index is None:
+            yield ParentCandidate(None, None, metadata)
+        else:
+            yield ParentCandidate(arrays["strict_rhs"][index], arrays["strict_solution"][index], metadata)
+
+
+def _geometry(family, evidence):
+    record = evidence["physical_nodal_kinematics"]
+    archived = sparse.load_npz(bank.checked(record["map"])).tocsr()
+    trace, xyz, _ = bank.native_mesh(record["source"])
+    kinematics = bank.NativeKinematics.bind(trace, family.raw_addresses, family.coordinate_scale, len(xyz))
+    if kinematics.lift.shape != archived.shape or (kinematics.lift != archived).nnz:
+        raise ValueError("Signed physical work map differs from the original admitted map")
+    tangent = evidence["historical_factor"]["MATRIX.mat"]
+    data = loadmat(bank.checked(tangent), variable_names=("ix", "goals"))
+    np.testing.assert_array_equal(data["goals"].T, family.goals)
+    interface = np.isin(np.arange(family.matrix.shape[0]), data["ix"].ravel() - 1)
+    has_port = np.diff(archived[:, interface].indptr) > 0
+    pure_port = has_port & (np.diff(archived[:, ~interface].indptr) == 0)
+    interface_nodes = np.flatnonzero(pure_port.reshape(-1, 3).all(axis=1))
+    return kinematics, xyz, interface, interface_nodes
+
+
+def _bound_goals(family, evidence, goal_origin):
+    reference = bank.pin(goal_origin)
+    goal_data = loadmat(bank.checked(reference), variable_names=("active", "goals"))
+    addresses = goal_data["active"].ravel() - 1
+    all_targets = np.zeros((max(addresses.max(), family.raw_addresses.max()) + 1, len(family.goals)))
+    all_targets[addresses] = goal_data["goals"]
+    np.testing.assert_array_equal(all_targets[family.raw_addresses].T, family.goals)
+    return [dict(source_id=f"support_goal_{i}", unit="m", observation_mapping=dict(
+        origin=reference, tangent=evidence["historical_factor"]["MATRIX.mat"],
+        matrix_variable="goals", column_zero_based=i, equation="J = g^T d_native"))
+        for i in range(len(family.goals))]
+
+
+def _new_directions(family, factor, evidence, *, variants, seed, goal_origin, rejections):
+    from scripts.amhf_p12 import hp_directions as hp
+    from scripts.amhf_p12.hp_krylov import KrylovStart, diagonal_smoother_start, krylov_directions
+
+    kinematics, xyz, interface, interface_nodes = _geometry(family, evidence)
+    physical = hp.physical_directions(kinematics, xyz, interface_nodes, seed, variants=variants,
+                                      rejections=rejections)
+    initial = list(islice(physical, 12))
+    matrix, scale = family.matrix, family.diagonal_scale
+    spectrum = hp.spectral_directions(matrix, scale, seed + 1, factor=factor, capability=family.capability,
+                                      trial_loads=(row.rhs for row in initial), interface_mask=interface,
+                                      depth=4, rejections=rejections)
+    manufactured = hp.manufactured_directions(matrix, scale, seed + 2, capability=family.capability)
+    starts = [KrylovStart(item.rhs, item.metadata["kind"], sha256(item.rhs.tobytes()).hexdigest())
+              for item in initial if np.linalg.norm(item.rhs) > 0][:6]
+    krylov, _ = krylov_directions(matrix, starts + [diagonal_smoother_start(matrix, start) for start in starts],
+                                 seed=seed + 3, interface_mask=interface, solve_original=factor.solve, inverse_steps=8)
+    goals = ()
+    if goal_origin is not None and len(family.goals):
+        try:
+            goal_sources = _bound_goals(family, evidence, goal_origin)
+        except (ValueError, AssertionError, KeyError) as error:
+            rejections.append(dict(kind="adjoint", reason="observation_mapping_not_verified",
+                                   error_type=type(error).__name__))
+        else:
+            goals = hp.goal_directions(matrix, factor, family.goals, goal_sources, seed + 4,
+                                       capability=family.capability, diagonal_scale=scale, rejections=rejections)
+    return chain(initial, spectrum, krylov, manufactured, goals, physical)
+
+
+def _qualified_directions(family, factor, candidates, batch_size):
+    from scripts.amhf_p12.hp_storage import ParentCandidate
+    from scripts.amhf_p12.teacher_qualification import TeacherQualifier
+
+    qualifier = TeacherQualifier(family.matrix, factor)
+    while batch := list(islice(candidates, batch_size)):
+        # A manufactured motion is already a candidate solution. Give it its own readback,
+        # since an inverse solve can be less accurate in original coordinates.
+        for manufactured in (False, True):
+            items = [row for row in batch if (row.prescribed_motion is not None) == manufactured]
+            if not items:
+                continue
+            rhs = np.stack([row.rhs for row in items])
+            initial = np.stack([row.prescribed_motion for row in items]) if manufactured else None
+            solutions, certificates = qualifier.qualify(rhs, initial=initial, physics_valid=True)
+            for item, load, solution, certificate in zip(items, rhs, solutions, certificates, strict=True):
+                cutoffs = (1., 1e3, 1e6)
+                norm_class = ("unresolved" if certificate.rhs_norm is None else
+                              ("small_rhs", "moderate_rhs", "large_rhs", "very_large_rhs")[
+                                  sum(certificate.rhs_norm >= cutoff for cutoff in cutoffs)])
+                metadata = dict(item.metadata, status=certificate.status, certificate=asdict(certificate),
+                                direction=item.metadata["kind"], complexity=norm_class,
+                                generator_revision=item.metadata.get("generator_revision", item.metadata.get("generator")),
+                                coordinate_space="original_constrained_solver", rhs_units="native_work_dual")
+                yield ParentCandidate(load, solution if certificate.status == "STRICT_TEACHER" else None, metadata)
+
+
+def _check_space(output, n, proposal_limit, stage_caches):
+    existing = sum(path.stat().st_size for path in output.glob("*.npy"))
+    estimate = n * 8 * proposal_limit * (2 + stage_caches)
+    free = disk_usage(output.parent).free
+    if free - max(0, estimate - existing) < MIN_FREE_BYTES:
+        raise OSError(f"Estimated FP64 shards need {estimate} bytes and would consume the disk reserve")
+
+
+def _qualify_stages(family, candidates, frozen, plan, *, stride):
+    import torch
+
+    from scripts.amhf_p12.hp_storage import classical_stage_trajectory
+    from scripts.amhf_p12.sparse_train import NATIVE_CURRICULUM, NativeSparseBatch, ResidentCache
+
+    cache = ResidentCache(1_500_000_000)
+    batch = NativeSparseBatch(family, frozen.model, torch.device("cpu"), plan, cache,
+                              partition_size=frozen.run_config["partition_size"], goal_floor_m=1e-4,
+                              native_curriculum=NATIVE_CURRICULUM)
+    admitted = 0
+    try:
+        for candidate in candidates:
+            if candidate.metadata["status"] == "STRICT_TEACHER":
+                if admitted % stride == 0:
+                    stages = classical_stage_trajectory(batch, candidate.rhs)
+                    candidate = replace(candidate, stages={name: (value, {"materialize": name == 48})
+                                                           for name, value in stages.items()})
+                admitted += 1
+            yield candidate
+    finally:
+        cache.clear()
+
+
+def build_r1(baseline, output, *, admission, readback, recovery=None, operators=None, variants=24,
+             batch_size=8, seed=28160, stage_plan=None, stage_checkpoint=None, stage_stride=1, goal_origin=None):
+    """Publish immutable R1 shards from frozen V3 receipts plus new native force/motion directions."""
+    from scripts.amhf_p12.hp_storage import HPBankWriter
+
+    began = perf_counter()
+    baseline, output = Path(baseline).resolve(), Path(output).resolve()
+    manifest = bank.read(baseline)
+    admission_doc = bank.read(admission)
+    if (manifest["schema"] != bank.TYPED_SCHEMA or bank.checked(admission_doc["bank"]) != baseline
+            or admission_doc["threshold"] != STRICT_LIMIT or admission_doc["comparison"] != "strictly_less_than"):
+        raise ValueError("R1 requires the original V3 bank and immutable strict admission")
+    allowed = {_operator_key(row): row for row in manifest["families"] if row["split"] == "train"}
+    selected = set(allowed) if operators is None else set(operators)
+    if not selected or selected - allowed.keys() or any(name in NO_GENERATION for name, _ in selected):
+        raise ValueError("Select only exact TRAIN operator/dt bindings")
+    indices = {_operator_key(row): row for row in admission_doc["results"]}
+    proof_by_operator = {key: {} for key in selected}
+    with readback.open(newline="", encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            if _operator_key(row) in selected:
+                index = int(row["parent_index"])
+                proofs = proof_by_operator[_operator_key(row)]
+                if index in proofs:
+                    raise ValueError("Duplicate original parent index in the V3 audit")
+                proofs[index] = row
+    if not 1 <= batch_size <= 16 or not 1 <= variants <= 512 or stage_stride < 1:
+        raise ValueError("Use a bounded positive RHS batch and per-operator physical proposal count")
+    if (stage_plan is None) != (stage_checkpoint is None):
+        raise ValueError("The stage carrier requires the plan and the exact frozen checkpoint")
+    stage_enabled = stage_plan is not None
+    configuration = dict(revision=REVISION, seed=seed, admission=bank.pin(admission), readback=bank.pin(readback),
+                         recovery_root=_absolute_path(recovery),
+                         variants=variants, batch_size=batch_size, stage_stride=stage_stride,
+                         goal_origin=bank.pin(goal_origin) if goal_origin is not None else None,
+                         stage_plan=bank.pin(stage_plan) if stage_enabled else None,
+                         stage_checkpoint=bank.pin(stage_checkpoint) if stage_enabled else None)
+    largest = max(allowed[key]["matrix"]["shape"][0] for key in selected)
+    proposed = sum(allowed[key]["parent_tasks"] + 24 * variants + 170 for key in selected)
+    _check_space(output, largest, proposed, int(stage_enabled))
+    if stage_enabled:
+        import torch
+
+        from scripts.amhf_p12.hp_residuals import load_frozen_model
+
+        p11 = str(Path(__file__).resolve().parents[1] / "amhf_p11")
+        if p11 not in sys.path:
+            sys.path.insert(0, p11)
+        torch.set_num_threads(1)
+        frozen = load_frozen_model(stage_checkpoint, stage_plan, torch.device("cpu"))
+        plan = bank.read(stage_plan)
+    with HPBankWriter(output, baseline, configuration=configuration) as writer:
+        scope_path = output / "GENERATION_SCOPE.json"
+        scope = dict(operators=[list(key) for key in sorted(selected)])
+        if scope_path.exists():
+            if bank.read(scope_path) != scope:
+                raise ValueError("An R1 worker restart must use its original TRAIN operator scope")
+        else:
+            bank.put(scope_path, scope)
+        for family in bank.load_family(baseline, "train", operator_keys=selected):
+            family_began = perf_counter()
+            row = family.record
+            key = _operator_key(row)
+            if key not in selected or writer.committed_family(row) is not None:
+                continue
+            index = indices[key]
+            if index["matrix_digest"] != row["matrix"]["matrix_digest"]:
+                raise ValueError("V3 strict admission index refers to a different operator")
+            evidence = bank.read(_receipt_file(baseline, row["evidence"]))
+            factor, _, _ = bank.factor_witness(family.matrix, {"source": evidence["historical_factor"]})
+            archived = _archived_parents(family, index["strict_parent_indices"], evidence,
+                                         proof_by_operator[key], configuration["admission"]["sha256"])
+            recovered = (chain(_recovered_parents(family, recovery), _recovered_parents(
+                family, recovery / "archived_probe_addendum", supplemental=True)) if recovery else ())
+            rejections = []
+            directions = _new_directions(family, factor, evidence, variants=variants,
+                                         seed=seed + row["dt_s"] + int(row["family"][1:]),
+                                         goal_origin=goal_origin, rejections=rejections)
+            new = _qualified_directions(family, factor, directions, batch_size)
+            candidates = chain(archived, recovered, new)
+            if stage_enabled:
+                candidates = _qualify_stages(family, candidates, frozen, plan, stride=stage_stride)
+            result = writer.commit_family(row, candidates)
+            summary = dict(family=key[0], dt_s=key[1], proposed=result["candidates"],
+                           strict_unique=result["row"]["parent_tasks"],
+                           generation_exclusions=rejections, elapsed_s=perf_counter() - family_began)
+            bank.put(output / f"GENERATION_{key[0]}_{key[1]}.json", summary)
+            print(json.dumps({key: value for key, value in summary.items() if key != "generation_exclusions"}),
+                  flush=True)
+        result = writer.finish()
+    if stage_enabled:
+        frozen.verify()
+    print(json.dumps(dict(output=str(output), elapsed_s=perf_counter() - began)), flush=True)
+    return result
