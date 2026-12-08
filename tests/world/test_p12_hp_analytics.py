@@ -24,20 +24,21 @@ def _manifest(tmp_path):
     certificate = dict(resolved=True, original_closure_stage_relative=1e-14, original_closure_parent_relative=1e-15,
                        stage_rhs_norm=.03, parent_rhs_norm=.3)
     model = dict(stage="model_1", stage_id="s2", parent_id="p", certificate=certificate)
-    valid = dict(stage=4, stage_id="s1", parent_id="p", certificate=certificate)
+    valid = dict(stage=4, stage_id="s1", parent_id="p", certificate=certificate, iterate_sha256="it")
+    alias = dict(valid, stage=12, stage_id="s4", duplicate_of="s1")
     unresolved_stage = dict(stage=48, stage_id="s3", parent_id="p",
                             certificate=dict(certificate, resolved=False, original_closure_stage_relative=1e-9))
     vector_path = tmp_path / "vectors.npy"
     vector_path.write_bytes(b"mock pinned vectors")
     array = dict(name=vector_path.name, sha256=analytics.sha(vector_path))
-    shard = dict(operator_id="op", parents=[first, repeat, unresolved], stages=[valid, model, unresolved_stage],
+    shard = dict(operator_id="op", parents=[first, repeat, unresolved], stages=[valid, model, unresolved_stage, alias],
                  arrays={"rhs": array})
     shard_ref = _write(tmp_path / "shard.json", shard)
     payload = _write(tmp_path / "carrier.json", {})
     matrix = _write(tmp_path / "matrix.json", {})
     row = dict(operator_id="op", family="B06", split="train", dt_s=2, group="g", payload=payload,
                matrix=dict(matrix, matrix_digest="A", path=str(tmp_path / "matrix.json")), hp_shards=[shard_ref],
-               hp_stage_appends=[], parent_tasks=1, tasks=3, stage_certificates=dict(qualified=2, rejected=1))
+               hp_stage_appends=[], parent_tasks=1, tasks=3, stage_certificates=dict(qualified=2, rejected=1, aliases=1))
     receipt = dict(operator_id="op", row=row, candidates=3)
     root = dict(schema=analytics.HP_SCHEMA, status="DATA_ONLY", families=[deepcopy(row)], cutoff_s=4,
                 parent_tasks=1, total_train_tasks=3, operator_variants=1, training_parent_groups=["g"],
@@ -53,7 +54,8 @@ def test_hp_audit_keeps_dedup_and_stage_admission_separate(tmp_path):
     assert (audit["offered_parents"], audit["strict_parents"], audit["admitted_parents"]) == (3, 2, 1)
     assert audit["duplicates_by_reason"] == {"EXACT_RHS": 1}
     assert audit["rhs_admission_bins"]["[0.1; 1)"]["admitted"]["count"] == 1
-    assert audit["classical_recipe_catalog"] == {"4": 1, "48": 0}
+    assert audit["classical_recipe_catalog"] == {"4": 1, "12": 0, "48": 0}
+    assert audit["aliased_stage_directions"] == 1
     assert audit["frozen_recipe_catalog"] == {"model_1": 1}
     assert audit["loader_recipe_count"] == 3
     assert audit["numerical_certificates"]["original_absolute_residual"]["max"] == 1.5e-14
