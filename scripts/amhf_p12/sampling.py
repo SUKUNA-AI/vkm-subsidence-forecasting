@@ -161,6 +161,7 @@ class RecipeStratum:
     complexity: str
     direction: str
     stage: str | int | None
+    parent_id: str | None = None
 
 
 def hierarchical_inputs(families, eligible_indices=None):
@@ -178,7 +179,8 @@ def hierarchical_inputs(families, eligible_indices=None):
             if group is not None and current != group:
                 raise ValueError("A native family must bind one lineage/operator/dt/split")
             group = current
-            classes.append(RecipeStratum(row["origin"], row["complexity"], row["direction"], row["stage"]))
+            classes.append(RecipeStratum(row["origin"], row["complexity"], row["direction"], row["stage"],
+                                         row.get("parent_id")))
         if group is None:
             raise ValueError("A native train family has no eligible recipe")
         groups.append(group)
@@ -250,7 +252,9 @@ def _validate_recipe(row):
                    for value in (row.origin, row.complexity, row.direction))
             or type(row.stage) not in (str, int, type(None))
             or (isinstance(row.stage, str) and not row.stage.strip())
-            or (type(row.stage) is int and row.stage < 0)):
+            or (type(row.stage) is int and row.stage < 0)
+            or (row.parent_id is not None
+                and (not isinstance(row.parent_id, str) or not row.parent_id.strip()))):
         raise ValueError("Every recipe needs origin, complexity, direction and a valid stage")
 
 
@@ -324,6 +328,7 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
     operator_keys = set()
     lineages = {}
     availability = []
+    parent_lookup = []
     for group_index, (group, classes, indices, replay) in enumerate(
             zip(operator_groups, task_classes, eligible_indices, allowed, strict=True)):
         _validate_group(group)
@@ -339,15 +344,24 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
             raise ValueError("Replay contains an unqualified recipe index")
         _hash_row(digest, [*group_key, group.carrier, sorted(replay)])
         origin_counts = Counter()
+        parent_by_index = {}
         for index, row in zip(indices, classes, strict=True):
             _validate_recipe(row)
-            _hash_row(digest, [index, row.origin, row.complexity, row.direction, row.stage])
+            _hash_row(digest, [index, row.origin, row.complexity, row.direction, row.stage, row.parent_id])
             origin_counts[row.origin] += 1
+            if row.parent_id is not None:
+                parent_by_index[index] = row.parent_id
         recipes = _recipe_order(zip(indices, classes, strict=True), rng)
         updates = _group_updates(group_index, recipes, batch_size, accumulation)
         lineages.setdefault(group.lineage, []).append(list(_chunks(updates, burst_updates)))
         availability.append(dict(origin_counts))
+        parent_lookup.append(parent_by_index)
 
+    population = sum(sum(counts.values()) for counts in availability)
+    bound_recipes = sum(len(parent_by_index) for parent_by_index in parent_lookup)
+    if bound_recipes not in (0, population):
+        raise ValueError("Parent coverage needs a stable parent id for every eligible recipe")
+    bound_parents = {parent for parent_by_index in parent_lookup for parent in parent_by_index.values()}
     inventory_sha256 = digest.hexdigest()
     lineage_plans = [list(_quota_order(operators, rng, len)) for operators in lineages.values()]
     base = (update for burst in _quota_order(lineage_plans, rng, len) for update in burst)
@@ -370,6 +384,7 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
     end = len(records) if max_updates is None else min(len(records), start + max_updates)
     base_seen = replay_seen = window_base = window_replay = 0
     replay_offsets = []
+    parents_seen, window_parents = set(), set()
     for position, (replay, update) in enumerate(islice(records, end)):
         items = sum(len(batch) for _, batch in update)
         if replay:
@@ -381,8 +396,12 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
             base_seen += items
             if position >= start:
                 window_base += items
+            if bound_parents:
+                update_parents = {parent_lookup[group][index] for group, batch in update for index in batch}
+                parents_seen.update(update_parents)
+                if position >= start:
+                    window_parents.update(update_parents)
 
-    population = sum(sum(counts.values()) for counts in availability)
     return [update for _, update in records[start:end]], {
         **cursor_fields,
         "inventory_sha256": inventory_sha256,
@@ -400,6 +419,12 @@ def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, o
         "available_per_operator": availability,
         "base_seen": base_seen,
         "replay_seen": replay_seen,
+        "recipe_coverage": base_seen / population,
+        "effective_epoch": (base_seen + replay_seen) / population,
+        "parent_population": len(bound_parents) if bound_parents else None,
+        "parents_seen": len(parents_seen) if bound_parents else None,
+        "parent_coverage": len(parents_seen) / len(bound_parents) if bound_parents else None,
+        "window_unique_parents": len(window_parents) if bound_parents else None,
         "window_base_presentations": window_base,
         "window_replay_presentations": window_replay,
         "window_replay_update_offsets": replay_offsets,

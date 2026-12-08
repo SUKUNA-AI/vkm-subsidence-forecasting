@@ -105,9 +105,10 @@ def _v3_inputs(bank, audit, admission, bank_sha):
             if (row["load_type"] != load_type or index < masks[key][0]
                     or index >= records[group]["tasks"]):
                 raise ValueError("V3 recipe has changed parent or solver stage")
-            labels[group].append(RecipeStratum(origin, complexity, direction, stage))
+            parent_id = f"{key[2]}:{parent[1]}"
+            labels[group].append(RecipeStratum(origin, complexity, direction, stage, parent_id))
             indices[group].append(index)
-            parents[group].append(parent)
+            parents[group].append(parent_id)
             legacy[group].append((stage, sample_class))
     stages = {"protected", "global", "local", 0, 4, 12, 24, 48}
     if (parent_stages.keys() != admitted or any(value != stages for value in parent_stages.values())
@@ -116,21 +117,31 @@ def _v3_inputs(bank, audit, admission, bank_sha):
     return Recipes(groups, labels, indices, parents), legacy, pins
 
 
-def _r1_inputs(bank):
+def _r1_inputs(bank, layers):
     from scripts.amhf_p12.native_bank import load_family
 
     groups, labels, indices, parents = [], [], [], []
+    found_layers = set()
     for family in load_family(bank, "train"):
         # Root tasks have no explicit solver stage and are not training recipes.
-        eligible = [index for index in range(family.task_count) if family.sample_solver_stage(index) is not None]
+        eligible = []
+        for index in range(family.task_count):
+            if family.sample_solver_stage(index) is None:
+                continue
+            row = family.sample_metadata(index)
+            layer = row["layer"]
+            found_layers.add(layer)
+            if not layers or layer in layers:
+                eligible.append(index)
         if not eligible:
             continue
         description, group = hierarchical_inputs([family], [eligible])
-        group_index = len(groups)
         groups.append(group[0])
         labels.append(description[0])
         indices.append(eligible)
-        parents.append([(group_index, family.sample_parent_index(index)) for index in eligible])
+        parents.append([row.parent_id for row in description[0]])
+    if not groups or set(layers) - found_layers:
+        raise ValueError("A requested training layer has no qualified stage recipes")
     return Recipes(groups, labels, indices, parents)
 
 
@@ -237,9 +248,12 @@ def main():
     parser.add_argument("--accumulation", type=int, default=1)
     parser.add_argument("--burst-updates", type=int, default=HIERARCHICAL_BURST_UPDATES)
     parser.add_argument("--replay-percent", type=int, default=0)
+    parser.add_argument("--layer", action="append", default=[], help="Select named TRAIN layers before scheduling")
     args = parser.parse_args()
     if (args.v3_audit is None) != (args.teacher_admission is None):
         parser.error("The frozen V3 index needs its strict teacher admission")
+    if args.v3_audit and args.layer:
+        parser.error("The frozen V3 index has no R1 training layers")
     bank_sha = _sha(args.bank)
     if bank_sha != args.bank_sha256:
         raise ValueError("The exact sampler input bank changed")
@@ -247,7 +261,7 @@ def main():
     if args.v3_audit is not None:
         data, legacy, pins = _v3_inputs(args.bank, args.v3_audit, args.teacher_admission, bank_sha)
     else:
-        data = _r1_inputs(args.bank)
+        data = _r1_inputs(args.bank, args.layer)
 
     options = dict(operator_groups=data.groups, eligible_indices=data.indices,
                    burst_updates=args.burst_updates, bank_sha256=bank_sha,
@@ -265,7 +279,8 @@ def main():
         offset, cursor = limit, partial["next_cursor"]
     report["resume_checked_through_updates"] = offset
     result = {"schema": "vkm.amhf.p12.sampling-audit/1", "seed": args.seed, "cycle": args.epoch,
-              "bank_sha256": bank_sha, "scheduler": state, "hierarchical": report}
+              "bank_sha256": bank_sha, "layers": args.layer,
+              "scheduler": state, "hierarchical": report}
     if args.v3_audit is not None:
         old_order, old_state = stratified_epoch(legacy, *config[1:], revision=STAGE_REVISION,
                                                eligible_indices=data.indices)

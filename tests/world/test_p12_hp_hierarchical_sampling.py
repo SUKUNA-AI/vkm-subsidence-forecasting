@@ -120,3 +120,19 @@ def test_metadata_adapter_uses_bound_original_indices():
     labels, groups = hierarchical_inputs([Family()], indices)
     schedule, _ = hierarchical_epoch(labels, 3, 0, 2, 1, operator_groups=groups, eligible_indices=indices)
     assert set(positions(schedule)) == {(0, 0), (0, 2)}
+
+
+def test_parent_and_stage_coverages_remain_distinct_across_windows():
+    labels = [RecipeStratum("force", "low", "x", stage, parent)
+              for parent in ("parent-1", "parent-2") for stage in (0, 4, 12, 24)]
+    groups = [OperatorStratum("lineage", "operator", 1, "B06")]
+    first, state = hierarchical_epoch([labels], 9, 0, 2, 1, operator_groups=groups, max_updates=2)
+    assert state["parent_population"] == 2
+    assert state["parent_coverage"] <= 1
+    assert state["recipe_coverage"] == 0.5
+    rest, finished = hierarchical_epoch([labels], 9, 0, 2, 1, operator_groups=groups, max_updates=2,
+                                        cursor=state["next_cursor"])
+    assert finished["parent_coverage"] == 1
+    assert finished["parents_seen"] == 2
+    assert finished["recipe_coverage"] == finished["effective_epoch"] == 1
+    assert len(positions(first + rest)) == 8
