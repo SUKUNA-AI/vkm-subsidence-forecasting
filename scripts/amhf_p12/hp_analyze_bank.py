@@ -152,6 +152,7 @@ class Population:
         self.admitted_generation = defaultdict(Counter)
         self.stage_stats, self.qualified_stage_stats = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
         self.observed_stages, self.qualified_stages = Counter(), Counter()
+        self.aliased_stages = Counter()
 
     def parent(self, row, *, offered=True, admitted=False, strict=False):
         kind, origin = row["direction"], row["origin"]
@@ -216,12 +217,13 @@ class Population:
             if value is not None:
                 self.numerical[name].append(value)
 
-    def stage(self, stage, certificate, *, qualified):
+    def stage(self, stage, certificate, *, qualified, alias=False):
         stage = str(stage).removeprefix("pcg")
         if stage not in STAGES:
             raise ValueError(f"Unknown stage {stage}")
         self.observed_stages[stage] += 1
         self.qualified_stages[stage] += qualified
+        self.aliased_stages[stage] += alias
         metrics = {
             "closure_absolute": certificate.get("original_closure_absolute"),
             "closure_stage_relative": certificate.get("original_closure_stage_relative"),
@@ -252,6 +254,7 @@ class Population:
             _bin_label(left, right) for left, right in zip(RHS_BINS[:-1], RHS_BINS[1:], strict=True))}
         stages = {
             stage: dict(qualified=fraction(self.qualified_stages[stage], self.observed_stages[stage]),
+                        alias=fraction(self.aliased_stages[stage], self.observed_stages[stage]),
                         separate_objective_stages=str(stage).startswith("model_"),
                         measured={key: stats(values, self.observed_stages[stage])
                                   for key, values in sorted(self.stage_stats[stage].items())},
@@ -427,6 +430,18 @@ def hp_population(manifest, *, verify_arrays=False):
     operators = {row["operator_id"]: row for row in doc["families"]}
     if len(operators) != len(doc["families"]):
         raise ValueError("The manifest repeats an operator binding")
+    held_back = defaultdict(set)
+    diagnostics = {}
+    for kind, ref in doc.get("diagnostic_index", {}).items():
+        path = checked_ref(root, ref)
+        bank_files.add(path)
+        rows = read(path)
+        diagnostics[kind] = len(rows)
+        for item in rows:
+            if item["eligible_for_training"] or item["supervised_target_available"]:
+                raise ValueError("Diagnostic records must not expose supervised targets")
+            if kind == "exclusions" and item.get("arithmetic") and item.get("parent_id"):
+                held_back[item["operator_id"]].add(item["parent_id"])
     layers = doc.get("selected_layers")
     rank_grams = defaultdict(lambda: np.zeros((96, 96), dtype=np.float64))
     for ref in doc["operator_receipts"]:
@@ -451,8 +466,12 @@ def hp_population(manifest, *, verify_arrays=False):
             for item in row.get("legacy_predictor_shards", {}).values():
                 referenced_external.add(checked_ref(Path(item["root"]), item, verify=False))
         selected_parents, outside_view = set(), set()
+        withheld = held_back.get(op, set())
+        if projected and withheld != set(projected.get("excluded_parent_ids", [])):
+            raise ValueError("Published arithmetic holdback differs from the diagnostic index")
+        canonical_stages = {}
         sketches = []
-        observed_tasks = offered = rejected = 0
+        observed_tasks = offered = rejected = aliases = 0
         for shard_ref in (*row["hp_shards"], *(projected or {}).get("hp_stage_appends", [])):
             shard_path = checked_ref(root, shard_ref)
             bank_files.add(shard_path)
@@ -486,10 +505,15 @@ def hp_population(manifest, *, verify_arrays=False):
                     if accepted:
                         outside_view.add(parent_id)
                     continue
-                if accepted:
+                if accepted and parent_id in withheld:
+                    outside_view.add(parent_id)
+                    population.parent(parent, strict=strict, admitted=False)
+                elif accepted:
                     selected_parents.add(parent_id)
                     sketches.append(parent["direction_sketch"])
-                population.parent(parent, strict=strict, admitted=accepted)
+                    population.parent(parent, strict=strict, admitted=True)
+                else:
+                    population.parent(parent, strict=strict, admitted=False)
             for stage in shard["stages"]:
                 if stage["parent_id"] in outside_view:
                     continue
@@ -501,21 +525,33 @@ def hp_population(manifest, *, verify_arrays=False):
                 relative = finite(certificate["original_closure_stage_relative"])
                 if resolved and (relative is None or not 0 <= relative < STRICT_LIMIT):
                     raise ValueError("Resolved stage fails its own original-scale relative closure")
-                population.stage(stage["stage"], certificate, qualified=resolved)
-                observed_tasks += resolved
+                alias = stage.get("duplicate_of")
+                if alias is not None:
+                    target = (stage["parent_id"], stage["iterate_sha256"])
+                    if not resolved or canonical_stages.get(alias) != target or "vector_row" in stage:
+                        raise ValueError("Aliased stage does not point to the same resolved parent and iterate")
+                    aliases += 1
+                elif resolved:
+                    canonical_stages[stage["stage_id"]] = (stage["parent_id"], stage.get("iterate_sha256"))
+                population.stage(stage["stage"], certificate, qualified=resolved and alias is None, alias=alias is not None)
+                observed_tasks += resolved and alias is None
                 rejected += not resolved
         if offered != receipt["candidates"]:
             raise ValueError("Published operator receipt has the wrong count of generation attempts")
         if projected is not None:
+            expected_counts = {"aliases": 0} | projected["stage_certificates"]
             if (len(selected_parents) != projected["parent_tasks"]
                     or len(selected_parents) + observed_tasks != projected["tasks"]
-                    or projected["stage_certificates"] != {"qualified": observed_tasks, "rejected": rejected}):
+                    or expected_counts != {"qualified": observed_tasks, "rejected": rejected, "aliases": aliases}):
                 raise ValueError("Published HP operator counts do not match its indexed vectors and stages")
             rank_grams[row["matrix"]["matrix_digest"]] += sketch_gram(sketches)
         elif selected_parents or observed_tasks:
             raise ValueError("Published bank omitted a qualified operator from its training index")
     if set(operators) - all_operators:
         raise ValueError("Some operators have no committed receipt")
+    expected_held_back = doc.get("arithmetic_holdback", {}).get("excluded_strict_parents", 0)
+    if sum(map(len, held_back.values())) != expected_held_back:
+        raise ValueError("Arithmetic holdback does not match the manifest count")
     qualified = population.qualified_stages
     classical, learned = Counter(), Counter()
     for key in STAGES:
@@ -532,6 +568,8 @@ def hp_population(manifest, *, verify_arrays=False):
                 observed_operator_receipts=len(all_operators), candidate_metadata_ids=len(all_candidates),
                 classical_recipe_catalog=dict(classical), classical_recipes=classical_count,
                 frozen_recipe_catalog=dict(learned), frozen_recipes=learned_count,
+                aliased_stage_directions=sum(population.aliased_stages.values()), diagnostic_records=diagnostics or None,
+                strict_parents_held_back_for_arithmetic=expected_held_back,
                 loader_recipe_count=doc["total_train_tasks"],
                 direction_effective_rank_by_operator={key: effective_rank(gram) for key, gram in rank_grams.items()},
                 storage=dict(local_referenced_bytes=local_bytes, local_metadata_files=len(bank_files),
