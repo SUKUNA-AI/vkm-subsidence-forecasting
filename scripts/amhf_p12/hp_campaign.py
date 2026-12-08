@@ -421,7 +421,8 @@ def classical_worker(baseline, output, snapshot, *, complete, operators=None):
         else:
             bank.put(scope_path, scope)
         for key in sorted(selected):
-            writer.import_operator(snapshot.parent, original_rows[key])
+            row = original_rows[key]
+            writer.import_operator(snapshot.parent, row, stage_refs=row["hp_stage_appends"])
         _append_classical(writer, snapshot, configuration, complete=complete, operators=selected)
         return writer.finish(arithmetic_diagnostics=diagnostic_ref)
 

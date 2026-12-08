@@ -611,7 +611,7 @@ class HPBankWriter:
         _json(self.root, "append", result, name=append_receipt)
         return result
 
-    def import_operator(self, source_output, source_row):
+    def import_operator(self, source_output, source_row, *, stage_refs=None):
         """Publish an independently committed operator by same-volume immutable links."""
         self._writeable()
         _allowed_row(source_row)
@@ -641,13 +641,22 @@ class HPBankWriter:
 
         for reference in receipt["row"]["hp_shards"]:
             link_shard(reference)
+        remaining = ({(record["name"], record["sha256"]) for record in stage_refs}
+                     if stage_refs is not None else None)
         for path in sorted(source.glob(f"HP_APPEND-{operator}-*.json")):
             item = bank.read(path)
             if item["operator_id"] != operator:
                 raise ValueError("Imported HP append belongs to another operator")
+            if remaining is not None:
+                references = {(record["name"], record["sha256"]) for record in item["references"]}
+                if not references or not references <= remaining:
+                    continue
+                remaining.difference_update(references)
             for reference in item["references"]:
                 link_shard(reference)
             _link_ref(source, self.root, {"name": path.name, "sha256": bank.sha(path)})
+        if remaining:
+            raise ValueError("Pinned HP snapshot stage references are missing from the source")
         _link_ref(source, self.root, receipt_ref)
         return receipt
 
