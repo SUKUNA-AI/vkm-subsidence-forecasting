@@ -278,6 +278,7 @@ def _with_static_replay(base, allowed, replay_percent, batch_size, accumulation)
     """Use only previously presented train recipes, at most once each in replay."""
     queues = [deque() for _ in allowed]
     base_seen = replay_seen = 0
+    width = batch_size * accumulation
     for update in base:
         yield False, update
         group = update[0][0]
@@ -285,11 +286,10 @@ def _with_static_replay(base, allowed, replay_percent, batch_size, accumulation)
             base_seen += len(batch)
             queues[group].extend(index for index in batch if index in allowed[group])
         budget = (base_seen * replay_percent) // (100 - replay_percent) - replay_seen
-        count = min(batch_size * accumulation, budget, len(queues[group]))
-        if count:
-            replay = [queues[group].popleft() for _ in range(count)]
+        if budget >= width and len(queues[group]) >= width:
+            replay = [queues[group].popleft() for _ in range(width)]
             yield True, [(group, batch) for batch in _chunks(replay, batch_size)]
-            replay_seen += count
+            replay_seen += width
 
 
 def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, operator_groups,

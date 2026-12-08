@@ -88,6 +88,7 @@ def test_replay_is_marked_bounded_and_never_precedes_first_presentation():
         pairs = set(positions([update]))
         if step in replay_offsets:
             assert pairs <= base and pairs.isdisjoint(replayed)
+            assert all(len(batch) == 2 for _, batch in update)
             replayed.update(pairs)
         else:
             assert pairs.isdisjoint(base)
