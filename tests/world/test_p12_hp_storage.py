@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from hashlib import sha256
+from os.path import samefile
 
 import numpy as np
 import pytest
@@ -60,7 +61,7 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
         assert receipt["row"]["parent_tasks"] == 2
         core_view = writer.snapshot(layers=["CORE"])
         train, = bank.load_family(core_view, "train")
-        assert train.n if hasattr(train, "n") else train.task_count == 3
+        assert train.task_count == 3
         assert not list(bank.load_family(core_view, "dev"))
         parent_id = train.sample_metadata(0)["parent_id"]
         old_refs = [dict(x) for x in receipt["row"]["hp_shards"]]
@@ -72,7 +73,7 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
         final = writer.finish()
     train, = bank.load_family(final, "train")
     assert train.task_count == 5
-    assert train.record["stage_certificates"] == {"qualified": 3, "rejected": 1}
+    assert train.record["stage_certificates"] == {"qualified": 3, "rejected": 1, "aliases": 0}
     found = {train.sample_solver_stage(i): i for i in range(train.task_count)
              if train.sample_solver_stage(i) is not None}
     assert set(found) == {"protected", 4, "model_1"}
@@ -87,8 +88,22 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path):
     del train
     earlier, = bank.load_family(core_view, "train")
     assert earlier.task_count == 3
+    assert not list(bank.load_family(final, "train", operator_keys={('B06', 10)}))
+    residual_ref = bank.read(final)["diagnostic_index"]["residual_only"]
+    diagnostic, = bank.read(root / residual_ref["name"])
+    assert diagnostic["rhs_row"] == 0 and not diagnostic["eligible_for_training"]
+
+    union = tmp_path / "union"
+    with HPBankWriter(union, source_path, configuration={"seed": 1}) as writer:
+        imported = writer.import_operator(root, row)
+        union_manifest = writer.finish()
+    assert imported["row"]["hp_shards"] == old_refs
+    loaded, = bank.load_family(union_manifest, "train", operator_keys={('B16', 10)})
+    assert loaded.sample_metadata(sample)["parent_id"] == parent_id
+    del loaded
 
     shard = bank.read(root / old_refs[0]["name"])
+    assert samefile(root / shard["arrays"]["rhs"]["name"], union / shard["arrays"]["rhs"]["name"])
     with (root / shard["arrays"]["rhs"]["name"]).open("ab") as stream:
         stream.write(b"altered")
     train, = bank.load_family(final, "train")
