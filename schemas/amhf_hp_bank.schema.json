@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AMHF HP native FP64 bank manifest",
+  "type": "object",
+  "required": [
+    "schema", "status", "cutoff_s", "previous_bank", "configuration", "families",
+    "operator_receipts", "selected_layers", "total_train_tasks", "parent_tasks",
+    "no_field_targets", "split_manifest", "diagnostic_index"
+  ],
+  "properties": {
+    "schema": {"const": "vkm.amhf.p12.full-native-bank/4"},
+    "status": {"const": "DATA_ONLY"},
+    "cutoff_s": {"const": 2240589600},
+    "previous_bank": {"$ref": "#/$defs/sourcePin"},
+    "configuration": {"type": "object"},
+    "families": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/operator"}},
+    "operator_receipts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/localPin"}},
+    "selected_layers": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "array", "minItems": 1, "uniqueItems": true,
+         "items": {"enum": ["CORE", "EXTENDED", "HARD"]}}
+      ]
+    },
+    "total_train_tasks": {"type": "integer", "minimum": 1},
+    "parent_tasks": {"type": "integer", "minimum": 1},
+    "no_field_targets": {"const": true},
+    "split_manifest": {
+      "type": "object",
+      "required": ["train", "development", "independent", "protected"],
+      "properties": {
+        "train": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/sha"}},
+        "development": {"const": []},
+        "independent": {"const": []},
+        "protected": {"const": ["B08", "B20", "B23"]}
+      }
+    },
+    "diagnostic_index": {
+      "type": "object",
+      "required": ["exclusions", "residual_only"],
+      "properties": {
+        "exclusions": {"$ref": "#/$defs/localPin"},
+        "residual_only": {"$ref": "#/$defs/localPin"}
+      }
+    }
+  },
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "sourcePin": {
+      "type": "object",
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"$ref": "#/$defs/sha"}
+      }
+    },
+    "localPin": {
+      "type": "object",
+      "required": ["name", "sha256"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"},
+        "sha256": {"$ref": "#/$defs/sha"}
+      }
+    },
+    "operator": {
+      "type": "object",
+      "required": [
+        "operator_id", "family", "group", "split", "clock_s", "dt_s", "state",
+        "matrix", "cholesky", "payload", "hp_shards", "hp_stage_appends",
+        "parent_tasks", "tasks", "original_tasks", "solver_stages", "stage_certificates"
+      ],
+      "properties": {
+        "operator_id": {"$ref": "#/$defs/sha"},
+        "family": {"enum": ["B06", "B07", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19"]},
+        "group": {"type": "string", "minLength": 1},
+        "split": {"const": "train"},
+        "clock_s": {"type": "integer", "minimum": 0, "exclusiveMaximum": 2240589600},
+        "dt_s": {"type": "integer", "minimum": 1},
+        "state": {"$ref": "#/$defs/sourcePin"},
+        "matrix": {
+          "allOf": [
+            {"$ref": "#/$defs/sourcePin"},
+            {"required": ["matrix_digest"], "properties": {"matrix_digest": {"$ref": "#/$defs/sha"}}}
+          ]
+        },
+        "cholesky": {"type": "object"},
+        "payload": {"$ref": "#/$defs/localPin"},
+        "hp_shards": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/localPin"}},
+        "hp_stage_appends": {"type": "array", "items": {"$ref": "#/$defs/localPin"}},
+        "parent_tasks": {"type": "integer", "minimum": 1},
+        "tasks": {"type": "integer", "minimum": 1},
+        "original_tasks": {"const": 0},
+        "solver_stages": {"const": ["protected", "global", "local", 0, 4, 12, 24, 48]},
+        "stage_certificates": {
+          "type": "object",
+          "required": ["qualified", "rejected", "aliases"],
+          "properties": {
+            "qualified": {"type": "integer", "minimum": 0},
+            "rejected": {"type": "integer", "minimum": 0},
+            "aliases": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    }
+  }
+}

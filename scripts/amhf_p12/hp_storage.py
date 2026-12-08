@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
+import csv
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -234,6 +235,34 @@ def _operator_id(row):
                row["matrix"]["matrix_digest"])
 
 
+def _arithmetic_flags(reference):
+    if reference is None:
+        return {}
+    result = {}
+    with bank.checked(reference).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            if row["compensated_below_threshold"] == "True":
+                continue
+            original = float(row["original_fp64_relative"])
+            compensated = float(row["compensated_full_relative"])
+            index = int(row["v3_parent_index"])
+            key = row["family"], int(row["dt_s"]), row["operator_digest"], index
+            if (row["compensated_below_threshold"] != "False" or row["original_fp64_pass"] != "True"
+                    or row["formal_teacher_status"] != "STRICT_TEACHER"
+                    or not _digest(key[2]) or index < 0 or not 0 <= original < STRICT_LIMIT
+                    or not np.isfinite(compensated) or compensated < STRICT_LIMIT or key in result):
+                raise ValueError("Arithmetic holdback does not contain a unique verified FP64 diagnostic key")
+            result[key] = dict(original_fp64_relative=original, compensated_full_relative=compensated)
+    return result
+
+
+def _arithmetic_match(operator, parent, flags):
+    if not parent.get("recovery_receipt") or parent.get("arithmetic_robustness") != "DIAGNOSTIC_PENDING":
+        return None
+    key = operator["family"], operator["dt_s"], operator["matrix"]["matrix_digest"], parent.get("archive_parent_index")
+    return flags.get(key)
+
+
 def _stage_certificate(matrix, b, dstar, iterate):
     residual, target = bank.residual_pair(matrix, b, dstar, iterate)
     bnorm = float(np.linalg.norm(b))
@@ -341,6 +370,7 @@ class HPBankWriter:
                 raise ValueError("HP operator resume changed its pinned source bank")
             return previous
         op = _operator_id(source_row)
+        prior_shards = set(self.root.glob(f"HP_SHARD-{op}-*.json"))
         matrix = sparse.load_npz(bank.checked(source_row["matrix"])).tocsr()
         if bank.native_operator_digest(matrix) != source_row["matrix"]["matrix_digest"]:
             raise ValueError("Original HP operator digest changed")
@@ -503,6 +533,8 @@ class HPBankWriter:
                 flush()
         if pending:
             flush()
+        if not prior_shards <= {self.root / reference["name"] for reference in pieces}:
+            raise ValueError("Resumed HP parent stream ended before an existing checkpoint")
 
         bound = dict(source_row)
         for key in ("array_shards", "teacher_summary", "evidence", "predictor_state_sha256", "tasks"):
@@ -531,6 +563,7 @@ class HPBankWriter:
             for reference in result["references"]:
                 _read_bound(self.root, reference)
             return result
+        prior_shards = set(self.root.glob(f"HP_STAGE_SHARD-{op}-{append_id}-*.json"))
         data = HPFamilyData(self.root, self._bound_row(receipt))
         row = receipt["row"]
         matrix = sparse.load_npz(bank.checked(row["matrix"])).tocsr()
@@ -570,6 +603,8 @@ class HPBankWriter:
                     flush()
         if pending:
             flush()
+        if not prior_shards <= {self.root / reference["name"] for reference in pieces}:
+            raise ValueError("Resumed HP stage stream ended before an existing checkpoint")
         result = dict(operator_id=op, append_id=append_id, references=pieces)
         _json(self.root, "append", result, name=append_receipt)
         return result
@@ -614,7 +649,7 @@ class HPBankWriter:
         _link_ref(source, self.root, receipt_ref)
         return receipt
 
-    def _bound_row(self, receipt, layers=None):
+    def _bound_row(self, receipt, layers=None, arithmetic_flags=None):
         op = receipt["operator_id"]
         stage_refs = []
         for path in sorted(self.root.glob(f"HP_APPEND-{op}-*.json")):
@@ -625,6 +660,15 @@ class HPBankWriter:
         row = dict(receipt["row"], hp_stage_appends=stage_refs)
         if layers is not None:
             row["hp_layers"] = list(layers)
+        if arithmetic_flags:
+            holdback = []
+            for reference in row["hp_shards"]:
+                shard = _read_bound(self.root, reference)
+                holdback.extend(parent["parent_id"] for parent in shard["parents"]
+                                if "vector_row" in parent and _arithmetic_match(row, parent, arithmetic_flags))
+            if holdback:
+                row["excluded_parent_ids"] = sorted(holdback)
+        if layers is not None or "excluded_parent_ids" in row:
             row["source_parent_tasks"] = row.pop("parent_tasks")
         dataset = HPFamilyData(self.root, row)
         row.update(tasks=len(dataset.recipes), parent_tasks=len(dataset.parents),
@@ -634,10 +678,12 @@ class HPBankWriter:
                    direction_effective_rank_sketch=receipt["rank_sketch_96"])
         return row
 
-    def _manifest(self, layers=None):
+    def _manifest(self, layers=None, arithmetic_diagnostics=None):
         source = bank.pin(self.source)
+        arithmetic_flags = _arithmetic_flags(arithmetic_diagnostics)
         commits = [bank.read(path) for path in sorted(self.root.glob("HP_OPERATOR-*.json"))]
-        rows = [self._bound_row(receipt, layers) for receipt in commits]
+        rows = [self._bound_row(receipt, layers, arithmetic_flags) for receipt in commits]
+        held_back = sum(len(row.get("excluded_parent_ids", ())) for row in rows)
         operator_receipts = [{"name": path.name, "sha256": bank.sha(path)}
                              for path in sorted(self.root.glob("HP_OPERATOR-*.json"))]
         rows = [row for row in rows if row["parent_tasks"]]
@@ -650,17 +696,21 @@ class HPBankWriter:
                         parent_tasks=sum(row["parent_tasks"] for row in rows),
                         split_manifest=dict(train=[row["operator_id"] for row in rows],
                                             development=[], independent=[], protected=["B08", "B20", "B23"]))
-        manifest["diagnostic_index"] = self._diagnostics(commits)
+        manifest["diagnostic_index"] = self._diagnostics(commits, arithmetic_flags)
+        if arithmetic_diagnostics is not None:
+            manifest["arithmetic_holdback"] = dict(source=arithmetic_diagnostics, flagged_csv_rows=len(arithmetic_flags),
+                                                   excluded_strict_parents=held_back)
         bank.validate_split(manifest)
         return manifest
 
-    def _diagnostics(self, commits):
+    def _diagnostics(self, commits, arithmetic_flags):
         index = []
         for receipt in commits:
             for reference in receipt["row"]["hp_shards"]:
                 shard = _read_bound(self.root, reference)
                 for row in shard["parents"]:
-                    if "vector_row" in row:
+                    arithmetic = _arithmetic_match(receipt["row"], row, arithmetic_flags)
+                    if "vector_row" in row and arithmetic is None:
                         continue
                     entry = dict(candidate_id=row["candidate_id"], operator_id=receipt["operator_id"],
                                  source_shard=reference, admission=row["status"],
@@ -668,25 +718,29 @@ class HPBankWriter:
                                  supervised_target_available=False, eligible_for_training=False)
                     if "diagnostic_rhs_row" in row:
                         entry.update(rhs=shard["arrays"]["diagnostic_rhs"], rhs_row=row["diagnostic_rhs_row"])
+                    if arithmetic is not None:
+                        entry.update(arithmetic=arithmetic, reason="COMPENSATED_GE_STRICT_THRESHOLD")
+                        if "vector_row" in row:
+                            entry.update(parent_id=row["parent_id"], rhs=shard["arrays"]["rhs"], rhs_row=row["vector_row"])
                     index.append(entry)
         residual = [entry for entry in index if entry["admission"] == "RESIDUAL_ONLY"]
         return dict(exclusions=_json(self.root, "HP_EXCLUSIONS", index),
                     residual_only=_json(self.root, "HP_RESIDUAL_ONLY", residual))
 
-    def snapshot(self, *, layers=None):
+    def snapshot(self, *, layers=None, arithmetic_diagnostics=None):
         """Write an immutable manifest view without copying any parent/stage shards."""
         self._writeable()
         layers = tuple(layers) if layers is not None else None
         if layers is not None and (not layers or not set(layers) <= {"CORE", "EXTENDED", "HARD"}):
             raise ValueError("HP views must select supported supervised layers")
-        manifest = self._manifest(layers)
+        manifest = self._manifest(layers, arithmetic_diagnostics)
         if not manifest["parent_tasks"]:
             raise ValueError("HP snapshot contains no strict parent")
         return self.root / _json(self.root, "HP_SNAPSHOT", manifest)["name"]
 
-    def finish(self):
+    def finish(self, *, arithmetic_diagnostics=None):
         self._writeable()
-        manifest = self._manifest()
+        manifest = self._manifest(arithmetic_diagnostics=arithmetic_diagnostics)
         if not manifest["parent_tasks"]:
             raise ValueError("HP bank contains no strict parent")
         return self.root / _json(self.root, "bank", manifest, name="BANK.json")["name"]
@@ -710,6 +764,7 @@ class HPFamilyData:
         self.qualified = self.rejected = self.aliases = 0
         stages = defaultdict(list)
         undisplayed = set()
+        excluded = set(row.get("excluded_parent_ids", ()))
         for reference in (*row["hp_shards"], *row["hp_stage_appends"]):
             shard = _read_bound(self.root, reference)
             if shard["operator_id"] != row["operator_id"]:
@@ -725,7 +780,7 @@ class HPFamilyData:
                         or not 0 <= parent["clock_s"] < bank.CUTOFF
                         or parent_id in self.parent_by_id or parent_id in undisplayed):
                     raise ValueError("HP parent is duplicated or outside strict original provenance")
-                if "hp_layers" in row and parent.get("layer", "CORE") not in row["hp_layers"]:
+                if parent_id in excluded or "hp_layers" in row and parent.get("layer", "CORE") not in row["hp_layers"]:
                     undisplayed.add(parent_id)
                     continue
                 self.parent_by_id[parent_id] = len(self.parents)
