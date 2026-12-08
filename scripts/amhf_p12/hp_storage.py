@@ -98,7 +98,8 @@ def _link_ref(source, target, reference):
     original = _ref(source, reference)
     destination = target / reference["name"]
     if destination.exists():
-        _ref(target, reference)
+        if destination.resolve().parent != target.resolve() or not destination.samefile(original):
+            _ref(target, reference)
     else:
         os.link(original, destination)
 

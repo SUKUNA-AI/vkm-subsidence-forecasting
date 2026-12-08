@@ -318,6 +318,13 @@ def append_hard_stages(writer, snapshot, output):
         if report["source"] != identity:
             raise ValueError("HARD stage source snapshot differs from the append target")
         op = report["operator_id"]
+        append_id = f"frozen_{item['sha256'][:16]}"
+        prior = writer.root / f"HP_APPEND-{op}-{append_id}.json"
+        if not prior.exists():
+            coordinates = source[op]["matrix"]["shape"][0]
+            projected_bytes = 8 * coordinates * report["strict_model_recipes"]
+            if disk_usage(writer.root).free - projected_bytes < 16 * GIB:
+                raise OSError("Appending HARD iterates would consume the bank volume's storage reserve")
 
         def stage_rows():
             for piece in report["batches"]:
@@ -330,7 +337,7 @@ def append_hard_stages(writer, snapshot, output):
                             vectors[row["vector_row"]], dict(row["certificate"], layer="HARD"))
                 yield from grouped.items()
 
-        yield writer.append_stages(source[op], stage_rows(), append_id=f"frozen_{item['sha256'][:16]}")
+        yield writer.append_stages(source[op], stage_rows(), append_id=append_id)
 
 
 def main():
