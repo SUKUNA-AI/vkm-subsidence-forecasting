@@ -133,3 +133,41 @@ def test_local_goal_components_use_only_exact_vertical_trace():
         assert not row[27]
         assert 4 <= np.count_nonzero(row) < len(xyz)
         assert np.all(abs(row) <= abs(goal))
+
+
+def test_manufactured_goal_motion_obeys_physical_support_and_exact_action():
+    xyz = np.column_stack((np.arange(60, dtype=float), np.zeros((60, 2))))
+    diagonal = np.geomspace(.1, 200., xyz.size)
+    matrix = sparse.diags(diagonal, format="csr")
+    capability = classify(matrix)
+    signs = np.where(np.arange(xyz.size) % 2, -1., 1.)
+    signs[-1] = 0.  # This goal coordinate has no physical trace.
+    trace = sparse.diags(signs, format="csc")
+    kinematics = NativeKinematics.bind(trace, np.arange(xyz.size), diagonal, len(xyz))
+    goals = np.zeros((2, xyz.size))
+    goals[0, -1] = 1.
+    goals[1, 2::3] = np.sin(np.linspace(.1, 2. * np.pi - .1, len(xyz)))
+    sources = [dict(source_id=f"goal_{i}", observation_mapping=f"fixture_covector_{i}", unit="m") for i in range(2)]
+    allowed = np.ones_like(xyz, dtype=bool)
+    allowed[7, 2] = False
+    excluded = np.zeros(xyz.size, dtype=bool)
+    excluded[11] = True
+    rejections = []
+    probes = list(hp.goal_response_probes(matrix, goals, sources, kinematics, xyz, 42,
+        capability=capability, excluded_native_mask=excluded, work_mask=allowed,
+        physical_motion_l2_m=2e-5, rejections=rejections))
+    assert 4 <= len(probes) <= 7
+    assert rejections[0]["reason"] == "no_exact_physical_goal_support"
+    assert rejections[0]["goal_source"] == "goal_0"
+    for probe in probes:
+        assert probe.metadata["kind"] == "manufactured_goal_response"
+        assert probe.metadata["goal_response_unit"] == "m"
+        assert not probe.prescribed_motion[11]
+        assert not probe.prescribed_motion[-1]
+        np.testing.assert_array_equal(probe.rhs, matrix @ probe.prescribed_motion)
+        physical = (kinematics.lift @ probe.prescribed_motion).reshape(-1, 3)
+        assert not np.any(physical[~allowed])
+        assert not np.any(physical[:, :2])
+        assert np.linalg.norm(physical) == pytest.approx(2e-5)
+        assert probe.metadata["goal_response"] == pytest.approx(goals[1] @ probe.prescribed_motion)
+        assert probe.metadata["goal_response"] <= probe.metadata["maximum_response_at_l2_budget"] * (1 + 1e-14)
