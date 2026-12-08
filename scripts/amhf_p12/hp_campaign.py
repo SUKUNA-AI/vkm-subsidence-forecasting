@@ -293,12 +293,13 @@ def archive_worker(baseline, output, worker_binding, archive):
         return writer.finish()
 
 
-def assemble_r1(baseline, output, worker_outputs, *, archive=None, finish=False):
+def assemble_r1(baseline, output, worker_outputs, *, archive=None, arithmetic=None, finish=False):
     """Publish immutable views over operator shards and extend them with admitted archive states."""
     from scripts.amhf_p12.hp_storage import HPBankWriter
 
     baseline, output = baseline.resolve(), output.resolve()
     configuration = bank.read(worker_outputs[0] / "HP_BINDING.json")["configuration"]
+    arithmetic_ref = bank.pin(arithmetic) if arithmetic is not None else None
     allowed = {_operator_key(row): row for row in bank.read(baseline)["families"] if row["split"] == "train"}
     if archive is not None:
         for row in bank.read(archive)["families"]:
@@ -316,13 +317,13 @@ def assemble_r1(baseline, output, worker_outputs, *, archive=None, finish=False)
                     raise ValueError("The R1 workers contain overlapping or unauthorized operator scopes")
                 writer.import_operator(directory, allowed[key])
                 imported.add(key)
-        core = writer.snapshot(layers=("CORE",))
+        core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"core": str(core), "operators": len(imported)}), flush=True)
         if archive is not None:
             _append_archive(writer, archive, configuration)
-        extended = writer.snapshot(layers=("CORE", "EXTENDED"))
+        extended = writer.snapshot(layers=("CORE", "EXTENDED"), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"extended": str(extended), "operators": len(imported)}), flush=True)
-        return (core, extended, writer.finish() if finish else None)
+        return (core, extended, writer.finish(arithmetic_diagnostics=arithmetic_ref) if finish else None)
 
 
 def build_r1(baseline, output, *, admission, readback, recovery=None, operators=None, variants=24,

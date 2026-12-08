@@ -396,6 +396,7 @@ if __name__ == "__main__":
     cli.add_argument("--merge-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
     cli.add_argument("--archive-bank", type=Path)
     cli.add_argument("--archive-worker", type=Path, metavar="BOUND_WORKER_DIRECTORY")
+    cli.add_argument("--arithmetic-diagnostics", type=Path)
     cli.add_argument("--finish", action="store_true", help="Finalize the assembled bank after all appends.")
     args = cli.parse_args()
     if args.archive_worker:
@@ -407,7 +408,8 @@ if __name__ == "__main__":
     elif args.merge_worker:
         from scripts.amhf_p12.hp_campaign import assemble_r1
 
-        assemble_r1(args.baseline, args.output, args.merge_worker, archive=args.archive_bank, finish=args.finish)
+        assemble_r1(args.baseline, args.output, args.merge_worker, archive=args.archive_bank,
+                    arithmetic=args.arithmetic_diagnostics, finish=args.finish)
     elif args.r1:
         if args.typed or args.skip_early or args.admission is None or args.readback is None:
             cli.error("--r1 requires --admission and --readback and selects exact TRAIN operators")
