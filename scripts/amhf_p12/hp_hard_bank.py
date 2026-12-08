@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict, deque
 import os
+import re
 from pathlib import Path
 from shutil import disk_usage
 import sys
@@ -16,6 +17,7 @@ import torch
 
 from scripts.amhf_p12 import native_bank as bank
 from scripts.amhf_p12.hp_residuals import iter_guarded_rollout, load_frozen_model
+from scripts.amhf_p12.hp_storage import _vector_sha
 from scripts.amhf_p12.sparse_train import NATIVE_CURRICULUM, NativeSparseBatch, ResidentCache
 from vkm_world.representations.world0.correction_contract import _relative
 
@@ -24,14 +26,15 @@ COLLINEAR = 1. - 1e-8
 GIB = 1024**3
 
 
-def _selected_parents(family, seed, cap):
+def _selected_parents(family, seed, cap, *, layers=("CORE",), excluded=frozenset()):
     """Cover available origins round-robin with a stable random order inside each origin."""
     strata = defaultdict(list)
     for index in range(family.record["parent_tasks"]):
         metadata = family.sample_metadata(index)
-        if metadata["split"] != "train" or metadata["layer"] != "CORE":
-            raise ValueError("Frozen mining requires an explicit CORE train-only snapshot")
-        strata[metadata["origin"]].append(index)
+        if metadata["split"] != "train" or metadata["layer"] not in layers:
+            raise ValueError("Frozen mining requires explicit TRAIN parents in the selected source layers")
+        if metadata.get("parent_id") not in excluded:
+            strata[metadata["origin"]].append(index)
     rng = np.random.default_rng(seed)
     ready = deque(deque(rng.permutation(strata[key]).tolist()) for key in sorted(strata))
     proposed = []
@@ -140,7 +143,9 @@ def _batch_items(family, batch, frozen, selected, raw_parent, pcg_recipes):
             paired = _cosines(scaled, references[item.parent_index])
             learned = _cosines(scaled, observed[item.parent_index])
             row.update(pcg_absolute_cosine=paired, learned_absolute_cosine=learned)
-            if max((*paired.values(), *learned.values()), default=0.) >= COLLINEAR:
+            if (metadata["parent_id"], _vector_sha(item.iterate)) in family.hp_data.stage_directions:
+                row.update(loader_eligible=False, selection_reason="EXACT_ALIAS_OF_BOUND_STAGE")
+            elif max((*paired.values(), *learned.values()), default=0.) >= COLLINEAR:
                 row.update(loader_eligible=False, selection_reason="COLLINEAR_AT_FIXED_PARENT_CONTEXT")
             else:
                 observed[item.parent_index].append((item.step, scaled))
@@ -156,15 +161,27 @@ def run_hard(args):
     args.output.mkdir(parents=True, exist_ok=args.resume)
     values = {name: bank.pin(getattr(args, name)) for name in ("bank", "plan", "checkpoint")}
     source = bank.read(args.bank)
-    if (source.get("schema") != bank.HP_SCHEMA or not source["families"]
-            or any(row.get("hp_layers") != ["CORE"] for row in source["families"])):
-        raise ValueError("The HARD program requires an immutable CORE-only R1 snapshot")
+    layers = tuple(args.source_layer or ("CORE",))
+    if (len(set(layers)) != len(layers) or not set(layers) <= {"CORE", "EXTENDED"}
+            or source.get("schema") != bank.HP_SCHEMA or not source["families"]
+            or set(source.get("selected_layers") or ()) != set(layers)
+            or any(set(row.get("hp_layers") or ()) != set(layers) for row in source["families"])):
+        raise ValueError("The HARD program requires exactly the requested immutable CORE or EXTENDED source layers")
+    excluded = frozenset()
+    if args.exclude_parent_json is not None:
+        exclusion = bank.read(args.exclude_parent_json)
+        if (type(exclusion) is not list or any(type(value) is not str or re.fullmatch(r"[a-f0-9]{64}", value) is None
+                                               for value in exclusion) or len(exclusion) != len(set(exclusion))):
+            raise ValueError("The HARD exclusion requires distinct lowercase stable parent IDs")
+        values["excluded_parent_ids"] = bank.pin(args.exclude_parent_json)
+        excluded = frozenset(exclusion)
     if args.device == "cuda":
         if args.native_library is None or bank.sha(args.native_library) != args.native_library_sha256:
             raise ValueError("The exact qualified native library is required for an admitted CUDA HARD program")
         values["native_library"] = bank.pin(args.native_library)
     bind = dict(inputs=values, program=bank.pin(__file__), seed=args.seed, parent_cap=args.parents_per_operator,
                 max_output_bytes=args.output_gib * GIB, operators=args.operator, device=args.device,
+                source_layers=list(layers), excluded_parents=len(excluded),
                 raw_probe_per_operator=args.raw_probe, checkpoint_rule="explicit immutable shard then receipt",
                 stop_rule="lease stop, output cap/reserve, qualification failure", optimizer_updates=0,
                 authority="frozen guarded inference on strict CORE TRAIN parents")
@@ -227,7 +244,8 @@ def run_hard(args):
             parent_count += saved["parents"]
             stage_count += saved["strict_model_recipes"]
             continue
-        selected = _selected_parents(family, args.seed ^ int(op[:12], 16), args.parents_per_operator)
+        selected = _selected_parents(family, args.seed ^ int(op[:12], 16), args.parents_per_operator,
+                                     layers=layers, excluded=excluded)
         batch = NativeSparseBatch(
             family, frozen.model, device, plan, cache, partition_size=frozen.run_config["partition_size"],
             goal_floor_m=1e-4, native_curriculum=NATIVE_CURRICULUM, execution_policy=execution)
@@ -325,6 +343,8 @@ def main():
     parser.add_argument("--output-gib", type=int, default=12, choices=range(1, 25))
     parser.add_argument("--seed", type=int, default=510015)
     parser.add_argument("--operator", action="append", metavar="FAMILY:DT")
+    parser.add_argument("--source-layer", action="append", choices=("CORE", "EXTENDED"))
+    parser.add_argument("--exclude-parent-json", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--native-library-sha256")
