@@ -23,14 +23,21 @@ from vkm_world.representations.world0.solver_capability import CholeskyBinding, 
 SCHEMA = "vkm.amhf.p12.full-native-bank/1"
 STREAMING_SCHEMA = "vkm.amhf.p12.full-native-bank/2"
 TYPED_SCHEMA = "vkm.amhf.p12.full-native-bank/3"
+HP_SCHEMA = "vkm.amhf.p12.full-native-bank/4"
 CUTOFF = 2240589600
 FAMILY_GROUP = {
+    "B05": "B06_B07_RETAINED", "B09": "B09_B10_B11_RETAINED", "B10": "B09_B10_B11_RETAINED",
+    "B11": "B09_B10_B11_RETAINED",
     "B06": "B06_B07_RETAINED", "B07": "B06_B07_RETAINED", "B08": "B08_RETAINED",
+    "B12": "B12_RETAINED", "B13": "B13_B14_RETAINED", "B14": "B13_B14_RETAINED",
+    "B15": "B16_B17_RETAINED",
     "B16": "B16_B17_RETAINED", "B17": "B16_B17_RETAINED",
     "B18": "B18_B19_COMMON", "B19": "B18_B19_COMMON", "B20": "B20_RETAINED",
 }
 FAMILY_SPLIT = {
-    "B06": "train", "B07": "train", "B08": "dev", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
+    "B05": "train", "B09": "train", "B10": "train", "B11": "train",
+    "B06": "train", "B07": "train", "B08": "dev", "B12": "train", "B13": "train", "B14": "train",
+    "B15": "train", "B16": "train", "B17": "train", "B18": "train", "B19": "train",
     "B20": "independent",
 }
 STREAMED_ARRAYS = ("additional_rhs", "additional_solution", "predictor_u", "predictor_q")
@@ -183,6 +190,7 @@ class NativeFamily:
     additional_solution: np.ndarray | None = None
     predictor_u: np.ndarray | None = None
     predictor_q: np.ndarray | None = None
+    hp_data: object = None
 
     @property
     def task_count(self):
@@ -193,6 +201,8 @@ class NativeFamily:
         return self.record["dt_s"]
 
     def sample_parent_index(self, index):
+        if self.hp_data is not None:
+            return self.hp_data.recipe(index)[0]
         if not 0 <= index < self.task_count:
             raise IndexError("RHS index outside the bound native family")
         parents = self.record.get("parent_tasks", self.task_count)
@@ -200,12 +210,16 @@ class NativeFamily:
 
     def sample_solver_stage(self, index):
         """A child shares the parent's teacher and states. Runtime builds its residual from d_k."""
+        if self.hp_data is not None:
+            return self.hp_data.metadata(index)["stage"]
         self.sample_parent_index(index)
         parents = self.record.get("parent_tasks", self.task_count)
         return None if index < parents else SOLVER_STAGES[(index - parents) % len(SOLVER_STAGES)]
 
     def sample(self, index):
         index = self.sample_parent_index(index)
+        if self.hp_data is not None:
+            return self.hp_data.sample_parent(index)
         additional = index - self.record.get("original_tasks", self.record.get("parent_tasks", self.task_count))
         if additional >= 0:
             return self.additional_rhs[additional].copy(), self.additional_solution[additional].copy()
@@ -227,12 +241,18 @@ class NativeFamily:
 
     def sample_state(self, index):
         index = self.sample_parent_index(index)
+        if self.hp_data is not None:
+            state = self.hp_data.sample_state(index)
+            return (self.U, self.Q) if state is None else state
         extra = index - self.record.get("original_tasks", self.task_count)
         if self.predictor_u is not None and 0 <= extra < len(self.predictor_u):
             return self.predictor_u[extra], self.predictor_q[extra]
         return self.U, self.Q
 
     def sample_class(self, index):
+        if self.hp_data is not None:
+            row = self.hp_data.metadata(index)
+            return row["origin"] if row["stage"] is None else "derived_residual"
         stage = self.sample_solver_stage(index)
         if stage is not None:
             return "derived_residual"
@@ -244,10 +264,21 @@ class NativeFamily:
             return "spectral_motion"
         return "accepted_predictor" if extra < len(self.predictor_u) else "prescribed_force"
 
+    def sample_metadata(self, index):
+        return None if self.hp_data is None else self.hp_data.metadata(index)
+
+    def sample_cached_iterate(self, index):
+        return None if self.hp_data is None else self.hp_data.stage_iterate(index)
+
+    def supervised_indices(self):
+        """Roots in HP manifests bind physical parents for derivation and inspection."""
+        first = 0 if self.hp_data is None else self.record["parent_tasks"]
+        return range(first, self.task_count)
+
 
 def validate_split(doc):
     schema = doc.get("schema")
-    if schema not in (SCHEMA, STREAMING_SCHEMA, TYPED_SCHEMA):
+    if schema not in (SCHEMA, STREAMING_SCHEMA, TYPED_SCHEMA, HP_SCHEMA):
         raise ValueError("Use a registered P12 pre-origin split")
     seen = set()
     provenance_split = {}
@@ -255,9 +286,17 @@ def validate_split(doc):
         family = row["family"]
         split = row["split"]
         variant = (family, row["dt_s"]) if schema != SCHEMA and split == "train" else family
+        if schema == HP_SCHEMA:
+            variant = row["operator_id"]
+            if split != "train" or type(row["tasks"]) is not int or type(row["parent_tasks"]) is not int:
+                raise ValueError("An HP manifest exposes only its supervised TRAIN index")
+            if (not 0 < row["parent_tasks"] <= row["tasks"] or row["original_tasks"] != 0
+                    or tuple(row["solver_stages"]) != SOLVER_STAGES or row["dt_s"] <= 0):
+                raise ValueError("HP derivative recipes do not close on their parent scope")
         if (variant in seen or FAMILY_SPLIT.get(family) != split or row["clock_s"] >= CUTOFF
                 or FAMILY_GROUP.get(family) != row["group"]
-                or schema != TYPED_SCHEMA and family in {"B06", "B07"}
+                or schema not in (TYPED_SCHEMA, HP_SCHEMA) and family in {
+                    "B05", "B06", "B07", "B09", "B10", "B11", "B12", "B13", "B14", "B15"}
                 or schema == SCHEMA and family in {"B16", "B17"}):
             raise ValueError("A source family crosses a physical split or origin")
         seen.add(variant)
@@ -301,17 +340,26 @@ def _read_streaming_arrays(path, row):
     return arrays
 
 
-def load_family(path, split):
+def load_family(path, split, *, operator_keys=None):
     path = Path(path).resolve()
     doc = read(path)
     if split not in ("train", "dev", "independent"):
         raise ValueError("Use a registered P12 pre-origin split")
     validate_split(doc)
+    selected = None if operator_keys is None else set(operator_keys)
     for row in doc["families"]:
         if row["split"] != split:
             continue
+        if selected is not None and (row["family"], row["dt_s"]) not in selected:
+            continue
         pin_path = path.parent / row["payload"]["name"]
-        if sha(pin_path) != row["payload"]["sha256"]:
+        hp = None
+        if doc["schema"] == HP_SCHEMA:
+            from scripts.amhf_p12.hp_storage import HPFamilyData, _ref
+
+            pin_path = _ref(path.parent, row["payload"])
+            hp = HPFamilyData(path.parent, row)
+        elif sha(pin_path) != row["payload"]["sha256"]:
             raise ValueError("Native task payload was modified")
         matrix = sparse.load_npz(checked(row["matrix"])).tocsr()
         if native_operator_digest(matrix) != row["matrix"]["matrix_digest"]:
@@ -336,7 +384,7 @@ def load_family(path, split):
         parents = row.get("parent_tasks", row["tasks"])
         original_tasks = row.get("original_tasks", parents)
         new_tasks = parents - original_tasks
-        if new_tasks and (
+        if hp is None and new_tasks and (
             split != "train"
             or arrays["additional_rhs"].shape != (new_tasks, matrix.shape[0])
             or arrays["additional_solution"].shape != arrays["additional_rhs"].shape
@@ -349,7 +397,7 @@ def load_family(path, split):
                            arrays["goals"], sparse.csr_matrix(arrays["protected"]), arrays["rhs"],
                            arrays["reference"], 1. / np.sqrt(matrix.diagonal()), capability, context,
                            arrays.get("additional_rhs"), arrays.get("additional_solution"),
-                           arrays.get("predictor_u"), arrays.get("predictor_q"))
+                           arrays.get("predictor_u"), arrays.get("predictor_q"), hp)
 
 
 def admitted_interval(source):

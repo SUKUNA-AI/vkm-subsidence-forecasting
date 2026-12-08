@@ -688,10 +688,12 @@ class NativeSparseBatch:
             rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
         arrays = (rhs, teacher)
         if self.native_curriculum:
-            _, _, curriculum = self._host_workset()
-            seed, pcg = curriculum
-            baselines = [self._trial_state(load, index, epoch, seed, pcg)
-                         for index, load in zip(selected, rhs, strict=True)]
+            cached = getattr(self.family, "sample_cached_iterate", None) if epoch is not None else None
+            baselines = [cached(index) for index in selected] if cached else [None] * len(selected)
+            if any(baseline is None for baseline in baselines):
+                _, _, (seed, pcg) = self._host_workset()
+                baselines = [self._trial_state(load, index, epoch, seed, pcg) if base is None else base
+                             for base, index, load in zip(baselines, selected, rhs, strict=True)]
             arrays += (np.stack(baselines),)
         return arrays
 

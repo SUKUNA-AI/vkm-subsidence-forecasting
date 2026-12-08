@@ -380,10 +380,70 @@ if __name__ == "__main__":
     cli.add_argument("baseline", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--typed", action="store_true", help="Build V3 signed physical rows and derivative recipes.")
+    cli.add_argument("--r1", action="store_true", help="Build signed R1 streaming shards with strict FP64 admission.")
     cli.add_argument("--force-variants", type=int, default=16)
     cli.add_argument("--skip-early", action="store_true", help="Run V3 for B16–B19 when qualifying this subset.")
+    cli.add_argument("--admission", type=Path)
+    cli.add_argument("--readback", type=Path)
+    cli.add_argument("--recovery", type=Path)
+    cli.add_argument("--operator", action="append", metavar="FAMILY:DT")
+    cli.add_argument("--rhs-batch", type=int, default=8)
+    cli.add_argument("--seed", type=int, default=28160)
+    cli.add_argument("--stage-plan", type=Path)
+    cli.add_argument("--stage-checkpoint", type=Path)
+    cli.add_argument("--stage-stride", type=int, default=1)
+    cli.add_argument("--goal-origin", type=Path)
+    cli.add_argument("--merge-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
+    cli.add_argument("--merge-stage-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
+    cli.add_argument("--archive-bank", type=Path, action="append")
+    cli.add_argument("--archive-worker", type=Path, metavar="BOUND_WORKER_DIRECTORY")
+    cli.add_argument("--classical-worker", type=Path, metavar="BOUND_R1_SNAPSHOT")
+    cli.add_argument("--classical-metadata-only", action="store_true", help="Qualify stages without writing new iterate vectors.")
+    cli.add_argument("--archive-variants", type=int, default=0, choices=range(65), metavar="0..64")
+    cli.add_argument("--arithmetic-diagnostics", type=Path)
+    cli.add_argument("--complete-classical", choices=("protected", "all"))
+    cli.add_argument("--live-workers", action="store_true", help="Use only operator receipts already committed by workers.")
+    cli.add_argument("--hard-job", type=Path, action="append", nargs=2, metavar=("CORE_SNAPSHOT", "HARD_DIRECTORY"))
+    cli.add_argument("--finish", action="store_true", help="Finalize the assembled bank after all appends.")
     args = cli.parse_args()
-    if args.force_variants < 4:
-        cli.error("--force-variants must be at least 4")
-    expand(args.baseline, args.output, typed=args.typed, force_variants=args.force_variants,
-           early=not args.skip_early)
+    operators = []
+    for value in args.operator or ():
+        family, separator, dt = value.partition(":")
+        if not separator or not dt.isdecimal():
+            cli.error("--operator requires FAMILY:DT with Δt in seconds")
+        operators.append((family, int(dt)))
+    if args.classical_worker:
+        if args.complete_classical is None or args.merge_worker or args.archive_worker:
+            cli.error("--classical-worker takes a pinned R1 view and --complete-classical")
+        from scripts.amhf_p12.hp_campaign import classical_worker
+
+        classical_worker(args.baseline, args.output, args.classical_worker, complete=args.complete_classical,
+                         operators=operators or None, cache_pcg48=not args.classical_metadata_only)
+    elif args.archive_worker:
+        if len(args.archive_bank or ()) != 1 or args.merge_worker:
+            cli.error("--archive-worker requires an archive source bank and an existing campaign binding")
+        from scripts.amhf_p12.hp_campaign import archive_worker
+
+        archive_worker(args.baseline, args.output, args.archive_worker, args.archive_bank[0],
+                       expansion=args.archive_variants, operators=operators or None)
+    elif args.merge_worker:
+        from scripts.amhf_p12.hp_campaign import assemble_r1
+
+        assemble_r1(args.baseline, args.output, args.merge_worker, archives=args.archive_bank or (),
+                    arithmetic=args.arithmetic_diagnostics, classical=args.complete_classical, finish=args.finish,
+                    live_workers=args.live_workers, hard_jobs=args.hard_job or (),
+                    stage_workers=args.merge_stage_worker or ())
+    elif args.r1:
+        if args.typed or args.skip_early or args.admission is None or args.readback is None:
+            cli.error("--r1 requires --admission and --readback and selects exact TRAIN operators")
+        from scripts.amhf_p12.hp_campaign import build_r1
+
+        build_r1(args.baseline, args.output, admission=args.admission, readback=args.readback,
+                 recovery=args.recovery, operators=operators or None, variants=args.force_variants,
+                 batch_size=args.rhs_batch, seed=args.seed, stage_plan=args.stage_plan,
+                 stage_checkpoint=args.stage_checkpoint, stage_stride=args.stage_stride, goal_origin=args.goal_origin)
+    else:
+        if args.force_variants < 4:
+            cli.error("--force-variants must be at least 4")
+        expand(args.baseline, args.output, typed=args.typed, force_variants=args.force_variants,
+               early=not args.skip_early)
