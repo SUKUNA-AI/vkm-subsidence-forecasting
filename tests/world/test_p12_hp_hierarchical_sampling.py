@@ -137,3 +137,48 @@ def test_parent_and_stage_coverages_remain_distinct_across_windows():
     assert finished["parents_seen"] == 2
     assert finished["recipe_coverage"] == finished["effective_epoch"] == 1
     assert len(positions(first + rest)) == 8
+
+
+class HPView:
+    hp_data = object()
+
+    def __init__(self, layers):
+        self.rows = [row for row in (("CORE", None, True), ("EXTENDED", None, True),
+                                    ("CORE", 0, True), ("EXTENDED", "model_1", True))
+                     if row[0] in layers]
+        self.task_count = len(self.rows)
+
+    def sample_metadata(self, index):
+        layer, stage, qualified = self.rows[index]
+        return dict(lineage="lineage", operator_sha256="operator", dt_s=2, carrier="B06", split="train",
+                    origin="force", complexity="low", direction="x", stage=stage, layer=layer,
+                    parent_id=layer, stage_id=f"{layer}-{stage}" if stage is not None else None,
+                    stage_certificate={"resolved": qualified} if stage is not None else None)
+
+
+@pytest.mark.parametrize(("layers", "expected"), [
+    ({"CORE", "EXTENDED"}, [2, 3]),
+    ({"CORE"}, [1]),
+    ({"EXTENDED"}, [1]),
+])
+def test_hp_sampler_infers_original_stage_indices_in_each_view(layers, expected):
+    view = HPView(layers)
+    labels, groups = hierarchical_inputs(iter([view]))
+    schedule, state = hierarchical_epoch(labels, 3, 0, 2, 1, operator_groups=groups)
+    assert sorted(index for _, index in positions(schedule)) == expected
+    assert state["base_population"] == state["parent_population"] == len(layers)
+    assert all(view.sample_metadata(index)["stage"] is not None for index in expected)
+    explicit, _ = hierarchical_inputs([view], [expected])
+    assert explicit == labels
+    with pytest.raises(ValueError, match="HP parent root"):
+        hierarchical_inputs([view], [[0]])
+    with pytest.raises(ValueError, match="bound native recipe indices"):
+        hierarchical_epoch(labels, 3, 0, 2, 1, operator_groups=groups,
+                           eligible_indices=[list(range(len(expected)))])
+
+
+def test_hp_sampler_rejects_uncertified_stage_instead_of_using_it_as_a_label():
+    view = HPView({"CORE"})
+    view.rows[1] = ("CORE", "protected", False)
+    with pytest.raises(ValueError, match="explicit qualified stage"):
+        hierarchical_inputs([view])
