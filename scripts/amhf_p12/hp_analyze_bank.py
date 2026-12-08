@@ -21,6 +21,19 @@ STRICT_LIMIT = 1e-10
 PROTECTED = {"B08", "B20", "B23"}
 STAGES = ("protected", "global", "local", "0", "4", "12", "24", "48",
           "model_1", "model_2", "model_4", "model_8")
+ORIGIN_LABELS = {
+    "accepted_predictor": "Причинный предиктор",
+    "distributed": "Распределённые",
+    "local_dipole": "Локальные и дипольные",
+    "interface": "Интерфейсные",
+    "manufactured": "С заданным перемещением",
+    "spectral": "Спектральные",
+    "krylov_spectral": "Спектральные Крылова",
+    "goal": "Чувствительные к цели",
+}
+STAGE_LABELS = {"protected": "Защ.", "global": "Глоб.", "local": "Лок.",
+                **{str(n): f"PCG{n}" for n in (0, 4, 12, 24, 48)},
+                **{f"model_{n}": f"AMHF {n}" for n in (1, 2, 4, 8)}}
 RHS_BINS = (0., .1, 1., 10., 100., 1e3, 1e4, 1e5, 1e6, math.inf)
 NUMERICAL_KEYS = (
     "original_absolute_residual", "original_relative_residual", "scaled_relative_residual",
@@ -84,13 +97,17 @@ def stats(values, population):
     return dict(result, **dict(zip(("min", "p05", "median", "p95", "p99", "max"), quantiles, strict=True)))
 
 
-def effective_rank(sketches):
+def sketch_gram(sketches):
     values = np.asarray(sketches, dtype=np.float64)
     if not values.size:
-        return None
+        return np.zeros((96, 96), dtype=np.float64)
     if values.ndim != 2 or values.shape[1] != 96 or not np.isfinite(values).all():
         raise ValueError("Invalid signed 96-component direction sketch")
-    spectrum = np.maximum(np.linalg.eigvalsh(values.T @ values), 0.)
+    return values.T @ values
+
+
+def effective_rank(gram):
+    spectrum = np.maximum(np.linalg.eigvalsh(gram), 0.)
     power = float(spectrum @ spectrum)
     return float(spectrum.sum() ** 2 / power) if power else None
 
@@ -128,6 +145,8 @@ class Population:
         self.directions, self.complexity, self.duplicates, self.layers = Counter(), Counter(), Counter(), Counter()
         self.spectral = Counter()
         self.numerical, self.spatial, self.refinement_stops = defaultdict(list), defaultdict(list), Counter()
+        self.offered_numerical = defaultdict(lambda: defaultdict(list))
+        self.refinement_transitions = Counter()
         self.bins = defaultdict(Counter)
         self.new_origins = Counter()
         self.admitted_generation = defaultdict(Counter)
@@ -139,6 +158,10 @@ class Population:
         op = row["operator_sha256"]
         status = row["status"]
         cert = row["certificate"]
+        numerical = dict(cert)
+        numerical.update({f"{key}_residual": value
+                          for key, value in row.get("readback", {}).items() if key.startswith("original_")})
+        numerical = {name: finite(numerical.get(name)) for name in NUMERICAL_KEYS}
         operator = self.by_operator[op]
         provenance = self.by_origin[origin]
         if offered:
@@ -149,6 +172,14 @@ class Population:
                 counts.update(offered=1, strict=int(strict))
             if cert.get("stop_reason"):
                 self.refinement_stops[cert["stop_reason"]] += 1
+            for name, value in numerical.items():
+                if value is not None:
+                    self.offered_numerical[status][name].append(value)
+            initial, final = numerical["initial_original_relative_residual"], numerical["original_relative_residual"]
+            if initial is not None and final is not None:
+                self.refinement_transitions["initial_and_final_measured"] += 1
+                self.refinement_transitions["relative_decreased"] += final < initial
+                self.refinement_transitions["crossed_strict_original_threshold"] += final < STRICT_LIMIT <= initial
         norm = finite(row.get("readback", {}).get("rhs_norm", cert.get("rhs_norm")))
         if offered and norm is not None and norm >= 0.:
             for left, right in zip(RHS_BINS[:-1], RHS_BINS[1:], strict=True):
@@ -181,11 +212,7 @@ class Population:
             value = finite(row.get(name))
             if value is not None:
                 self.spatial[name].append(value)
-        numerical = dict(cert)
-        numerical.update({f"{key}_residual": value
-                          for key, value in row.get("readback", {}).items() if key.startswith("original_")})
-        for name in NUMERICAL_KEYS:
-            value = finite(numerical.get(name))
+        for name, value in numerical.items():
             if value is not None:
                 self.numerical[name].append(value)
 
@@ -196,8 +223,11 @@ class Population:
         self.observed_stages[stage] += 1
         self.qualified_stages[stage] += qualified
         metrics = {
+            "closure_absolute": certificate.get("original_closure_absolute"),
             "closure_stage_relative": certificate.get("original_closure_stage_relative"),
             "closure_parent_relative": certificate.get("original_closure_parent_relative"),
+            "stage_rhs_norm": certificate.get("stage_rhs_norm"),
+            "correction_norm": certificate.get("correction_norm"),
             "stage_over_parent_rhs": certificate.get("stage_over_parent_rhs"),
         }
         if metrics["stage_over_parent_rhs"] is None:
@@ -244,7 +274,11 @@ class Population:
             rhs_admission_bins=binned,
             rhs_norm_unknown=self.offered - sum(row["strict"]["total"] for row in binned.values()),
             numerical_certificates={key: stats(self.numerical[key], self.admitted) for key in NUMERICAL_KEYS},
+            numerical_certificates_by_offer_status={status: {name: stats(values, self.statuses[status])
+                                                              for name, values in fields.items()}
+                                                    for status, fields in self.offered_numerical.items()},
             refinement_stop_reasons=frequencies(self.refinement_stops),
+            refinement_observed_transitions=dict(self.refinement_transitions) or None,
             spatial_and_spectral_metrics={key: stats(values, self.admitted) for key, values in sorted(self.spatial.items())},
             duplicates_by_reason=dict(self.duplicates), duplicate_share_of_strict=fraction(sum(self.duplicates.values()), self.strict),
             tested_stage_recipes=stages,
@@ -370,7 +404,7 @@ def v3_direction_ranks(path, audit_dir, baseline, *, verify_arrays=False):
             if not np.isfinite(norm) or norm <= 0.:
                 raise ValueError("V3 strict load has no finite direction")
             sketches.append(np.bincount(buckets, weights=(vector / norm) * signs, minlength=96))
-        ranks[row["matrix"]["matrix_digest"]] = effective_rank(sketches)
+        ranks[row["matrix"]["matrix_digest"]] = effective_rank(sketch_gram(sketches))
         del forces
     if indices:
         raise ValueError("V3 vector projection missed some strict operator records")
@@ -394,7 +428,7 @@ def hp_population(manifest, *, verify_arrays=False):
     if len(operators) != len(doc["families"]):
         raise ValueError("The manifest repeats an operator binding")
     layers = doc.get("selected_layers")
-    rank = {}
+    rank_grams = defaultdict(lambda: np.zeros((96, 96), dtype=np.float64))
     for ref in doc["operator_receipts"]:
         path = checked_ref(root, ref)
         bank_files.add(path)
@@ -477,7 +511,7 @@ def hp_population(manifest, *, verify_arrays=False):
                     or len(selected_parents) + observed_tasks != projected["tasks"]
                     or projected["stage_certificates"] != {"qualified": observed_tasks, "rejected": rejected}):
                 raise ValueError("Published HP operator counts do not match its indexed vectors and stages")
-            rank[row["matrix"]["matrix_digest"]] = effective_rank(sketches)
+            rank_grams[row["matrix"]["matrix_digest"]] += sketch_gram(sketches)
         elif selected_parents or observed_tasks:
             raise ValueError("Published bank omitted a qualified operator from its training index")
     if set(operators) - all_operators:
@@ -498,7 +532,8 @@ def hp_population(manifest, *, verify_arrays=False):
                 observed_operator_receipts=len(all_operators), candidate_metadata_ids=len(all_candidates),
                 classical_recipe_catalog=dict(classical), classical_recipes=classical_count,
                 frozen_recipe_catalog=dict(learned), frozen_recipes=learned_count,
-                loader_recipe_count=doc["total_train_tasks"], direction_effective_rank_by_operator=rank,
+                loader_recipe_count=doc["total_train_tasks"],
+                direction_effective_rank_by_operator={key: effective_rank(gram) for key, gram in rank_grams.items()},
                 storage=dict(local_referenced_bytes=local_bytes, local_metadata_files=len(bank_files),
                              local_vector_files=len(array_files), verified_vector_sha=verify_arrays,
                              external_operator_and_legacy_predictor_bytes=sum(path.stat().st_size for path in referenced_external)),
@@ -581,7 +616,7 @@ def _markdown(result):
     for label in sorted(keys):
         baseline = v3["admitted_origin"].get(label, fraction(0, v3["admitted_parents"]))
         actual = r1["admitted_origin"].get(label, fraction(0, r1["admitted_parents"])) if r1 else None
-        lines.append(f"| {label} | {_show_count(baseline)} | {_show_count(actual)} |")
+        lines.append(f"| {ORIGIN_LABELS.get(label, label)} | {_show_count(baseline)} | {_show_count(actual)} |")
     probes = sum(item["qualified"]["total"] for item in v3["tested_stage_recipes"].values())
     lines.extend(("", f"Для V3 доступны {probes} численных проб стадий. Приёмка отдельных стадий R1 учитывается по "
                   "проверке исходного остаточного уравнения для каждого рецепта.", ""))
@@ -600,12 +635,15 @@ def _plots(result, path, numerical_path):
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FixedLocator, FormatStrFormatter, LogFormatterMathtext, NullLocator
 
     v3, r1 = result.get("v3_matched_operator_reference") or result["v3"], result.get("r1")
     baseline_label = "V3 на общих операторах" if result.get("v3_matched_operator_reference") else "V3"
     banks = {baseline_label: v3, **({"R1": r1} if r1 is not None else {})}
     colors = {baseline_label: "#566574", "R1": "#167C71"}
     fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout="constrained")
+    legend = [Line2D([], [], color=colors[key], lw=3, label=key) for key in banks]
     labels = list(v3["rhs_admission_bins"])
     for bank, data in banks.items():
         bins = data["rhs_admission_bins"]
@@ -636,25 +674,25 @@ def _plots(result, path, numerical_path):
     counts(axes[0, 1], {"Предложено": lambda data: data["offered_parents"],
                        "Строгий допуск": lambda data: data["strict_parents"],
                        "В индексе": lambda data: data["admitted_parents"]}, "Популяция родителей")
-    origins = {key: (lambda data, key=key: data["admitted_origin"].get(key, {"count": 0})["count"])
+    origins = {ORIGIN_LABELS.get(key, key): (lambda data, key=key: data["admitted_origin"].get(key, {"count": 0})["count"])
                for key in sorted({key for data in banks.values() for key in data["admitted_origin"]})}
     counts(axes[1, 0], origins, "Допущенные родители по происхождению")
-    stages = {key: (lambda data, key=key: data["classical_recipe_catalog"].get(key)
-                    if data is v3 else data["classical_recipe_catalog"].get(key, 0))
+    stages = {STAGE_LABELS[key]: (lambda data, key=key: data["classical_recipe_catalog"].get(key)
+                                if data is v3 else data["classical_recipe_catalog"].get(key, 0))
               for key in STAGES if not key.startswith("model_")}
-    counts(axes[1, 1], stages, "Стадии: каталог V3 и квалифицированные R1", vertical=True)
+    counts(axes[1, 1], stages, "Каталог стадий V3 и квалифицированные стадии R1", vertical=True)
     for ax in axes.flat:
         ax.grid(axis="y", alpha=.22)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
-        ax.legend(frameon=False)
-    fig.savefig(path, dpi=150)
+    fig.legend(handles=legend, frameon=False, loc="outside lower center", ncols=len(legend))
+    fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout="constrained")
 
-    def intervals(ax, values, names, title, *, linthresh, limit=None):
-        used = set()
+    def intervals(ax, values, names, title, *, limit=None, original_row_only=False):
+        values_on_axis = []
         for i, key in enumerate(names):
             for offset, (label, data) in enumerate(banks.items()):
                 item = values(data, key)
@@ -663,20 +701,36 @@ def _plots(result, path, numerical_path):
                 low, median, high = (item[field] for field in ("p05", "median", "p95"))
                 y = i + .19 * (offset - (len(banks) - 1) / 2.)
                 ax.hlines(y, low, high, color=colors[label], lw=2)
-                ax.plot(median, y, "o", color=colors[label], label=label if label not in used else None)
-                used.add(label)
-        if limit is not None and used:
-            ax.axvline(limit, color="#A34436", linestyle="--", label="Строгий порог")
+                ax.plot(median, y, "o", color=colors[label])
+                values_on_axis.extend((low, median, high))
+        if limit is not None and values_on_axis:
+            last_row = .36 if original_row_only else len(names) - .55
+            ax.vlines(limit, -.36, last_row, color="#A34436", linestyle="--")
+            values_on_axis.append(limit)
         ax.set(yticks=range(len(names)), yticklabels=list(names.values()), title=title)
         ax.grid(axis="x", alpha=.22)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
         ax.invert_yaxis()
-        ax.set_xscale("symlog", linthresh=linthresh)
-        if used:
-            ax.legend(frameon=False, loc="best")
+        positive = [value for value in values_on_axis if value > 0.]
+        if not positive:
+            if not values_on_axis:
+                ax.text(.5, .5, "Нет численных измерений", transform=ax.transAxes, ha="center")
+            return
+        left, right = math.floor(math.log10(min(positive))), math.ceil(math.log10(max(positive)))
+        decades = np.unique(np.linspace(left, right, 6).round().astype(int)).tolist()
+        tick_values = [10.**decade for decade in decades]
+        if min(values_on_axis) == 0.:
+            ax.set_xscale("symlog", linthresh=10. ** left)
+            ax.set_xlim(0., 10. ** (right + .1))
+            tick_values = [0.] + tick_values[1:]
+            ax.xaxis.set_major_formatter(FormatStrFormatter("%g"))
         else:
-            ax.text(.5, .5, "Нет численных измерений", transform=ax.transAxes, ha="center")
+            ax.set_xscale("log")
+            ax.set_xlim(10. ** (left - .15), 10. ** (right + .15))
+            ax.xaxis.set_major_formatter(LogFormatterMathtext())
+        ax.xaxis.set_major_locator(FixedLocator(tick_values))
+        ax.xaxis.set_minor_locator(NullLocator())
 
     def certificate(data, key):
         return data["numerical_certificates"].get(key)
@@ -691,17 +745,19 @@ def _plots(result, path, numerical_path):
         "scaled_relative_residual": "Масштабированная относительная",
         "normwise_backward_error": "Нормовая обратная ошибка",
         "componentwise_backward_error": "Покомпонентная обратная ошибка",
-    }, "Численные сертификаты родителей", linthresh=1e-18, limit=STRICT_LIMIT)
+    }, "Численные сертификаты родителей", limit=STRICT_LIMIT, original_row_only=True)
     intervals(axes[0, 1], certificate, {"response_amplification": "Усиление отклика",
                                        "cancellation_amplification": "Сокращение при действии A"},
-              "Усиление и сокращение", linthresh=1e-6)
-    stages = {key: key for key in STAGES if any(key in data["tested_stage_recipes"] for data in banks.values())}
+              "Усиление и сокращение")
+    stages = {key: STAGE_LABELS[key] for key in STAGES if any(key in data["tested_stage_recipes"] for data in banks.values())}
     intervals(axes[1, 0], stage_metric("closure_stage_relative"), stages,
-              "Замыкание остаточного уравнения по стадиям", linthresh=1e-18, limit=STRICT_LIMIT)
+              "Замыкание остаточного уравнения по стадиям", limit=STRICT_LIMIT)
     intervals(axes[1, 1], stage_metric("stage_over_parent_rhs"), stages,
-              "Норма остатка стадии / норма RHS родителя", linthresh=1e-8)
+              "Норма остатка стадии / норма RHS родителя")
     fig.suptitle("Квантили P05, медиана и P95 по имеющимся измерениям")
-    fig.savefig(numerical_path, dpi=150)
+    fig.legend(handles=[*legend, Line2D([], [], color="#A34436", ls="--", label="Строгий порог")],
+               frameon=False, loc="outside lower center", ncols=len(legend) + 1)
+    fig.savefig(numerical_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
