@@ -68,3 +68,18 @@ def test_archive_rejects_named_factors_for_mixed_durations(tmp_path):
                               [{"clock_s": 200, "parent_clock_s": 0},
                                {"clock_s": 500, "parent_clock_s": 200}],
                               "B13", tmp_path)
+
+
+def test_train_sampler_skips_prior_stable_ids_and_accepts_explicit_extended_contexts():
+    class Family:
+        record = {"parent_tasks": 4}
+
+        @staticmethod
+        def sample_metadata(index):
+            return dict(split="train", layer="CORE" if index == 0 else "EXTENDED",
+                        parent_id=f"{index:064x}", origin="distributed")
+
+    with pytest.raises(ValueError, match="selected source layers"):
+        _selected_parents(Family(), 51, 4)
+    surviving = _selected_parents(Family(), 51, 4, layers=("CORE", "EXTENDED"), excluded={"0" * 64})
+    assert sorted(surviving) == [1, 2, 3]
