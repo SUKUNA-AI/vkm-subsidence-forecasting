@@ -36,10 +36,16 @@
   --operator $FamilyAndDt --stage-plan $Plan --stage-checkpoint $Selected
 
 & $Python -B -X utf8 -m scripts.amhf_p12.expand_native_bank $V3 $Combined `
-  --merge-worker $WorkerOutput --merge-worker $OtherWorkerOutput --archive-bank $ArchiveBank
+  --merge-worker $WorkerOutput --merge-worker $ArchiveWorkerOutput --archive-bank $ArchiveBank
+
+& $Python -B -X utf8 -m scripts.amhf_p12.expand_native_bank $V3 $ClassicalWorkerOutput `
+  --classical-worker $Snapshot --complete-classical all --operator $FamilyAndDt
 
 & $Python -B -X utf8 -m scripts.amhf_p12.audit_sampler --bank $Snapshot `
   --bank-sha256 $SnapshotHash --layer CORE --output $SamplerReceipt
+
+& $Python -B -X utf8 -m scripts.amhf_p12.hp_training_window $Snapshot $Selected $TrainingWindow `
+  --updates 512 --batch-size 2 --accumulation 1
 ```
 
-Во входном манифесте следующего этапа фиксируются SHA‑256 банка и весов, рецепты и квоты окна, метрики `r`, `b`, энергии, ошибок цели, исходного и защищённого действий и их поддержка. Решение владельца о функции потерь, оптимизаторе и разрешённом запуске обучения оформляется отдельно.
+Собранные операторные квитанции добавляются через `--merge-worker`, готовые офлайн-стадии через `--merge-stage-worker`. Для проверенных learned-стадий передаётся пара `--hard-job $SourceCore $HardDirectory`. Команда `hp_training_window` сохраняет SHA‑256 банка и весов, исходные индексы загрузчика, ID стадий, параметры окна, точный курсор и ссылки на диагностические данные. Она не исполняет запланированные обновления. Решение владельца о функции потерь, оптимизаторе и разрешённом запуске обучения оформляется отдельно.
