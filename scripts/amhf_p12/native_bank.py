@@ -267,6 +267,11 @@ class NativeFamily:
     def sample_cached_iterate(self, index):
         return None if self.hp_data is None else self.hp_data.stage_iterate(index)
 
+    def supervised_indices(self):
+        """Roots in HP manifests bind physical parents for derivation and inspection."""
+        first = 0 if self.hp_data is None else self.record["parent_tasks"]
+        return range(first, self.task_count)
+
 
 def validate_split(doc):
     schema = doc.get("schema")
