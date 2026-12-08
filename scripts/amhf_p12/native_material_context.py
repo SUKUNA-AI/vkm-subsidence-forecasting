@@ -75,7 +75,7 @@ def build_material_context(source, operator, family, matrix, raw, coordinate_sca
     Constitutive card values are features of the accepted scenario. Coordinates
     through the enriched interface, fill or mixed material supports are masked.
     """
-    if family not in {"B06", "B07", "B08", "B16", "B17", "B18", "B19"}:
+    if family not in {"B06", "B07", "B08", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19"}:
         raise ValueError("Material feature extraction is limited to accepted development and training families")
     receipt = read(checked(source["state_receipt"]))
     if (not receipt["status"].startswith("READY") or receipt["research_cursor"] != int(family[1:])
