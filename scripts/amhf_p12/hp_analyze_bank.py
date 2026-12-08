@@ -417,9 +417,19 @@ def v3_direction_ranks(path, audit_dir, baseline, *, verify_arrays=False):
                                  verified_vector_sha=verify_arrays))
 
 
-def hp_population(manifest, *, verify_arrays=False):
+def _recipe_counts(population):
+    classical, learned = Counter(), Counter()
+    for key in STAGES:
+        if key in population.qualified_stages:
+            (learned if key.startswith("model_") else classical)[key] = population.qualified_stages[key]
+    return dict(classical_recipe_catalog=dict(classical), classical_recipes=sum(classical.values()),
+                frozen_recipe_catalog=dict(learned), frozen_recipes=sum(learned.values()))
+
+
+def hp_population(manifest, *, verify_arrays=False, baseline_operators=None):
     started = perf_counter()
     doc, population = read(manifest), Population()
+    on_shared_operators = Population()
     if doc["schema"] != HP_SCHEMA or doc.get("status") != "DATA_ONLY":
         raise ValueError("Compare only a published immutable HP snapshot or manifest")
     root = manifest.parent.resolve()
@@ -430,6 +440,10 @@ def hp_population(manifest, *, verify_arrays=False):
     operators = {row["operator_id"]: row for row in doc["families"]}
     if len(operators) != len(doc["families"]):
         raise ValueError("The manifest repeats an operator binding")
+    split = doc["split_manifest"]
+    if (set(split["train"]) != set(operators) or set(split["protected"]) != PROTECTED
+            or set(operators) & (set(split["development"]) | set(split["independent"]))):
+        raise ValueError("Published data scope disagrees with the immutable split index")
     held_back = defaultdict(set)
     diagnostics = {}
     for kind, ref in doc.get("diagnostic_index", {}).items():
@@ -455,6 +469,10 @@ def hp_population(manifest, *, verify_arrays=False):
             raise ValueError("The bank repeats a distinct operator receipt")
         all_operators.add(op)
         projected = operators.get(op)
+        operator_sha = row["matrix"]["matrix_digest"]
+        groups = [population]
+        if baseline_operators and operator_sha in baseline_operators:
+            groups.append(on_shared_operators)
         if projected is not None:
             if any(row[key] != projected[key] for key in ("family", "dt_s", "matrix", "hp_shards", "group", "split")):
                 raise ValueError("Projected bank row changes an immutable operator binding")
@@ -507,13 +525,12 @@ def hp_population(manifest, *, verify_arrays=False):
                     continue
                 if accepted and parent_id in withheld:
                     outside_view.add(parent_id)
-                    population.parent(parent, strict=strict, admitted=False)
                 elif accepted:
                     selected_parents.add(parent_id)
                     sketches.append(parent["direction_sketch"])
-                    population.parent(parent, strict=strict, admitted=True)
-                else:
-                    population.parent(parent, strict=strict, admitted=False)
+                is_admitted = accepted and parent_id not in withheld
+                for group in groups:
+                    group.parent(parent, strict=strict, admitted=is_admitted)
             for stage in shard["stages"]:
                 if stage["parent_id"] in outside_view:
                     continue
@@ -533,7 +550,8 @@ def hp_population(manifest, *, verify_arrays=False):
                     aliases += 1
                 elif resolved:
                     canonical_stages[stage["stage_id"]] = (stage["parent_id"], stage.get("iterate_sha256"))
-                population.stage(stage["stage"], certificate, qualified=resolved and alias is None, alias=alias is not None)
+                for group in groups:
+                    group.stage(stage["stage"], certificate, qualified=resolved and alias is None, alias=alias is not None)
                 observed_tasks += resolved and alias is None
                 rejected += not resolved
         if offered != receipt["candidates"]:
@@ -552,24 +570,22 @@ def hp_population(manifest, *, verify_arrays=False):
     expected_held_back = doc.get("arithmetic_holdback", {}).get("excluded_strict_parents", 0)
     if sum(map(len, held_back.values())) != expected_held_back:
         raise ValueError("Arithmetic holdback does not match the manifest count")
-    qualified = population.qualified_stages
-    classical, learned = Counter(), Counter()
-    for key in STAGES:
-        if key in qualified:
-            (learned if key.startswith("model_") else classical)[key] = qualified[key]
-    classical_count, learned_count = sum(classical.values()), sum(learned.values())
+    counts = _recipe_counts(population)
+    classical_count, learned_count = counts["classical_recipes"], counts["frozen_recipes"]
     if (doc["parent_tasks"] != population.admitted
             or doc["total_train_tasks"] != population.admitted + classical_count + learned_count
             or doc["operator_variants"] != len(population.operators)
             or sorted(doc["training_parent_groups"]) != sorted(population.groups)):
         raise ValueError("Published aggregate does not match operator shard readback")
     local_bytes = sum(path.stat().st_size for path in bank_files | array_files)
-    return dict(population.report(), inputs=[pin(manifest)], selected_layers=layers,
+    matched = None
+    if on_shared_operators.operators and population.operators != baseline_operators:
+        matched = dict(on_shared_operators.report(), **_recipe_counts(on_shared_operators))
+    return dict(population.report(), **counts, inputs=[pin(manifest)], selected_layers=layers,
                 observed_operator_receipts=len(all_operators), candidate_metadata_ids=len(all_candidates),
-                classical_recipe_catalog=dict(classical), classical_recipes=classical_count,
-                frozen_recipe_catalog=dict(learned), frozen_recipes=learned_count,
                 aliased_stage_directions=sum(population.aliased_stages.values()), diagnostic_records=diagnostics or None,
                 strict_parents_held_back_for_arithmetic=expected_held_back,
+                matched_operator_population=matched,
                 loader_recipe_count=doc["total_train_tasks"],
                 direction_effective_rank_by_operator={key: effective_rank(gram) for key, gram in rank_grams.items()},
                 storage=dict(local_referenced_bytes=local_bytes, local_metadata_files=len(bank_files),
@@ -601,8 +617,22 @@ def measured_runtime(path):
     keys = ("status", "elapsed_s", "elapsed_seconds", "parents_per_second", "recipes_per_second",
             "presentations_per_second", "loader_presentations_per_s", "generation_throughput", "peak_ram_bytes",
             "peak_rss_bytes", "peak_worker_rss_bytes", "peak_vram_bytes", "torch", "optimizer_updates",
-            "generation", "loader", "worker_benchmark", "cpu_workers", "telemetry", "counts", "timings")
-    return dict(source=pin(path), observed={key: doc[key] for key in keys if key in doc})
+            "generation", "loader", "worker_benchmark", "cpu_workers", "telemetry", "counts", "timings",
+            "proposed", "strict_unique", "family", "dt_s", "stage_trajectories", "combined_observed_presentations_per_s",
+            "training_gpu_peak", "min_board_free_mib", "sampled_recipes", "vector_reads_s", "operator_and_index_open_s",
+            "manifest")
+    observed = {key: doc[key] for key in keys if key in doc}
+    elapsed = finite(observed.get("elapsed_s"))
+    if elapsed and elapsed > 0. and type(observed.get("proposed")) is int:
+        observed["proposals_per_s"] = observed["proposed"] / elapsed
+        if type(observed.get("strict_unique")) is int:
+            observed["strict_unique_per_s"] = observed["strict_unique"] / elapsed
+    if "worker_trials" in doc:
+        fields = ("mode", "workers", "wall_s", "operators_per_second")
+        observed["worker_trials"] = [{key: trial[key] for key in fields if key in trial}
+                                      for trial in doc["worker_trials"]]
+    return dict(source=pin(path), scope=doc.get("method", doc.get("scope")), limitations=doc.get("limitations"),
+                observed=observed)
 
 
 def _show_count(item):
@@ -619,7 +649,8 @@ def _markdown(result):
     v3, r1 = result["v3"], result.get("r1")
     version = r1["selected_layers"] if r1 is not None else None
     lines = ["# Численные показатели банка AMHF HP", "",
-             f"Выборка R1: {', '.join(version) if version else ('полный опубликованный состав' if r1 else 'снимок не предоставлен')}.",
+             f"Выборка R1 — {', '.join(version) if version else ('опубликованный состав снимка' if r1 else 'снимок отсутствует')}.",
+             *([result["scope_note"]] if result.get("scope_note") else []),
              "Сравнение ограничено TRAIN. Группы относятся к разбиению банка и не измеряют независимые истории.",
              "Знак «—» означает отсутствие результата или знаменателя.", "",
              "| Показатель | V3 | R1 |", "|---|---:|---:|"]
@@ -637,10 +668,11 @@ def _markdown(result):
         lines.append(f"| {label} | {_show_number(v3.get(key))} | {_show_number(r1.get(key) if r1 else None)} |")
     matched = result.get("v3_matched_operator_reference")
     if matched is not None:
+        current = r1["matched_operator_population"]
         lines.extend(("", f"На общих операторах ({matched['operator_fingerprints']}) V3 содержит "
-                      f"{_show_number(matched['admitted_parents'])} родителей. "
-                      "Показатели по всему V3 приведены для масштаба. "
-                      "Графики ниже используют совпадающие операторы V3 и весь опубликованный снимок R1."))
+                      f"{_show_number(matched['admitted_parents'])} родителей и R1 содержит "
+                      f"{_show_number(current['admitted_parents'])}. "
+                      "Графики используют общий срез операторов. В таблицах указан весь опубликованный состав каждой версии."))
     lines.extend(("", f"Ранняя фильтрация V3 отклонила {v3['early_exclusions']} физических нагрузок. "
                   "Эти строки входят в общий итог предложений и учитываются отдельно от таблицы норм RHS.", "",
                   "## Допуск по диапазону исходной нормы RHS", "",
@@ -662,7 +694,8 @@ def _markdown(result):
         observed = r1["storage"]["local_referenced_bytes"] / 1024**3
         lines.extend((f"Локальные объекты, на которые ссылается снимок R1, занимают {observed:.2f} ГиБ. "
                       "Внешние матрицы и унаследованные поля предиктора считаются отдельно.",
-                      f"Повторы среди строгих кандидатов R1: {_show_count(r1['duplicate_share_of_strict'])}.", ""))
+                      f"Повторы среди строгих кандидатов R1 — {_show_count(r1['duplicate_share_of_strict'])}.",
+                      f"Повторяющиеся стадии с проверенным исходным остатком — {r1['aliased_stage_directions']}.", ""))
     lines.extend(("В JSON сохранены допуск по операторам и происхождению, численные квантили, распределения стадий, "
                   "размер хранилища и переданные квитанции измерений.", ""))
     return "\n".join(lines)
@@ -677,9 +710,13 @@ def _plots(result, path, numerical_path):
     from matplotlib.ticker import FixedLocator, FormatStrFormatter, LogFormatterMathtext, NullLocator
 
     v3, r1 = result.get("v3_matched_operator_reference") or result["v3"], result.get("r1")
-    baseline_label = "V3 на общих операторах" if result.get("v3_matched_operator_reference") else "V3"
-    banks = {baseline_label: v3, **({"R1": r1} if r1 is not None else {})}
-    colors = {baseline_label: "#566574", "R1": "#167C71"}
+    shared = result.get("v3_matched_operator_reference") is not None
+    if shared:
+        r1 = r1["matched_operator_population"]
+    baseline_label = "V3 на общих операторах" if shared else "V3"
+    current_label = "R1 на общих операторах" if shared else "R1"
+    banks = {baseline_label: v3, **({current_label: r1} if r1 is not None else {})}
+    colors = {baseline_label: "#566574", current_label: "#167C71"}
     fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout="constrained")
     legend = [Line2D([], [], color=colors[key], lw=3, label=key) for key in banks]
     labels = list(v3["rhs_admission_bins"])
@@ -808,6 +845,7 @@ def main(argv=None):
     parser.add_argument("--sampler-v3", type=Path)
     parser.add_argument("--sampler-r1", type=Path)
     parser.add_argument("--runtime", type=Path, action="append", default=[])
+    parser.add_argument("--scope-note", help="Describe the acceptance boundary of the published snapshot.")
     parser.add_argument("--verify-array-pins", action="store_true", help="Read and hash all referenced FP64 array bytes.")
     args = parser.parse_args(argv)
     if args.sampler_r1 and args.r1 is None:
@@ -817,10 +855,11 @@ def main(argv=None):
     base = v3_baseline(args.v3_audit)
     if args.v3_bank:
         v3_direction_ranks(args.v3_bank, args.v3_audit, base, verify_arrays=args.verify_array_pins)
-    r1 = hp_population(args.r1, verify_arrays=args.verify_array_pins) if args.r1 else None
+    baseline_operators = set(base["operator_admission"])
+    r1 = (hp_population(args.r1, verify_arrays=args.verify_array_pins, baseline_operators=baseline_operators)
+          if args.r1 else None)
     matched = None
     if r1 is not None:
-        baseline_operators = set(base["operator_admission"])
         current_operators = set(r1["direction_effective_rank_by_operator"])
         shared = baseline_operators & current_operators
         if shared and baseline_operators != current_operators:
@@ -830,7 +869,8 @@ def main(argv=None):
         schedulers["v3"] = sampler(args.sampler_v3, base["bank_sha256"])
     if args.sampler_r1:
         schedulers["r1"] = sampler(args.sampler_r1, r1["inputs"][0]["sha256"])
-    result = dict(schema="amhf.hp.r1.bank-comparison/1", scope="TRAIN metadata and detached receipts", v3=base, r1=r1,
+    result = dict(schema="amhf.hp.r1.bank-comparison/1", scope="TRAIN metadata and detached receipts", scope_note=args.scope_note,
+                  v3=base, r1=r1,
                   v3_matched_operator_reference=matched,
                   samplers=schedulers or None, runtime=[measured_runtime(path) for path in args.runtime] or None,
                   limitations=["V3 stage qualification covers a numerical probe, not the entire recipe catalog.",
