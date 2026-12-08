@@ -361,7 +361,7 @@ def archive_worker(baseline, output, worker_binding, archive, *, expansion=0, op
         return writer.finish()
 
 
-def _append_classical(writer, snapshot, configuration, *, complete):
+def _append_classical(writer, snapshot, configuration, *, complete, operators=None):
     import torch
 
     from scripts.amhf_p12.hp_storage import _id, classical_stage_trajectory
@@ -369,7 +369,7 @@ def _append_classical(writer, snapshot, configuration, *, complete):
 
     frozen, plan = _stage_runtime(bank.checked(configuration["stage_plan"]),
                                   bank.checked(configuration["stage_checkpoint"]))
-    for family in bank.load_family(snapshot, "train"):
+    for family in bank.load_family(snapshot, "train", operator_keys=operators):
         started = perf_counter()
         cache = ResidentCache(1_500_000_000)
         batch = NativeSparseBatch(family, frozen.model, torch.device("cpu"), plan, cache,
@@ -396,8 +396,38 @@ def _append_classical(writer, snapshot, configuration, *, complete):
     frozen.verify()
 
 
+def classical_worker(baseline, output, snapshot, *, complete, operators=None):
+    """Complete classical recipes for disjoint operator scopes and publish append receipts."""
+    from scripts.amhf_p12.hp_storage import HPBankWriter
+
+    document = bank.read(snapshot)
+    original_rows = {_operator_key(row): row for row in document["families"]}
+    selected = set(original_rows) if operators is None else set(operators)
+    if not selected or selected - original_rows.keys() or not document["configuration"]["stage_plan"]:
+        raise ValueError("Classical workers need admitted TRAIN operators and a frozen carrier binding")
+    arithmetic = document.get("arithmetic_holdback")
+    diagnostic_ref = arithmetic.get("source") if isinstance(arithmetic, dict) else None
+    configuration = document["configuration"]
+    if complete == "all":
+        n = max(original_rows[key]["matrix"]["shape"][0] for key in selected)
+        parents = sum(original_rows[key]["parent_tasks"] for key in selected)
+        _check_space(output, n, parents, 2)
+    with HPBankWriter(output, baseline, configuration=configuration) as writer:
+        scope_path = writer.root / "CLASSICAL_SCOPE.json"
+        scope = dict(snapshot=bank.pin(snapshot), complete=complete, operators=[list(key) for key in sorted(selected)])
+        if scope_path.exists():
+            if bank.read(scope_path) != scope:
+                raise ValueError("Classical completion restart has different bound inputs")
+        else:
+            bank.put(scope_path, scope)
+        for key in sorted(selected):
+            writer.import_operator(snapshot.parent, original_rows[key])
+        _append_classical(writer, snapshot, configuration, complete=complete, operators=selected)
+        return writer.finish(arithmetic_diagnostics=diagnostic_ref)
+
+
 def assemble_r1(baseline, output, worker_outputs, *, archives=(), arithmetic=None, classical=None,
-                hard_jobs=(), finish=False, live_workers=False):
+                hard_jobs=(), stage_workers=(), finish=False, live_workers=False):
     """Publish immutable views over operator shards and extend them with admitted archive states."""
     from scripts.amhf_p12.hp_storage import HPBankWriter, _operator_id
 
@@ -434,6 +464,13 @@ def assemble_r1(baseline, output, worker_outputs, *, archives=(), arithmetic=Non
                     raise ValueError("The R1 workers contain overlapping or unauthorized operator scopes")
                 writer.import_operator(directory, allowed[key])
                 imported.add(key)
+        for directory in stage_workers:
+            scope = bank.read(directory / "CLASSICAL_SCOPE.json")
+            bank.checked(scope["snapshot"])
+            for key in map(tuple, scope["operators"]):
+                if key not in imported:
+                    raise ValueError("An offline stage worker has no matching parent operator in the campaign")
+                writer.import_operator(directory, allowed[key])
         core = writer.snapshot(layers=("CORE",), arithmetic_diagnostics=arithmetic_ref)
         print(json.dumps({"core_sampled_stages": str(core), "operators": len(imported)}), flush=True)
         for archive in archives:

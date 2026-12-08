@@ -394,8 +394,10 @@ if __name__ == "__main__":
     cli.add_argument("--stage-stride", type=int, default=1)
     cli.add_argument("--goal-origin", type=Path)
     cli.add_argument("--merge-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
+    cli.add_argument("--merge-stage-worker", type=Path, action="append", metavar="OUTPUT_DIRECTORY")
     cli.add_argument("--archive-bank", type=Path, action="append")
     cli.add_argument("--archive-worker", type=Path, metavar="BOUND_WORKER_DIRECTORY")
+    cli.add_argument("--classical-worker", type=Path, metavar="BOUND_R1_SNAPSHOT")
     cli.add_argument("--archive-variants", type=int, default=0, choices=range(65), metavar="0..64")
     cli.add_argument("--arithmetic-diagnostics", type=Path)
     cli.add_argument("--complete-classical", choices=("protected", "all"))
@@ -409,7 +411,14 @@ if __name__ == "__main__":
         if not separator or not dt.isdecimal():
             cli.error("--operator requires FAMILY:DT with Δt in seconds")
         operators.append((family, int(dt)))
-    if args.archive_worker:
+    if args.classical_worker:
+        if args.complete_classical is None or args.merge_worker or args.archive_worker:
+            cli.error("--classical-worker takes a pinned R1 view and --complete-classical")
+        from scripts.amhf_p12.hp_campaign import classical_worker
+
+        classical_worker(args.baseline, args.output, args.classical_worker, complete=args.complete_classical,
+                         operators=operators or None)
+    elif args.archive_worker:
         if len(args.archive_bank or ()) != 1 or args.merge_worker:
             cli.error("--archive-worker requires an archive source bank and an existing campaign binding")
         from scripts.amhf_p12.hp_campaign import archive_worker
@@ -421,7 +430,8 @@ if __name__ == "__main__":
 
         assemble_r1(args.baseline, args.output, args.merge_worker, archives=args.archive_bank or (),
                     arithmetic=args.arithmetic_diagnostics, classical=args.complete_classical, finish=args.finish,
-                    live_workers=args.live_workers, hard_jobs=args.hard_job or ())
+                    live_workers=args.live_workers, hard_jobs=args.hard_job or (),
+                    stage_workers=args.merge_stage_worker or ())
     elif args.r1:
         if args.typed or args.skip_early or args.admission is None or args.readback is None:
             cli.error("--r1 requires --admission and --readback and selects exact TRAIN operators")
