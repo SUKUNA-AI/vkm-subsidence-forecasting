@@ -1,0 +1,760 @@
+"""Compare immutable TRAIN bank metadata and numerical readback for AMHF HP."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from hashlib import file_digest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+import csv
+import json
+import math
+import re
+
+import numpy as np
+
+
+HP_SCHEMA = "vkm.amhf.p12.full-native-bank/4"
+STRICT_LIMIT = 1e-10
+PROTECTED = {"B08", "B20", "B23"}
+STAGES = ("protected", "global", "local", "0", "4", "12", "24", "48",
+          "model_1", "model_2", "model_4", "model_8")
+RHS_BINS = (0., .1, 1., 10., 100., 1e3, 1e4, 1e5, 1e6, math.inf)
+NUMERICAL_KEYS = (
+    "original_absolute_residual", "original_relative_residual", "scaled_relative_residual",
+    "normwise_backward_error", "componentwise_backward_error", "response_amplification",
+    "cancellation_amplification", "scaled_response_rayleigh", "refinement_iterations",
+    "initial_original_relative_residual",
+)
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def pin(path):
+    return dict(path=str(path.resolve()), sha256=sha(path), bytes=path.stat().st_size)
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def checked_ref(root, ref, *, verify=True):
+    name = ref["name"]
+    path = (root / name).resolve()
+    if Path(name).name != name or path.parent != root.resolve():
+        raise ValueError(f"Shard reference must be local: {name}")
+    if not path.is_file() or verify and sha(path) != ref["sha256"]:
+        raise ValueError(f"Missing or altered shard {name}")
+    return path
+
+
+def csv_rows(path):
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        yield from csv.DictReader(stream)
+
+
+def finite(value):
+    if value in (None, ""):
+        return None
+    result = float(value)
+    if not math.isfinite(result):
+        return None
+    return result
+
+
+def fraction(count, total):
+    return dict(count=count, total=total, percent=(100. * count / total if total else None))
+
+
+def frequencies(counter):
+    total = sum(counter.values())
+    return {key: fraction(count, total) for key, count in sorted(counter.items())}
+
+
+def stats(values, population):
+    result = dict(availability=fraction(len(values), population))
+    if not values:
+        return result
+    quantiles = np.quantile(values, (0., .05, .5, .95, .99, 1.)).tolist()
+    return dict(result, **dict(zip(("min", "p05", "median", "p95", "p99", "max"), quantiles, strict=True)))
+
+
+def effective_rank(sketches):
+    values = np.asarray(sketches, dtype=np.float64)
+    if not values.size:
+        return None
+    if values.ndim != 2 or values.shape[1] != 96 or not np.isfinite(values).all():
+        raise ValueError("Invalid signed 96-component direction sketch")
+    spectrum = np.maximum(np.linalg.eigvalsh(values.T @ values), 0.)
+    power = float(spectrum @ spectrum)
+    return float(spectrum.sum() ** 2 / power) if power else None
+
+
+def train_scope(family, split="train"):
+    if split != "train" or family in PROTECTED or not re.fullmatch(r"B[0-9]{2}", family):
+        raise ValueError(f"Non-TRAIN evidence is outside the comparison: {family}")
+
+
+def v3_origin(row):
+    if row["sample_class"] == "accepted_predictor":
+        return "accepted_predictor"
+    if row["sample_class"] == "spectral_motion":
+        return "spectral"
+    kind = row["load_type"]
+    if kind in {"local_nodal", "dipole", "balanced_dipole"}:
+        return "local_dipole"
+    return "interface" if kind.startswith("interface") else "distributed"
+
+
+def _bin_label(left, right):
+    return f"[{left:g}; {right:g})"
+
+
+class Population:
+    """Keep scalar observations and unique metadata only, never training vectors."""
+
+    def __init__(self):
+        self.offered = self.strict = self.admitted = 0
+        self.origin = Counter()
+        self.states, self.predictor_states, self.groups, self.operators = set(), set(), set(), set()
+        self.by_origin = defaultdict(Counter)
+        self.by_operator = defaultdict(Counter)
+        self.statuses = Counter()
+        self.directions, self.complexity, self.duplicates, self.layers = Counter(), Counter(), Counter(), Counter()
+        self.spectral = Counter()
+        self.numerical, self.spatial, self.refinement_stops = defaultdict(list), defaultdict(list), Counter()
+        self.bins = defaultdict(Counter)
+        self.new_origins = Counter()
+        self.admitted_generation = defaultdict(Counter)
+        self.stage_stats, self.qualified_stage_stats = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
+        self.observed_stages, self.qualified_stages = Counter(), Counter()
+
+    def parent(self, row, *, offered=True, admitted=False, strict=False):
+        kind, origin = row["direction"], row["origin"]
+        op = row["operator_sha256"]
+        status = row["status"]
+        cert = row["certificate"]
+        operator = self.by_operator[op]
+        provenance = self.by_origin[origin]
+        if offered:
+            self.offered += 1
+            self.strict += strict
+            self.statuses[status] += 1
+            for counts in (operator, provenance):
+                counts.update(offered=1, strict=int(strict))
+            if cert.get("stop_reason"):
+                self.refinement_stops[cert["stop_reason"]] += 1
+        norm = finite(row.get("readback", {}).get("rhs_norm", cert.get("rhs_norm")))
+        if offered and norm is not None and norm >= 0.:
+            for left, right in zip(RHS_BINS[:-1], RHS_BINS[1:], strict=True):
+                if left <= norm < right:
+                    self.bins[_bin_label(left, right)].update(offered=1, strict=int(strict), admitted=int(admitted))
+                    break
+        if offered and row.get("storage_status") == "DUPLICATE":
+            self.duplicates[row["duplicate_reason"]] += 1
+        if not admitted:
+            return
+        self.admitted += 1
+        self.origin[origin] += 1
+        self.directions[kind] += 1
+        self.complexity[row.get("complexity", "unspecified")] += 1
+        self.layers[row.get("layer", "CORE")] += 1
+        self.states.add(row["state_sha256"])
+        if origin == "accepted_predictor":
+            self.predictor_states.add(row["state_sha256"])
+        self.groups.add(row["lineage"])
+        self.operators.add(op)
+        for counts in (operator, provenance):
+            counts["admitted"] += 1
+        if origin != "accepted_predictor" and row.get("archive_parent_index") is None:
+            self.new_origins[origin] += 1
+        self.admitted_generation[str(row.get("generator_revision", "not_recorded"))][origin] += 1
+        if origin in {"spectral", "krylov_spectral"}:
+            self.spectral[str(row.get("spectral_band", row.get("band", "unclassified")))] += 1
+        for name in ("radius_m", "wavelength_m", "span_m", "nominal_force_l2_N", "ritz_value",
+                     "original_adjoint_relative_residual"):
+            value = finite(row.get(name))
+            if value is not None:
+                self.spatial[name].append(value)
+        numerical = dict(cert)
+        numerical.update({f"{key}_residual": value
+                          for key, value in row.get("readback", {}).items() if key.startswith("original_")})
+        for name in NUMERICAL_KEYS:
+            value = finite(numerical.get(name))
+            if value is not None:
+                self.numerical[name].append(value)
+
+    def stage(self, stage, certificate, *, qualified):
+        stage = str(stage).removeprefix("pcg")
+        if stage not in STAGES:
+            raise ValueError(f"Unknown stage {stage}")
+        self.observed_stages[stage] += 1
+        self.qualified_stages[stage] += qualified
+        metrics = {
+            "closure_stage_relative": certificate.get("original_closure_stage_relative"),
+            "closure_parent_relative": certificate.get("original_closure_parent_relative"),
+            "stage_over_parent_rhs": certificate.get("stage_over_parent_rhs"),
+        }
+        if metrics["stage_over_parent_rhs"] is None:
+            stage_norm = finite(certificate.get("stage_rhs_norm"))
+            parent_norm = finite(certificate.get("parent_rhs_norm"))
+            if stage_norm is not None and parent_norm and parent_norm > 0.:
+                metrics["stage_over_parent_rhs"] = stage_norm / parent_norm
+        for key, value in metrics.items():
+            value = finite(value)
+            if value is not None:
+                self.stage_stats[stage][key].append(value)
+                if qualified:
+                    self.qualified_stage_stats[stage][key].append(value)
+
+    @staticmethod
+    def admission(counter):
+        return dict(strict=fraction(counter["strict"], counter["offered"]),
+                    admitted=fraction(counter["admitted"], counter["offered"]))
+
+    def report(self):
+        binned = {label: self.admission(self.bins[label]) for label in (
+            _bin_label(left, right) for left, right in zip(RHS_BINS[:-1], RHS_BINS[1:], strict=True))}
+        stages = {
+            stage: dict(qualified=fraction(self.qualified_stages[stage], self.observed_stages[stage]),
+                        separate_objective_stages=str(stage).startswith("model_"),
+                        measured={key: stats(values, self.observed_stages[stage])
+                                  for key, values in sorted(self.stage_stats[stage].items())},
+                        qualified_metrics={key: stats(values, self.qualified_stages[stage])
+                                           for key, values in sorted(self.qualified_stage_stats[stage].items())})
+            for stage in STAGES if stage in self.observed_stages
+        }
+        return dict(
+            offered_parents=self.offered, strict_parents=self.strict, admitted_parents=self.admitted,
+            aggregate_admission=self.admission(Counter(offered=self.offered, strict=self.strict, admitted=self.admitted)),
+            candidate_status=frequencies(self.statuses), admitted_origin=frequencies(self.origin),
+            origin_admission={key: self.admission(value) for key, value in sorted(self.by_origin.items())},
+            operator_admission={key: self.admission(value) for key, value in sorted(self.by_operator.items())},
+            admitted_directions=frequencies(self.directions), admitted_complexity=frequencies(self.complexity),
+            admitted_layers=frequencies(self.layers), admitted_spectral_band=frequencies(self.spectral),
+            introduced_non_predictor_by_origin=dict(self.new_origins),
+            admitted_origins_by_generator={key: frequencies(counter) for key, counter in self.admitted_generation.items()},
+            admitted_state_shas=len(self.states), admitted_predictor_state_shas=len(self.predictor_states),
+            operator_fingerprints=len(self.operators), training_groups=sorted(self.groups),
+            rhs_admission_bins=binned,
+            rhs_norm_unknown=self.offered - sum(row["strict"]["total"] for row in binned.values()),
+            numerical_certificates={key: stats(self.numerical[key], self.admitted) for key in NUMERICAL_KEYS},
+            refinement_stop_reasons=frequencies(self.refinement_stops),
+            spatial_and_spectral_metrics={key: stats(values, self.admitted) for key, values in sorted(self.spatial.items())},
+            duplicates_by_reason=dict(self.duplicates), duplicate_share_of_strict=fraction(sum(self.duplicates.values()), self.strict),
+            tested_stage_recipes=stages,
+        )
+
+
+def v3_baseline(audit_dir, matched_operators=None):
+    audit = audit_dir / "V3_AUDIT_MANIFEST.json"
+    refs = {item["file"]: item["sha256"] for item in read(audit)["files"]}
+    used = ("V3_PARENT_READBACK.csv", "V3_PREBANK_FORCE_EXCLUSIONS.csv", "V3_DERIVED_INDEX.csv",
+            "V3_STAGE_NUMERICAL.csv", "V3_STAGE_NUMERICAL_DIPOLE.csv", "V3_STAGE_AUDIT.json")
+    paths = {name: checked_ref(audit_dir, dict(name=name, sha256=refs[name])) for name in used}
+    population, archived_parents, approved_parents = Population(), set(), set()
+    for row in csv_rows(paths["V3_PARENT_READBACK.csv"]):
+        train_scope(row["family"])
+        if matched_operators is not None and row["matrix_digest"] not in matched_operators:
+            continue
+        key = (row["family"], row["dt_s"], row["parent_index"])
+        relative = finite(row["rhs_relative"])
+        strict = row["strict_eligible"].casefold() == "true"
+        if key in archived_parents or strict != (relative is not None and relative < STRICT_LIMIT):
+            raise ValueError("V3 parent index or original strict comparison disagrees with custody")
+        archived_parents.add(key)
+        if strict:
+            approved_parents.add(key)
+        cert = {"original_relative_residual": relative, "rhs_norm": row["rhs_l2"],
+                "response_amplification": row["response_amplification"],
+                "cancellation_amplification": row["cancellation_amplification"]}
+        population.parent(dict(origin=v3_origin(row), direction=row["load_type"], state_sha256=row["state_sha256"],
+                               operator_sha256=row["matrix_digest"], lineage=row["physical_group"],
+                               archive_parent_index=row["parent_index"], layer="V3", generator_revision="V3", ritz_value=row["ritz_value"],
+                               nominal_force_l2_N=row["nominal_force_l2_N"], certificate=cert,
+                               status="STRICT_TEACHER" if strict else "REJECTED_ORIGINAL_THRESHOLD"),
+                          strict=strict, admitted=strict)
+    early = Counter()
+    for row in csv_rows(paths["V3_PREBANK_FORCE_EXCLUSIONS.csv"]):
+        train_scope(row["family"])
+        if matched_operators is not None and row["matrix_digest"] not in matched_operators:
+            continue
+        early[row["load_type"]] += 1
+    stage_catalog = Counter()
+    stage_keys = set()
+    for row in csv_rows(paths["V3_DERIVED_INDEX.csv"]):
+        train_scope(row["family"])
+        if matched_operators is not None and row["matrix_digest"] not in matched_operators:
+            continue
+        parent = (row["family"], row["dt_s"], row["parent_index"])
+        key = (*parent, row["stage"])
+        if parent not in approved_parents or key in stage_keys:
+            raise ValueError("V3 catalog repeats a recipe or refers to a parent outside strict admission")
+        stage_keys.add(key)
+        stage_catalog[row["stage"].removeprefix("pcg")] += 1
+    observed = set()
+    for name in ("V3_STAGE_NUMERICAL.csv", "V3_STAGE_NUMERICAL_DIPOLE.csv"):
+        for row in csv_rows(paths[name]):
+            train_scope(row["family"])
+            if matched_operators is not None and row["matrix_digest"] not in matched_operators:
+                continue
+            key = row["family"], row["dt_s"], row["parent"], row["stage"]
+            if key not in stage_keys:
+                raise ValueError("V3 numerical stage probe is outside the strict-parent catalog")
+            if key in observed:
+                raise ValueError("V3 numerical stage probe appears twice")
+            observed.add(key)
+            stage_relative = finite(row["closure_over_stage_residual"])
+            population.stage(row["stage"], dict(original_closure_stage_relative=stage_relative,
+                                               original_closure_parent_relative=row["closure_over_parent_rhs"],
+                                               stage_over_parent_rhs=row["stage_residual_over_parent_rhs"]),
+                             qualified=stage_relative is not None and stage_relative < STRICT_LIMIT)
+    results = population.report()
+    # V3 did not run R1-style duplicate/complexity qualification. Preserve that as absent evidence.
+    results.pop("duplicate_share_of_strict")
+    results.pop("duplicates_by_reason")
+    return dict(results, inputs=[pin(audit), *[pin(paths[name]) for name in used]],
+                bank_sha256=read(paths["V3_STAGE_AUDIT.json"])["bank_sha256"],
+                early_exclusions=sum(early.values()), early_exclusions_by_kind=dict(early),
+                offered_including_early_exclusions=population.offered + sum(early.values()),
+                classical_recipe_catalog=dict(stage_catalog), classical_recipes=sum(stage_catalog.values()),
+                stage_evidence_scope="numerical probes only; catalog counts are not stage qualification",
+                duplicates_by_reason=None, direction_effective_rank_by_operator=None)
+
+
+def v3_direction_ranks(path, audit_dir, baseline, *, verify_arrays=False):
+    from scipy import sparse
+
+    source = pin(path)
+    if source["sha256"] != baseline["bank_sha256"]:
+        raise ValueError("V3 vectors do not match the baseline numeric receipt")
+    indices = defaultdict(list)
+    for row in csv_rows(audit_dir / "V3_PARENT_READBACK.csv"):
+        if row["strict_eligible"].casefold() == "true":
+            indices[(row["family"], int(row["dt_s"]))].append(int(row["parent_index"]))
+    families = read(path)["families"]
+    ranks, referenced = {}, {path.resolve()}
+    started = perf_counter()
+    for row in families:
+        if row["split"] != "train":
+            continue
+        train_scope(row["family"], row["split"])
+        selected = indices.pop((row["family"], row["dt_s"]))
+        reference = row["matrix"]
+        matrix_path = Path(reference["path"]).resolve()
+        if sha(matrix_path) != reference["sha256"]:
+            raise ValueError("V3 training matrix differs from the baseline receipt")
+        matrix = sparse.load_npz(matrix_path).tocsr()
+        scale = np.reciprocal(np.sqrt(matrix.diagonal()))
+        if not np.isfinite(scale).all() or np.any(scale <= 0.):
+            raise ValueError("V3 baseline sketch needs a finite positive Jacobi scale")
+        referenced.update((matrix_path, checked_ref(path.parent, row["payload"], verify=False),
+                           checked_ref(path.parent, row["evidence"], verify=False)))
+        arrays = {key: checked_ref(path.parent, ref, verify=verify_arrays) for key, ref in row["array_shards"].items()}
+        referenced.update(arrays.values())
+        forces = np.load(arrays["additional_rhs"], mmap_mode="r", allow_pickle=False)
+        if row["original_tasks"] != 0 or forces.shape != (row["parent_tasks"], len(scale)) or forces.dtype != np.float64:
+            raise ValueError("V3 parent vectors are outside their source coordinate layout")
+        rng = np.random.default_rng(81471)
+        buckets = rng.integers(96, size=len(scale))
+        signs = rng.choice([-1., 1.], size=len(scale))
+        sketches = []
+        for index in selected:
+            vector = forces[index] * scale
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm <= 0.:
+                raise ValueError("V3 strict load has no finite direction")
+            sketches.append(np.bincount(buckets, weights=(vector / norm) * signs, minlength=96))
+        ranks[row["matrix"]["matrix_digest"]] = effective_rank(sketches)
+        del forces
+    if indices:
+        raise ValueError("V3 vector projection missed some strict operator records")
+    baseline.update(direction_effective_rank_by_operator=ranks, direction_baseline_input=source,
+                    direction_analysis_elapsed_s=perf_counter() - started,
+                    storage=dict(train_referenced_bytes=sum(item.stat().st_size for item in referenced),
+                                 verified_vector_sha=verify_arrays))
+
+
+def hp_population(manifest, *, verify_arrays=False):
+    started = perf_counter()
+    doc, population = read(manifest), Population()
+    if doc["schema"] != HP_SCHEMA or doc.get("status") != "DATA_ONLY":
+        raise ValueError("Compare only a published immutable HP snapshot or manifest")
+    root = manifest.parent.resolve()
+    bank_files = {manifest.resolve()}
+    array_files = set()
+    referenced_external = set()
+    all_parents, all_operators, all_candidates, all_stages = set(), set(), set(), set()
+    operators = {row["operator_id"]: row for row in doc["families"]}
+    if len(operators) != len(doc["families"]):
+        raise ValueError("The manifest repeats an operator binding")
+    layers = doc.get("selected_layers")
+    rank = {}
+    for ref in doc["operator_receipts"]:
+        path = checked_ref(root, ref)
+        bank_files.add(path)
+        receipt = read(path)
+        row = receipt["row"]
+        op = receipt["operator_id"]
+        train_scope(row["family"], row["split"])
+        if op in all_operators or row["operator_id"] != op:
+            raise ValueError("The bank repeats a distinct operator receipt")
+        all_operators.add(op)
+        projected = operators.get(op)
+        if projected is not None:
+            if any(row[key] != projected[key] for key in ("family", "dt_s", "matrix", "hp_shards", "group", "split")):
+                raise ValueError("Projected bank row changes an immutable operator binding")
+            bank_files.add(checked_ref(root, projected["payload"]))
+            matrix = Path(row["matrix"]["path"]).resolve()
+            if not matrix.is_file():
+                raise ValueError("Candidate's admitted external matrix is unavailable")
+            referenced_external.add(matrix)
+            for item in row.get("legacy_predictor_shards", {}).values():
+                referenced_external.add(checked_ref(Path(item["root"]), item, verify=False))
+        selected_parents, outside_view = set(), set()
+        sketches = []
+        observed_tasks = offered = rejected = 0
+        for shard_ref in (*row["hp_shards"], *(projected or {}).get("hp_stage_appends", [])):
+            shard_path = checked_ref(root, shard_ref)
+            bank_files.add(shard_path)
+            shard = read(shard_path)
+            if shard["operator_id"] != op:
+                raise ValueError("Shard belongs to another operator")
+            for array_ref in shard["arrays"].values():
+                array_path = checked_ref(root, array_ref, verify=False)
+                if array_path not in array_files:
+                    if verify_arrays and sha(array_path) != array_ref["sha256"]:
+                        raise ValueError("Immutable vector shard failed SHA-256 readback")
+                    array_files.add(array_path)
+            for parent in shard.get("parents", []):
+                train_scope(parent["carrier"], parent["split"])
+                if (parent["operator_sha256"] != row["matrix"]["matrix_digest"] or parent["lineage"] != row["group"]
+                        or parent["dt_s"] != row["dt_s"] or not 0 <= parent["clock_s"] < doc["cutoff_s"]):
+                    raise ValueError("Candidate points outside the operator's pre-origin TRAIN scope")
+                candidate_id = parent["candidate_id"]
+                # Byte-identical proposals may be counted as repeated generation attempts.
+                all_candidates.add(candidate_id)
+                offered += 1
+                accepted = "vector_row" in parent
+                strict = parent["status"] == "STRICT_TEACHER"
+                if accepted:
+                    parent_id = parent["parent_id"]
+                    original = finite(parent["readback"]["original_relative"])
+                    if parent_id in all_parents or not strict or original is None or not 0 <= original < STRICT_LIMIT:
+                        raise ValueError("Published HP supervised target fails uniqueness or original strict evidence")
+                    all_parents.add(parent_id)
+                if layers is not None and parent.get("layer", "CORE") not in layers:
+                    if accepted:
+                        outside_view.add(parent_id)
+                    continue
+                if accepted:
+                    selected_parents.add(parent_id)
+                    sketches.append(parent["direction_sketch"])
+                population.parent(parent, strict=strict, admitted=accepted)
+            for stage in shard["stages"]:
+                if stage["parent_id"] in outside_view:
+                    continue
+                if stage["parent_id"] not in selected_parents or stage["stage_id"] in all_stages:
+                    raise ValueError("Stage does not close on a unique strict parent in the current view")
+                all_stages.add(stage["stage_id"])
+                certificate = stage["certificate"]
+                resolved = certificate["resolved"]
+                relative = finite(certificate["original_closure_stage_relative"])
+                if resolved and (relative is None or not 0 <= relative < STRICT_LIMIT):
+                    raise ValueError("Resolved stage fails its own original-scale relative closure")
+                population.stage(stage["stage"], certificate, qualified=resolved)
+                observed_tasks += resolved
+                rejected += not resolved
+        if offered != receipt["candidates"]:
+            raise ValueError("Published operator receipt has the wrong count of generation attempts")
+        if projected is not None:
+            if (len(selected_parents) != projected["parent_tasks"]
+                    or len(selected_parents) + observed_tasks != projected["tasks"]
+                    or projected["stage_certificates"] != {"qualified": observed_tasks, "rejected": rejected}):
+                raise ValueError("Published HP operator counts do not match its indexed vectors and stages")
+            rank[row["matrix"]["matrix_digest"]] = effective_rank(sketches)
+        elif selected_parents or observed_tasks:
+            raise ValueError("Published bank omitted a qualified operator from its training index")
+    if set(operators) - all_operators:
+        raise ValueError("Some operators have no committed receipt")
+    qualified = population.qualified_stages
+    classical, learned = Counter(), Counter()
+    for key in STAGES:
+        if key in qualified:
+            (learned if key.startswith("model_") else classical)[key] = qualified[key]
+    classical_count, learned_count = sum(classical.values()), sum(learned.values())
+    if (doc["parent_tasks"] != population.admitted
+            or doc["total_train_tasks"] != population.admitted + classical_count + learned_count
+            or doc["operator_variants"] != len(population.operators)
+            or sorted(doc["training_parent_groups"]) != sorted(population.groups)):
+        raise ValueError("Published aggregate does not match operator shard readback")
+    local_bytes = sum(path.stat().st_size for path in bank_files | array_files)
+    return dict(population.report(), inputs=[pin(manifest)], selected_layers=layers,
+                observed_operator_receipts=len(all_operators), candidate_metadata_ids=len(all_candidates),
+                classical_recipe_catalog=dict(classical), classical_recipes=classical_count,
+                frozen_recipe_catalog=dict(learned), frozen_recipes=learned_count,
+                loader_recipe_count=doc["total_train_tasks"], direction_effective_rank_by_operator=rank,
+                storage=dict(local_referenced_bytes=local_bytes, local_metadata_files=len(bank_files),
+                             local_vector_files=len(array_files), verified_vector_sha=verify_arrays,
+                             external_operator_and_legacy_predictor_bytes=sum(path.stat().st_size for path in referenced_external)),
+                analysis_elapsed_s=perf_counter() - started,
+                stage_evidence_scope="published recipes after individual original stage closure; direct parents separate")
+
+
+def sampler(path, bank_sha256):
+    doc = read(path)
+    if doc["bank_sha256"] != bank_sha256:
+        raise ValueError("Sampler receipt belongs to a different bank manifest")
+    modes = {}
+    keys = ("optimizer_updates", "scheduled_updates", "scheduled_presentations", "eligible_unique_recipes",
+            "eligible_unique_parents", "full_coverage", "effective_epoch", "operator_switches",
+            "static_replay_presentations", "resume_checked_through_updates", "windows")
+    for name in ("hierarchical", "v3_baseline"):
+        item = doc.get(name)
+        if item is not None:
+            if item.get("optimizer_updates") != 0:
+                raise ValueError("This comparison accepts sampler schedules without optimizer updates")
+            modes[name] = {key: item[key] for key in keys if key in item}
+    return dict(source=pin(path), modes=modes)
+
+
+def measured_runtime(path):
+    doc = read(path)
+    keys = ("status", "elapsed_s", "elapsed_seconds", "parents_per_second", "recipes_per_second",
+            "presentations_per_second", "loader_presentations_per_s", "generation_throughput", "peak_ram_bytes",
+            "peak_rss_bytes", "peak_worker_rss_bytes", "peak_vram_bytes", "torch", "optimizer_updates",
+            "generation", "loader", "worker_benchmark", "cpu_workers", "telemetry", "counts", "timings")
+    return dict(source=pin(path), observed={key: doc[key] for key in keys if key in doc})
+
+
+def _show_count(item):
+    if item is None or item["percent"] is None:
+        return "—"
+    return f'{item["count"]:,} / {item["total"]:,} ({item["percent"]:.2f} %)'.replace(",", " ")
+
+
+def _show_number(value):
+    return "—" if value is None else f"{value:,}".replace(",", " ")
+
+
+def _markdown(result):
+    v3, r1 = result["v3"], result.get("r1")
+    version = r1["selected_layers"] if r1 is not None else None
+    lines = ["# Численные показатели банка AMHF HP", "",
+             f"Выборка R1: {', '.join(version) if version else ('полный опубликованный состав' if r1 else 'снимок не предоставлен')}.",
+             "Сравнение ограничено TRAIN. Группы относятся к разбиению банка и не измеряют независимые истории.",
+             "Знак «—» означает отсутствие результата или знаменателя.", "",
+             "| Показатель | V3 | R1 |", "|---|---:|---:|"]
+    fields = (
+        ("Сохранённые родители V3 / предложения R1", "offered_parents"),
+        ("Строгий допуск до дедупликации", "strict_parents"),
+        ("Родители, доступные загрузчику", "admitted_parents"),
+        ("Хеши нативных состояний у допущенных родителей", "admitted_state_shas"),
+        ("Хеши состояний причинного предиктора", "admitted_predictor_state_shas"),
+        ("Уникальные исходные операторы", "operator_fingerprints"),
+        ("Классические рецепты по каталогу V3 / с проверенной невязкой R1", "classical_recipes"),
+        ("Рецепты замороженной модели", "frozen_recipes"),
+    )
+    for label, key in fields:
+        lines.append(f"| {label} | {_show_number(v3.get(key))} | {_show_number(r1.get(key) if r1 else None)} |")
+    matched = result.get("v3_matched_operator_reference")
+    if matched is not None:
+        lines.extend(("", f"На общих операторах ({matched['operator_fingerprints']}) V3 содержит "
+                      f"{_show_number(matched['admitted_parents'])} родителей. "
+                      "Показатели по всему V3 приведены для масштаба. "
+                      "Графики ниже используют совпадающие операторы V3 и весь опубликованный снимок R1."))
+    lines.extend(("", f"Ранняя фильтрация V3 отклонила {v3['early_exclusions']} физических нагрузок. "
+                  "Эти строки входят в общий итог предложений и учитываются отдельно от таблицы норм RHS.", "",
+                  "## Допуск по диапазону исходной нормы RHS", "",
+                  "| Диапазон | V3 строгий | R1 строгий | R1 после дедупликации |", "|---|---:|---:|---:|"))
+    for label, base in v3["rhs_admission_bins"].items():
+        candidate = r1["rhs_admission_bins"][label] if r1 else {}
+        lines.append(f"| {label} | {_show_count(base['strict'])} | {_show_count(candidate.get('strict'))} | "
+                     f"{_show_count(candidate.get('admitted'))} |")
+    lines.extend(("", "## Родители по происхождению", "", "| Категория | V3 | R1 |", "|---|---:|---:|"))
+    keys = set(v3["admitted_origin"]) | set(r1["admitted_origin"] if r1 else {})
+    for label in sorted(keys):
+        baseline = v3["admitted_origin"].get(label, fraction(0, v3["admitted_parents"]))
+        actual = r1["admitted_origin"].get(label, fraction(0, r1["admitted_parents"])) if r1 else None
+        lines.append(f"| {label} | {_show_count(baseline)} | {_show_count(actual)} |")
+    probes = sum(item["qualified"]["total"] for item in v3["tested_stage_recipes"].values())
+    lines.extend(("", f"Для V3 доступны {probes} численных проб стадий. Приёмка отдельных стадий R1 учитывается по "
+                  "проверке исходного остаточного уравнения для каждого рецепта.", ""))
+    if r1:
+        observed = r1["storage"]["local_referenced_bytes"] / 1024**3
+        lines.extend((f"Локальные объекты, на которые ссылается снимок R1, занимают {observed:.2f} ГиБ. "
+                      "Внешние матрицы и унаследованные поля предиктора считаются отдельно.",
+                      f"Повторы среди строгих кандидатов R1: {_show_count(r1['duplicate_share_of_strict'])}.", ""))
+    lines.extend(("В JSON сохранены допуск по операторам и происхождению, численные квантили, распределения стадий, "
+                  "размер хранилища и переданные квитанции измерений.", ""))
+    return "\n".join(lines)
+
+
+def _plots(result, path, numerical_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    v3, r1 = result.get("v3_matched_operator_reference") or result["v3"], result.get("r1")
+    baseline_label = "V3 на общих операторах" if result.get("v3_matched_operator_reference") else "V3"
+    banks = {baseline_label: v3, **({"R1": r1} if r1 is not None else {})}
+    colors = {baseline_label: "#566574", "R1": "#167C71"}
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout="constrained")
+    labels = list(v3["rhs_admission_bins"])
+    for bank, data in banks.items():
+        bins = data["rhs_admission_bins"]
+        percent = [bins[key]["strict"]["percent"] for key in labels]
+        axes[0, 0].plot(range(len(labels)), [float("nan") if value is None else value for value in percent],
+                        "o-", label=bank, color=colors[bank])
+    axes[0, 0].set(xticks=range(len(labels)), xticklabels=labels, title="Строгий допуск по норме RHS", ylabel="Допущено, %")
+    axes[0, 0].tick_params(axis="x", labelrotation=40)
+
+    def counts(ax, klass, title, *, vertical=False):
+        positions = np.arange(len(klass))
+        width = .7 / len(banks)
+        for i, (name, data) in enumerate(banks.items()):
+            shift = width * (i - (len(banks) - 1) / 2.)
+            values = [value(data) for value in klass.values()]
+            drawn = [float("nan") if value is None else value for value in values]
+            if vertical:
+                ax.bar(positions + shift, drawn, width, label=name, color=colors[name])
+            else:
+                ax.barh(positions + shift, drawn, height=width, label=name, color=colors[name])
+        ax.set_title(title)
+        if vertical:
+            ax.set(xticks=positions, xticklabels=list(klass), ylabel="Число рецептов")
+        else:
+            ax.set(yticks=positions, yticklabels=list(klass), xlabel="Число родителей")
+            ax.invert_yaxis()
+
+    counts(axes[0, 1], {"Предложено": lambda data: data["offered_parents"],
+                       "Строгий допуск": lambda data: data["strict_parents"],
+                       "В индексе": lambda data: data["admitted_parents"]}, "Популяция родителей")
+    origins = {key: (lambda data, key=key: data["admitted_origin"].get(key, {"count": 0})["count"])
+               for key in sorted({key for data in banks.values() for key in data["admitted_origin"]})}
+    counts(axes[1, 0], origins, "Допущенные родители по происхождению")
+    stages = {key: (lambda data, key=key: data["classical_recipe_catalog"].get(key)
+                    if data is v3 else data["classical_recipe_catalog"].get(key, 0))
+              for key in STAGES if not key.startswith("model_")}
+    counts(axes[1, 1], stages, "Стадии: каталог V3 и квалифицированные R1", vertical=True)
+    for ax in axes.flat:
+        ax.grid(axis="y", alpha=.22)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.legend(frameon=False)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout="constrained")
+
+    def intervals(ax, values, names, title, *, linthresh, limit=None):
+        used = set()
+        for i, key in enumerate(names):
+            for offset, (label, data) in enumerate(banks.items()):
+                item = values(data, key)
+                if not item or "median" not in item:
+                    continue
+                low, median, high = (item[field] for field in ("p05", "median", "p95"))
+                y = i + .19 * (offset - (len(banks) - 1) / 2.)
+                ax.hlines(y, low, high, color=colors[label], lw=2)
+                ax.plot(median, y, "o", color=colors[label], label=label if label not in used else None)
+                used.add(label)
+        if limit is not None and used:
+            ax.axvline(limit, color="#A34436", linestyle="--", label="Строгий порог")
+        ax.set(yticks=range(len(names)), yticklabels=list(names.values()), title=title)
+        ax.grid(axis="x", alpha=.22)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.invert_yaxis()
+        ax.set_xscale("symlog", linthresh=linthresh)
+        if used:
+            ax.legend(frameon=False, loc="best")
+        else:
+            ax.text(.5, .5, "Нет численных измерений", transform=ax.transAxes, ha="center")
+
+    def certificate(data, key):
+        return data["numerical_certificates"].get(key)
+
+    def stage_metric(metric):
+        def locate(data, key):
+            return data["tested_stage_recipes"].get(key, {}).get("measured", {}).get(metric)
+        return locate
+
+    intervals(axes[0, 0], certificate, {
+        "original_relative_residual": "Исходная относительная",
+        "scaled_relative_residual": "Масштабированная относительная",
+        "normwise_backward_error": "Нормовая обратная ошибка",
+        "componentwise_backward_error": "Покомпонентная обратная ошибка",
+    }, "Численные сертификаты родителей", linthresh=1e-18, limit=STRICT_LIMIT)
+    intervals(axes[0, 1], certificate, {"response_amplification": "Усиление отклика",
+                                       "cancellation_amplification": "Сокращение при действии A"},
+              "Усиление и сокращение", linthresh=1e-6)
+    stages = {key: key for key in STAGES if any(key in data["tested_stage_recipes"] for data in banks.values())}
+    intervals(axes[1, 0], stage_metric("closure_stage_relative"), stages,
+              "Замыкание остаточного уравнения по стадиям", linthresh=1e-18, limit=STRICT_LIMIT)
+    intervals(axes[1, 1], stage_metric("stage_over_parent_rhs"), stages,
+              "Норма остатка стадии / норма RHS родителя", linthresh=1e-8)
+    fig.suptitle("Квантили P05, медиана и P95 по имеющимся измерениям")
+    fig.savefig(numerical_path, dpi=150)
+    plt.close(fig)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--v3-audit", required=True, type=Path)
+    parser.add_argument("--v3-bank", type=Path, help="Use the frozen TRAIN vectors for a matched directional rank and byte comparison.")
+    parser.add_argument("--r1", type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--sampler-v3", type=Path)
+    parser.add_argument("--sampler-r1", type=Path)
+    parser.add_argument("--runtime", type=Path, action="append", default=[])
+    parser.add_argument("--verify-array-pins", action="store_true", help="Read and hash all referenced FP64 array bytes.")
+    args = parser.parse_args(argv)
+    if args.sampler_r1 and args.r1 is None:
+        parser.error("--sampler-r1 requires --r1")
+    if args.output.exists():
+        parser.error("Use a fresh output directory to preserve prior evidence")
+    base = v3_baseline(args.v3_audit)
+    if args.v3_bank:
+        v3_direction_ranks(args.v3_bank, args.v3_audit, base, verify_arrays=args.verify_array_pins)
+    r1 = hp_population(args.r1, verify_arrays=args.verify_array_pins) if args.r1 else None
+    matched = None
+    if r1 is not None:
+        baseline_operators = set(base["operator_admission"])
+        current_operators = set(r1["direction_effective_rank_by_operator"])
+        shared = baseline_operators & current_operators
+        if shared and baseline_operators != current_operators:
+            matched = v3_baseline(args.v3_audit, shared)
+    schedulers = {}
+    if args.sampler_v3:
+        schedulers["v3"] = sampler(args.sampler_v3, base["bank_sha256"])
+    if args.sampler_r1:
+        schedulers["r1"] = sampler(args.sampler_r1, r1["inputs"][0]["sha256"])
+    result = dict(schema="amhf.hp.r1.bank-comparison/1", scope="TRAIN metadata and detached receipts", v3=base, r1=r1,
+                  v3_matched_operator_reference=matched,
+                  samplers=schedulers or None, runtime=[measured_runtime(path) for path in args.runtime] or None,
+                  limitations=["V3 stage qualification covers a numerical probe, not the entire recipe catalog.",
+                               "Immutable split groups do not establish independent history trajectories.",
+                               "A stored strict vector and a closed stage say nothing about later model quality."])
+    args.output.parent.mkdir(exist_ok=True, parents=True)
+    # Stage report creation on the same volume before exposing a complete report.
+    with TemporaryDirectory(prefix=".bank-analysis-", dir=args.output.parent) as temp:
+        staging = Path(temp) / "report"
+        staging.mkdir()
+        (staging / "BANK_ANALYTICS.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                                                     encoding="utf-8")
+        (staging / "BANK_ANALYTICS_RU.md").write_text(_markdown(result), encoding="utf-8")
+        _plots(result, staging / "BANK_DISTRIBUTIONS.png", staging / "BANK_NUMERICS.png")
+        staging.rename(args.output)
+    print(json.dumps({"report": str(args.output), "v3_strict": base["strict_parents"],
+                      "r1_admitted": r1["admitted_parents"] if r1 else None}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
