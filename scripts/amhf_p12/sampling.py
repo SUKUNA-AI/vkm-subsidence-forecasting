@@ -1,7 +1,11 @@
 """Reproducible, bounded operator-grouped training order for native task strata."""
 
 from collections import Counter, deque
-from hashlib import file_digest
+from dataclasses import dataclass
+from fractions import Fraction
+from hashlib import file_digest, sha256
+from heapq import heappop, heappush
+from itertools import islice
 import json
 
 import numpy as np
@@ -9,6 +13,8 @@ import numpy as np
 
 REVISION = "native-operator-strata-v2"
 STAGE_REVISION = "native-operator-stage-load-v3"
+HIERARCHICAL_REVISION = "native-hierarchical-coverage-r1"
+HIERARCHICAL_BURST_UPDATES = 16
 WEIGHTS = {"mechanical": 35, "force": 25, "spectral": 15, "manufactured": 20, "difficult": 5}
 PROTECTED_TRAIN_CARRIERS = frozenset(("B08", "B20", "B23"))
 
@@ -83,9 +89,20 @@ def _stage_batches(indices, labels, rng, width):
     return [order[i:i + width] for i in range(0, len(order), width)]
 
 
-def stratified_epoch(task_classes, seed, epoch, batch_size, accumulation, *, burst_updates=64,
-                     eligible_indices=None, revision=REVISION):
-    """Keep short homogeneous runs for resident cache, with no synthetic repeats."""
+def stratified_epoch(task_classes, seed, epoch, batch_size, accumulation, *, burst_updates=None,
+                     eligible_indices=None, revision=REVISION, operator_groups=None, max_updates=None,
+                     cursor=None, replay_percent=0, replay_eligible=None, bank_sha256=None):
+    """Schedule native tasks by the bank's bound sampler revision."""
+    if revision == HIERARCHICAL_REVISION:
+        return hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation,
+                                  operator_groups=operator_groups, eligible_indices=eligible_indices,
+                                  burst_updates=HIERARCHICAL_BURST_UPDATES if burst_updates is None else burst_updates,
+                                  max_updates=max_updates, cursor=cursor, replay_percent=replay_percent,
+                                  replay_eligible=replay_eligible, bank_sha256=bank_sha256)
+    if any(value is not None for value in (operator_groups, max_updates, cursor,
+                                           replay_eligible, bank_sha256)) or replay_percent:
+        raise ValueError("This sampler option requires the hierarchical revision")
+    burst_updates = 64 if burst_updates is None else burst_updates
     if not task_classes or not all(task_classes) or min(batch_size, accumulation, burst_updates) < 1:
         raise ValueError("A native schedule needs nonempty operator groups and positive batch sizes")
     if revision not in (REVISION, STAGE_REVISION):
@@ -127,3 +144,264 @@ def stratified_epoch(task_classes, seed, epoch, batch_size, accumulation, *, bur
     if stage_aware:
         state["stage_load_per_operator"] = stage_availability
     return order, state
+
+
+@dataclass(frozen=True)
+class OperatorStratum:
+    lineage: str
+    operator: str
+    dt_s: int
+    carrier: str
+    split: str = "TRAIN"
+
+
+@dataclass(frozen=True)
+class RecipeStratum:
+    origin: str
+    complexity: str
+    direction: str
+    stage: str | int | None
+
+
+def hierarchical_inputs(families, eligible_indices=None):
+    """Bind the native loader's train-only metadata to the sampler's index space."""
+    if eligible_indices is None:
+        eligible_indices = [range(family.task_count) for family in families]
+    task_classes, groups = [], []
+    for family, indices in zip(families, eligible_indices, strict=True):
+        group = None
+        classes = []
+        for index in indices:
+            row = family.sample_metadata(index)
+            current = OperatorStratum(row["lineage"], row["operator_sha256"], row["dt_s"],
+                                      row["carrier"], row["split"])
+            if group is not None and current != group:
+                raise ValueError("A native family must bind one lineage/operator/dt/split")
+            group = current
+            classes.append(RecipeStratum(row["origin"], row["complexity"], row["direction"], row["stage"]))
+        if group is None:
+            raise ValueError("A native train family has no eligible recipe")
+        groups.append(group)
+        task_classes.append(classes)
+    return task_classes, groups
+
+
+def _quota_order(lanes, rng, cost):
+    """Merge each lane at the midpoints of its own cumulative supply."""
+    if len(lanes) == 1:
+        yield from lanes[0]
+        return
+
+    queue = []
+    for tie, lane_index in enumerate(rng.permutation(len(lanes))):
+        lane = lanes[lane_index]
+        supply = sum(cost(item) for item in lane)
+        position = 0
+        midpoint = Fraction(cost(lane[position]), 2 * supply)
+        heappush(queue, (midpoint, tie, lane_index, position, 0, supply))
+    while queue:
+        _, tie, lane_index, position, taken, supply = heappop(queue)
+        lane = lanes[lane_index]
+        item = lane[position]
+        yield item
+        position += 1
+        if position < len(lane):
+            taken += cost(item)
+            midpoint = Fraction(2 * taken + cost(lane[position]), 2 * supply)
+            heappush(queue, (midpoint, tie, lane_index, position, taken, supply))
+
+
+def _unit_cost(_):
+    return 1
+
+
+def _recipe_order(rows, rng):
+    """Schedule origin, numerical complexity, direction, then stage."""
+    # The queues own indices only. Vectors are read by the native loader.
+    tree = {}
+    for index, row in rows:
+        tree.setdefault(row.origin, {}).setdefault(row.complexity, {}).setdefault(
+            row.direction, {}).setdefault(row.stage, []).append(index)
+
+    def visit(node):
+        if isinstance(node, list):
+            rng.shuffle(node)
+            return node
+        return list(_quota_order([visit(child) for child in node.values()], rng, _unit_cost))
+
+    return visit(tree)
+
+
+def _chunks(items, width):
+    items = iter(items)
+    while chunk := list(islice(items, width)):
+        yield chunk
+
+
+def _group_updates(group_index, recipe_order, batch_size, accumulation):
+    batches = _chunks(recipe_order, batch_size)
+    for update in _chunks(batches, accumulation):
+        yield [(group_index, batch) for batch in update]
+
+
+def _validate_recipe(row):
+    if (not isinstance(row, RecipeStratum)
+            or any(not isinstance(value, str) or not value.strip()
+                   for value in (row.origin, row.complexity, row.direction))
+            or type(row.stage) not in (str, int, type(None))
+            or (isinstance(row.stage, str) and not row.stage.strip())
+            or (type(row.stage) is int and row.stage < 0)):
+        raise ValueError("Every recipe needs origin, complexity, direction and a valid stage")
+
+
+def _validate_group(group):
+    if (not isinstance(group, OperatorStratum)
+            or any(not isinstance(value, str) or not value.strip()
+                   for value in (group.lineage, group.operator, group.carrier))
+            or group.carrier != group.carrier.strip().upper()
+            or group.carrier in PROTECTED_TRAIN_CARRIERS
+            or group.split not in ("TRAIN", "train")
+            or type(group.dt_s) is not int or group.dt_s < 1):
+        raise ValueError("A sampler group must be an unprotected TRAIN lineage/operator/dt")
+
+
+def _hash_row(digest, row):
+    digest.update(json.dumps(row, separators=(",", ":"), allow_nan=False).encode("ascii"))
+    digest.update(b"\n")
+
+
+def _with_static_replay(base, allowed, replay_percent, batch_size, accumulation):
+    """Use only previously presented train recipes, at most once each in replay."""
+    queues = [deque() for _ in allowed]
+    base_seen = replay_seen = 0
+    for update in base:
+        yield False, update
+        group = update[0][0]
+        for _, batch in update:
+            base_seen += len(batch)
+            queues[group].extend(index for index in batch if index in allowed[group])
+        budget = (base_seen * replay_percent) // (100 - replay_percent) - replay_seen
+        count = min(batch_size * accumulation, budget, len(queues[group]))
+        if count:
+            replay = [queues[group].popleft() for _ in range(count)]
+            yield True, [(group, batch) for batch in _chunks(replay, batch_size)]
+            replay_seen += count
+
+
+def hierarchical_epoch(task_classes, seed, epoch, batch_size, accumulation, *, operator_groups,
+                       eligible_indices=None, burst_updates=HIERARCHICAL_BURST_UPDATES, max_updates=None, cursor=None,
+                       replay_percent=0, replay_eligible=None, bank_sha256=None):
+    """Plan a full coverage cycle or a bounded window in the same no-repeat cycle.
+
+    Index counts define quotas at every level. Each update contains one operator;
+    bursts trade bounded local quota error for cache locality. A replay update
+    is explicitly marked and always comes after the recipe's first appearance.
+    A cursor resumes the same seeded plan and rejects changed inventory/configuration.
+    """
+    if any(type(n) is not int or n < 1 for n in (batch_size, accumulation, burst_updates)):
+        raise ValueError("Batch size, accumulation and operator burst must be positive integers")
+    if any(type(n) is not int or n < 0 for n in (seed, epoch)):
+        raise ValueError("Seed and cycle must be nonnegative integers")
+    if max_updates is not None and (type(max_updates) is not int or max_updates < 1):
+        raise ValueError("A representative window needs a positive update limit")
+    if (type(replay_percent) is not int or replay_percent not in (0, *range(10, 21))
+            or (replay_percent == 0) != (replay_eligible is None)):
+        raise ValueError("Static replay needs explicit eligible indices and a 10–20 percent cap")
+    if bank_sha256 is not None and (not isinstance(bank_sha256, str) or len(bank_sha256) != 64
+                                    or any(c not in "0123456789abcdef" for c in bank_sha256)):
+        raise ValueError("A pinned bank needs its lowercase SHA-256")
+    if not task_classes or not operator_groups:
+        raise ValueError("A native schedule needs nonempty operator groups")
+
+    rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence([seed, epoch, 4])))
+    if eligible_indices is None:
+        eligible_indices = [range(len(classes)) for classes in task_classes]
+    allowed = ([frozenset(indices) for indices in replay_eligible]
+               if replay_eligible is not None else [frozenset() for _ in task_classes])
+    digest = sha256()
+    _hash_row(digest, [HIERARCHICAL_REVISION, bank_sha256, seed, epoch, batch_size, accumulation,
+                       burst_updates, replay_percent])
+    operator_keys = set()
+    lineages = {}
+    availability = []
+    for group_index, (group, classes, indices, replay) in enumerate(
+            zip(operator_groups, task_classes, eligible_indices, allowed, strict=True)):
+        _validate_group(group)
+        group_key = group.lineage, group.operator, group.dt_s
+        if group_key in operator_keys:
+            raise ValueError("Duplicate lineage/operator/dt group")
+        operator_keys.add(group_key)
+        index_set = set(indices)
+        if (not classes or len(classes) != len(indices) or len(index_set) != len(indices)
+                or any(type(index) is not int or index < 0 for index in index_set)):
+            raise ValueError("Sampler labels must bind nonempty distinct task indices")
+        if not replay <= index_set or any(type(index) is not int for index in replay):
+            raise ValueError("Replay contains an unqualified recipe index")
+        _hash_row(digest, [*group_key, group.carrier, sorted(replay)])
+        origin_counts = Counter()
+        for index, row in zip(indices, classes, strict=True):
+            _validate_recipe(row)
+            _hash_row(digest, [index, row.origin, row.complexity, row.direction, row.stage])
+            origin_counts[row.origin] += 1
+        recipes = _recipe_order(zip(indices, classes, strict=True), rng)
+        updates = _group_updates(group_index, recipes, batch_size, accumulation)
+        lineages.setdefault(group.lineage, []).append(list(_chunks(updates, burst_updates)))
+        availability.append(dict(origin_counts))
+
+    inventory_sha256 = digest.hexdigest()
+    lineage_plans = [list(_quota_order(operators, rng, len)) for operators in lineages.values()]
+    base = (update for burst in _quota_order(lineage_plans, rng, len) for update in burst)
+    plan = (_with_static_replay(base, allowed, replay_percent, batch_size, accumulation)
+            if replay_percent else ((False, update) for update in base))
+    records = list(plan)
+    for replay, update in records:
+        _hash_row(digest, [replay, update])
+    schedule_sha256 = digest.hexdigest()
+
+    cursor_fields = {"revision": HIERARCHICAL_REVISION, "schedule_sha256": schedule_sha256}
+    start = 0
+    if cursor is not None:
+        if (not isinstance(cursor, dict) or set(cursor) != {*cursor_fields, "update_offset"}
+                or any(cursor.get(key) != value for key, value in cursor_fields.items())
+                or type(cursor["update_offset"]) is not int
+                or not 0 <= cursor["update_offset"] <= len(records)):
+            raise ValueError("Resume cursor does not bind this sampler schedule")
+        start = cursor["update_offset"]
+    end = len(records) if max_updates is None else min(len(records), start + max_updates)
+    base_seen = replay_seen = window_base = window_replay = 0
+    replay_offsets = []
+    for position, (replay, update) in enumerate(islice(records, end)):
+        items = sum(len(batch) for _, batch in update)
+        if replay:
+            replay_seen += items
+            if position >= start:
+                window_replay += items
+                replay_offsets.append(position - start)
+        else:
+            base_seen += items
+            if position >= start:
+                window_base += items
+
+    population = sum(sum(counts.values()) for counts in availability)
+    return [update for _, update in records[start:end]], {
+        **cursor_fields,
+        "inventory_sha256": inventory_sha256,
+        "bank_sha256": bank_sha256,
+        "cycle": epoch,
+        "mode": "full_coverage" if max_updates is None and start == 0 else "representative_window",
+        "total_updates": len(records),
+        "offset": start,
+        "next_cursor": {**cursor_fields, "update_offset": end},
+        "cycle_complete": end == len(records),
+        "burst_updates": burst_updates,
+        "batch_size": batch_size,
+        "accumulation": accumulation,
+        "base_population": population,
+        "available_per_operator": availability,
+        "base_seen": base_seen,
+        "replay_seen": replay_seen,
+        "window_base_presentations": window_base,
+        "window_replay_presentations": window_replay,
+        "window_replay_update_offsets": replay_offsets,
+        "static_replay_percent_cap": replay_percent,
+    }

@@ -1,0 +1,122 @@
+from collections import Counter
+import json
+
+import pytest
+
+from scripts.amhf_p12.sampling import (
+    HIERARCHICAL_REVISION,
+    OperatorStratum,
+    RecipeStratum,
+    hierarchical_epoch,
+    hierarchical_inputs,
+    stratified_epoch,
+)
+
+
+def population():
+    groups = [
+        OperatorStratum("lineage-a", "op-a1", 1, "B06"),
+        OperatorStratum("lineage-a", "op-a2", 2, "B06"),
+        OperatorStratum("lineage-b", "op-b1", 2, "B07"),
+    ]
+    labels = [RecipeStratum(origin, complexity, direction, stage)
+              for origin, count in (("force", 44), ("spectral", 8), ("predictor", 3))
+              for n in range(count) for complexity, direction in (("low", "x"), ("high", "z"))
+              for stage in (0, 4, "guarded_1")]
+    return [labels, labels[:-9], labels[:-27]], groups
+
+
+def positions(updates):
+    return [(group, index) for update in updates for group, batch in update for index in batch]
+
+
+def test_full_cover_and_window_resume_have_identical_order_and_hash():
+    labels, groups = population()
+    indices = [list(range(7, len(group) + 7)) for group in labels]
+    config = dict(operator_groups=groups, eligible_indices=indices, burst_updates=3,
+                  bank_sha256="a" * 64)
+    order, state = hierarchical_epoch(labels, 5, 1, 2, 2, **config)
+    assert (order, state) == stratified_epoch(labels, 5, 1, 2, 2, revision=HIERARCHICAL_REVISION, **config)
+    assert order != hierarchical_epoch(labels, 5, 2, 2, 2, **config)[0]
+    assert set(positions(order)) == {(group, index) for group, items in enumerate(indices) for index in items}
+    assert len(positions(order)) == state["base_population"]
+    assert state["cycle_complete"] and state["mode"] == "full_coverage"
+    assert all(len({group for group, _ in update}) == 1 for update in order)
+    assert all(len(update) <= 2 and all(len(batch) <= 2 for _, batch in update) for update in order)
+
+    cursor = None
+    reconstructed = []
+    while True:
+        window, record = hierarchical_epoch(labels, 5, 1, 2, 2, max_updates=17, cursor=cursor, **config)
+        cursor = json.loads(json.dumps(record["next_cursor"]))
+        reconstructed.extend(window)
+        assert record["mode"] == "representative_window"
+        assert record["base_seen"] == len(positions(reconstructed))
+        if record["cycle_complete"]:
+            break
+    assert reconstructed == order
+    assert record["schedule_sha256"] == state["schedule_sha256"]
+    with pytest.raises(ValueError, match="Resume cursor"):
+        hierarchical_epoch(labels, 5, 1, 2, 2, cursor=cursor, **{**config, "bank_sha256": "b" * 64})
+    with pytest.raises(ValueError, match="Resume cursor"):
+        hierarchical_epoch(labels, 5, 2, 2, 2, cursor=cursor, **config)
+
+
+def test_midpoint_quotas_keep_rare_nonempty_strata_into_late_windows():
+    labels = [RecipeStratum(origin, "bound", "x", "initial")
+              for origin, count in (("force", 820), ("spectral", 130), ("predictor", 50))
+              for _ in range(count)]
+    group = OperatorStratum("lineage", "operator", 1, "B06")
+    order, _ = hierarchical_epoch([labels], 8, 1, 2, 1, operator_groups=[group])
+    population_counts = Counter(row.origin for row in labels)
+    for start in range(0, 448, 32):
+        actual = Counter(labels[index].origin for _, index in positions(order[start:start + 32]))
+        assert actual["predictor"] > 0
+        assert actual["spectral"] > 0
+        for key, count in population_counts.items():
+            assert abs(actual[key] - 64 * count / len(labels)) <= 2
+
+
+def test_replay_is_marked_bounded_and_never_precedes_first_presentation():
+    labels, groups = population()
+    order, state = hierarchical_epoch(labels, 5, 1, 2, 1, operator_groups=groups, replay_percent=15,
+                                      replay_eligible=[range(len(items)) for items in labels])
+    base = set()
+    replayed = set()
+    replay_offsets = set(state["window_replay_update_offsets"])
+    for step, update in enumerate(order):
+        pairs = set(positions([update]))
+        if step in replay_offsets:
+            assert pairs <= base and pairs.isdisjoint(replayed)
+            replayed.update(pairs)
+        else:
+            assert pairs.isdisjoint(base)
+            base.update(pairs)
+        assert len(replayed) * 100 <= (len(base) + len(replayed)) * 15
+    assert len(base) == state["base_population"]
+    assert 0.1 <= len(replayed) / len(positions(order)) <= 0.15
+    with pytest.raises(ValueError, match="unqualified"):
+        hierarchical_epoch(labels, 5, 1, 2, 1, operator_groups=groups, replay_percent=15,
+                           replay_eligible=[[-1], [], []])
+
+
+@pytest.mark.parametrize("carrier", ["B08", "B20", "B23", " b08 "])
+def test_train_sampler_rejects_protected_carriers(carrier):
+    with pytest.raises(ValueError, match="unprotected TRAIN"):
+        hierarchical_epoch([[RecipeStratum("origin", "complexity", "direction", 0)]], 5, 1, 2, 1,
+                           operator_groups=[OperatorStratum("lineage", "operator", 1, carrier)])
+
+
+def test_metadata_adapter_uses_bound_original_indices():
+    class Family:
+        task_count = 3
+
+        def sample_metadata(self, index):
+            assert index != 1
+            return dict(lineage="lineage", operator_sha256="operator", dt_s=2, carrier="B06", split="train",
+                        origin="force", complexity="low", direction="x", stage=index)
+
+    indices = [[0, 2]]
+    labels, groups = hierarchical_inputs([Family()], indices)
+    schedule, _ = hierarchical_epoch(labels, 3, 0, 2, 1, operator_groups=groups, eligible_indices=indices)
+    assert set(positions(schedule)) == {(0, 0), (0, 2)}
