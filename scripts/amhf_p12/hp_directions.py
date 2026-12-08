@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from vkm_world.representations.world0.solver_capability import matrix_fingerprint
 
 
-GENERATOR_REVISION = "amhf-hp-r1-directions/2"
+GENERATOR_REVISION = "amhf-hp-r1-directions/3"
 ADJOINT_TOLERANCE = 1e-10
 
 
@@ -388,6 +388,55 @@ def _adjoint(matrix, factor, rows, refinements):
         best[:, improved] = solutions[:, improved]
         best_defects[improved] = defects[improved]
     return best
+
+
+def local_goal_covectors(goals, goal_sources, kinematics, coordinates, *, count_per_goal=6):
+    """Localize an existing vertical covector on exactly traced physical rows.
+
+    The restricted signed covector keeps the parent observation units and
+    normalization. It is an inferred component of the original observation.
+    """
+    covectors = np.asarray(goals, dtype=np.float64)
+    xyz = np.asarray(coordinates, dtype=np.float64)
+    lift = kinematics.lift.tocsc(copy=False)
+    if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.size != lift.shape[0] or not np.isfinite(xyz).all()
+            or covectors.shape != (len(goal_sources), lift.shape[1])
+            or not np.isfinite(covectors).all() or count_per_goal < 0):
+        raise ValueError("Local goals require the exact physical trace and parent goal covectors")
+    trace_sizes = np.diff(lift.indptr)
+    vertical = np.flatnonzero((kinematics.axis == 2) & (trace_sizes == 1))
+    nodes = lift.indices[lift.indptr[vertical]] // 3
+    localized, definitions = [], []
+    for goal, source in zip(covectors, goal_sources, strict=True):
+        if any(not source.get(key) for key in ("source_id", "observation_mapping", "unit")):
+            raise ValueError("Local goal covectors require a bound parent observation")
+        nonzero = goal[vertical] != 0.
+        original_rows, geometry = vertical[nonzero], xyz[nodes[nonzero]]
+        if count_per_goal == 0 or len(original_rows) < 8:
+            continue
+        extent = np.ptp(geometry, axis=0)
+        axis = int(np.argmax(extent))
+        if extent[axis] <= 0.:
+            continue
+        centers = np.linspace(.08, .92, count_per_goal)
+        radii = extent[axis] * np.resize([.13, .22, .32], count_per_goal)
+        origin = geometry.min(axis=0)
+        for index, (fraction, radius) in enumerate(zip(centers, radii, strict=True)):
+            coordinate = float(origin[axis] + fraction * extent[axis])
+            anchor = geometry[np.argmin(abs(geometry[:, axis] - coordinate))]
+            distance = linalg.norm(geometry - anchor, axis=1)
+            weight = np.maximum(1. - (distance / radius) ** 2, 0.) ** 2
+            if np.count_nonzero(weight) < 4:
+                continue
+            restricted = np.zeros_like(goal)
+            restricted[original_rows] = goal[original_rows] * weight
+            localized.append(restricted)
+            definitions.append(dict(source_id=f"{source['source_id']}/local_{index}", unit=source["unit"],
+                observation_mapping=dict(parent=source["observation_mapping"], geometry="signed_native_vertical_trace",
+                    equation="g_local[i] = g_parent[i] * max(1 - distance[i]^2 / radius^2, 0)^2",
+                    center_m=anchor.tolist(), radius_m=float(radius),
+                    retained_nonzero_native_rows=int(np.count_nonzero(restricted)))))
+    return np.asarray(localized).reshape(-1, lift.shape[1]), definitions
 
 
 def goal_directions(matrix, factor, goals, goal_sources, seed, *, capability, diagonal_scale,

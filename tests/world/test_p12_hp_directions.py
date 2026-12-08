@@ -114,3 +114,22 @@ def test_goal_directions_preserve_adjoint_identity_and_work_budget():
     assert not list(hp.goal_directions(matrix, BadFactor(), goals, sources, 789, capability=capability,
                                       diagonal_scale=scale, rejections=exclusions))
     assert len(exclusions) == len(goals)
+
+
+def test_local_goal_components_use_only_exact_vertical_trace():
+    xyz = np.column_stack((np.arange(60, dtype=float), np.zeros((60, 2))))
+    trace = sparse.eye(xyz.size, format="csc")
+    kinematics = NativeKinematics.bind(trace, np.arange(xyz.size), np.ones(xyz.size), len(xyz))
+    goal = np.zeros(xyz.size)
+    goal[2::3] = np.where(xyz[:, 0] < 30, -0.5, 0.5)
+    goal[27] = 1.  # A horizontal coordinate may not enter the vertical component.
+    mapping = dict(source_id="original", observation_mapping="parent_vector", unit="m")
+    local, sources = hp.local_goal_covectors(goal[None, :], [mapping], kinematics, xyz)
+    assert 4 <= len(sources) == len(local) <= 6
+    for row, source in zip(local, sources, strict=True):
+        assert source["unit"] == "m"
+        assert source["observation_mapping"]["parent"] == "parent_vector"
+        assert np.all((row * goal) >= 0.)
+        assert not row[27]
+        assert 4 <= np.count_nonzero(row) < len(xyz)
+        assert np.all(abs(row) <= abs(goal))
