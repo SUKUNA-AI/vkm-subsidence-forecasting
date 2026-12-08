@@ -93,6 +93,15 @@ def _read_bound(root, reference):
     return bank.read(_ref(root, reference))
 
 
+def _link_ref(source, target, reference):
+    original = _ref(source, reference)
+    destination = target / reference["name"]
+    if destination.exists():
+        _ref(target, reference)
+    else:
+        os.link(original, destination)
+
+
 @contextmanager
 def _exclusive(root):
     # A dead writer cannot leave a stale owner.
@@ -242,6 +251,7 @@ def _stage_certificate(matrix, b, dstar, iterate):
 def _stage_rows(matrix, b, dstar, parent_id, stages):
     if callable(stages):
         stages = stages()
+    seen = {}
     for stage, item in (stages or {}).items():
         if isinstance(stage, bool) or stage not in (*bank.SOLVER_STAGES, *MODEL_STAGES):
             raise ValueError(f"Unsupported HP stage {stage!r}")
@@ -251,8 +261,14 @@ def _stage_rows(matrix, b, dstar, parent_id, stages):
                                       or details.get("checkpoint_step") != 28160):
             raise ValueError("HP learned stages require the exact frozen selected checkpoint")
         proof = _stage_certificate(matrix, b, dstar, iterate)
-        yield dict(parent_id=parent_id, stage=stage, stage_id=_id(parent_id, stage),
-                   iterate_sha256=_vector_sha(iterate), certificate=proof, details=details), iterate
+        stage_id, iterate_sha = _id(parent_id, stage), _vector_sha(iterate)
+        row = dict(parent_id=parent_id, stage=stage, stage_id=stage_id,
+                   iterate_sha256=iterate_sha, certificate=proof, details=details)
+        if proof["resolved"]:
+            previous = seen.setdefault(iterate_sha, stage_id)
+            if previous != stage_id:
+                row.update(duplicate_of=previous)
+        yield row, iterate
 
 
 class HPBankWriter:
@@ -361,9 +377,13 @@ class HPBankWriter:
         def flush():
             nonlocal completed
             rows, rhs, teachers, stages, stage_vectors, states, state_vectors = ([] for _ in range(7))
+            diagnostic_rhs = []
             for row, b, dstar, stage_items, state in pending:
                 rows.append(row)
                 if dstar is None:
+                    if row["status"] == "RESIDUAL_ONLY" and b is not None:
+                        row["diagnostic_rhs_row"] = len(diagnostic_rhs)
+                        diagnostic_rhs.append(b)
                     continue
                 row["vector_row"] = len(rhs)
                 rhs.append(b)
@@ -386,6 +406,8 @@ class HPBankWriter:
                 references["q"] = _npy(self.root, "state-q", [q for _, q in state_vectors])
             if stage_vectors:
                 references["iterate"] = _npy(self.root, "iterate", stage_vectors)
+            if diagnostic_rhs:
+                references["diagnostic_rhs"] = _npy(self.root, "diagnostic-rhs", diagnostic_rhs)
             piece = dict(schema="vkm.amhf.hp-operator-shard/1", operator_id=op,
                          candidate_start=completed, parents=rows, stages=stages, states=states, arrays=references)
             ref = _json(self.root, "operator-shard", piece,
@@ -472,7 +494,8 @@ class HPBankWriter:
                     elif state_sha != source_row["state"]["sha256"]:
                         raise ValueError("A nondefault physical state needs pinned U/Q or a legacy predictor binding")
                     stage_items = tuple(_stage_rows(matrix, rhs, dstar, parent_id, candidate.stages))
-            candidate_id = _id(op, state_sha, metadata, row.get("rhs_sha256"), row.get("teacher_sha256"),
+            candidate_id = _id(op, completed + len(pending), state_sha, metadata,
+                               row.get("rhs_sha256"), row.get("teacher_sha256"),
                                [stage["iterate_sha256"] for stage, _ in stage_items])
             row["candidate_id"] = candidate_id
             pending.append((row, rhs, teacher, stage_items, state))
@@ -514,6 +537,7 @@ class HPBankWriter:
         if bank.native_operator_digest(matrix) != row["matrix"]["matrix_digest"]:
             raise ValueError("HP model stage append original operator digest changed")
         seen = set(data.stage_ids)
+        stage_vectors = dict(data.stage_directions)
         pending, pieces = [], []
 
         def flush():
@@ -536,6 +560,11 @@ class HPBankWriter:
                 if entry["stage_id"] in seen:
                     raise ValueError("A parent stage recipe cannot be appended more than once")
                 seen.add(entry["stage_id"])
+                if entry["certificate"]["resolved"]:
+                    key = (entry["parent_id"], entry["iterate_sha256"])
+                    previous = stage_vectors.setdefault(key, entry["stage_id"])
+                    if previous != entry["stage_id"]:
+                        entry["duplicate_of"] = previous
                 pending.append((entry, iterate))
                 if len(pending) >= self.shard_rows:
                     flush()
@@ -544,6 +573,46 @@ class HPBankWriter:
         result = dict(operator_id=op, append_id=append_id, references=pieces)
         _json(self.root, "append", result, name=append_receipt)
         return result
+
+    def import_operator(self, source_output, source_row):
+        """Publish an independently committed operator by same-volume immutable links."""
+        self._writeable()
+        _allowed_row(source_row)
+        source = Path(source_output).resolve()
+        binding = bank.read(source / "HP_BINDING.json")
+        if (binding["schema"] != bank.HP_SCHEMA or binding["source"] != bank.pin(self.source)
+                or binding["configuration"] != json.loads(_encode(self.configuration))):
+            raise ValueError("An imported HP operator must share the exact campaign configuration")
+        operator = _operator_id(source_row)
+        name = f"HP_OPERATOR-{operator}.json"
+        receipt_path = source / name
+        receipt = bank.read(receipt_path)
+        receipt_ref = {"name": name, "sha256": bank.sha(receipt_path)}
+        if receipt["operator_id"] != operator or _operator_id(receipt["row"]) != operator:
+            raise ValueError("Imported HP receipt does not bind to the requested operator")
+        if (self.root / name).exists():
+            _ref(self.root, receipt_ref)
+        _link_ref(source, self.root, receipt["row"]["payload"])
+
+        def link_shard(reference):
+            shard = _read_bound(source, reference)
+            if shard["operator_id"] != operator:
+                raise ValueError("Imported HP shard belongs to another operator")
+            for vector_ref in shard["arrays"].values():
+                _link_ref(source, self.root, vector_ref)
+            _link_ref(source, self.root, reference)
+
+        for reference in receipt["row"]["hp_shards"]:
+            link_shard(reference)
+        for path in sorted(source.glob(f"HP_APPEND-{operator}-*.json")):
+            item = bank.read(path)
+            if item["operator_id"] != operator:
+                raise ValueError("Imported HP append belongs to another operator")
+            for reference in item["references"]:
+                link_shard(reference)
+            _link_ref(source, self.root, {"name": path.name, "sha256": bank.sha(path)})
+        _link_ref(source, self.root, receipt_ref)
+        return receipt
 
     def _bound_row(self, receipt, layers=None):
         op = receipt["operator_id"]
@@ -560,7 +629,8 @@ class HPBankWriter:
         dataset = HPFamilyData(self.root, row)
         row.update(tasks=len(dataset.recipes), parent_tasks=len(dataset.parents),
                    predictor_state_sha256=sorted({parent["state_sha256"] for parent, _ in dataset.parents}),
-                   stage_certificates=dict(qualified=dataset.qualified, rejected=dataset.rejected),
+                   stage_certificates=dict(qualified=dataset.qualified, rejected=dataset.rejected,
+                                           aliases=dataset.aliases),
                    direction_effective_rank_sketch=receipt["rank_sketch_96"])
         return row
 
@@ -580,8 +650,28 @@ class HPBankWriter:
                         parent_tasks=sum(row["parent_tasks"] for row in rows),
                         split_manifest=dict(train=[row["operator_id"] for row in rows],
                                             development=[], independent=[], protected=["B08", "B20", "B23"]))
+        manifest["diagnostic_index"] = self._diagnostics(commits)
         bank.validate_split(manifest)
         return manifest
+
+    def _diagnostics(self, commits):
+        index = []
+        for receipt in commits:
+            for reference in receipt["row"]["hp_shards"]:
+                shard = _read_bound(self.root, reference)
+                for row in shard["parents"]:
+                    if "vector_row" in row:
+                        continue
+                    entry = dict(candidate_id=row["candidate_id"], operator_id=receipt["operator_id"],
+                                 source_shard=reference, admission=row["status"],
+                                 reason=row.get("duplicate_reason", row.get("reason")),
+                                 supervised_target_available=False, eligible_for_training=False)
+                    if "diagnostic_rhs_row" in row:
+                        entry.update(rhs=shard["arrays"]["diagnostic_rhs"], rhs_row=row["diagnostic_rhs_row"])
+                    index.append(entry)
+        residual = [entry for entry in index if entry["admission"] == "RESIDUAL_ONLY"]
+        return dict(exclusions=_json(self.root, "HP_EXCLUSIONS", index),
+                    residual_only=_json(self.root, "HP_RESIDUAL_ONLY", residual))
 
     def snapshot(self, *, layers=None):
         """Write an immutable manifest view without copying any parent/stage shards."""
@@ -603,7 +693,7 @@ class HPBankWriter:
 
 
 def _materialize(stage):
-    return stage["certificate"]["resolved"] and (
+    return stage["certificate"]["resolved"] and "duplicate_of" not in stage and (
         stage["stage"] in MODEL_STAGES or stage["details"].get("materialize", True))
 
 
@@ -616,7 +706,8 @@ class HPFamilyData:
         self.legacy_maps = {}
         self.states, self.parents, self.parent_by_id = {}, [], {}
         self.stage_ids = set()
-        self.qualified = self.rejected = 0
+        self.stage_directions = {}
+        self.qualified = self.rejected = self.aliases = 0
         stages = defaultdict(list)
         undisplayed = set()
         for reference in (*row["hp_shards"], *row["hp_stage_appends"]):
@@ -652,6 +743,10 @@ class HPFamilyData:
                     raise ValueError("HP stage does not reference a unique strict parent")
                 self.stage_ids.add(stage_id)
                 if stage["certificate"]["resolved"]:
+                    if "duplicate_of" in stage:
+                        self.aliases += 1
+                        continue
+                    self.stage_directions[stage["parent_id"], stage["iterate_sha256"]] = stage_id
                     self.qualified += 1
                     stages[stage["parent_id"]].append((stage, arrays))
                 else:
