@@ -23,7 +23,8 @@ ENTRIES = {"train": ROOT / "scripts/amhf_p11/train_residual_pse.py",
            "profile": ROOT / "scripts/amhf_p12/profile_runtime.py",
            "qualify": ROOT / "scripts/amhf_p12/verify_runtime.py",
            "audit": ROOT / "scripts/amhf_p12/native_readiness.py",
-           "residual": ROOT / "scripts/amhf_p12/hp_residuals.py"}
+           "residual": ROOT / "scripts/amhf_p12/hp_residuals.py",
+           "hard-bank": ROOT / "scripts/amhf_p12/hp_hard_bank.py"}
 
 
 def sha(path):
