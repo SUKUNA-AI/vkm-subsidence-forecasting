@@ -158,7 +158,7 @@ def _train_only(record):
 
 @torch.inference_mode()
 def iter_guarded_rollout(batch, frozen, parent_indices, *, stage="protected", horizons=HORIZONS,
-                         solve_correction=None):
+                         solve_correction=None, diagnostics=None):
     """Yield checkpoints at the requested horizons in one bounded two-parent trajectory.
 
     The default starting iterate is the existing protected stage. Stored states use the
@@ -182,14 +182,29 @@ def iter_guarded_rollout(batch, frozen, parent_indices, *, stage="protected", ho
     model = frozen.model
     begin = perf_counter()
     matrix = family.matrix
-    parents = family.record["parent_tasks"]
-    recipes = tuple(parents + index * len(batch.explicit_stages) + batch.explicit_stages.index(stage)
-                    for index in indices)
-    rhs, teacher, iterate = batch.prepare_host(recipes, epoch=0)
+    carrier, default, physics, _, domain, _ = batch.workset(model)
+    if stage == "protected":
+        rhs, teacher = batch.host_rows(indices)
+        iterate = np.stack([domain.mechanics.complement_rhs(load)[0] for load in rhs])
+    elif getattr(family, "hp_data", None) is None:
+        parents = family.record["parent_tasks"]
+        recipes = tuple(parents + index * len(batch.explicit_stages) + batch.explicit_stages.index(stage)
+                        for index in indices)
+        rhs, teacher, iterate = batch.prepare_host(recipes, epoch=0)
+    else:
+        selected = set(indices)
+        recipes = {parent: recipe for recipe, (parent, entry, _) in enumerate(family.hp_data.recipes)
+                   if parent in selected and entry is not None and entry["stage"] == stage}
+        if recipes.keys() != selected:
+            raise ValueError("The curated HP parent lacks the requested qualified anchor")
+        cached = [family.sample_cached_iterate(recipes[index]) for index in indices]
+        if any(value is None for value in cached):
+            raise ValueError("The curated HP rollout requires the selected nonprotected anchor to be materialized")
+        rhs, teacher = batch.host_rows(indices)
+        iterate = np.stack(cached)
     if any(not np.any(load) or _relative(load - matrix @ target, load) >= STRICT_TOLERANCE
            for load, target in zip(rhs, teacher, strict=True)):
         raise ValueError("On-policy generation requires a strict original-CSR parent teacher")
-    carrier, default, physics, _, domain, _ = batch.workset(model)
     frames = []
     for index in indices:
         u, q = family.sample_state(index)
@@ -223,6 +238,8 @@ def iter_guarded_rollout(batch, frozen, parent_indices, *, stage="protected", ho
         for position, row in enumerate(alive):
             load, target, old = rhs[row], teacher[row], iterate[row]
             candidate, action = _action_transition(matrix, load, old, target, protected, fine[position], coarse[position])
+            if diagnostics is not None:
+                diagnostics(indices[row], step, residuals[position], fine[position], coarse[position], action)
             metadata = dict(identity, action=action, elapsed_step_batch_seconds=perf_counter() - started)
             if candidate is None:
                 yield RolloutStage(indices[row], step, None, None, None, dict(
