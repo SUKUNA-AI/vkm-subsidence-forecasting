@@ -42,6 +42,7 @@ def _manifest(tmp_path):
     receipt = dict(operator_id="op", row=row, candidates=3)
     root = dict(schema=analytics.HP_SCHEMA, status="DATA_ONLY", families=[deepcopy(row)], cutoff_s=4,
                 parent_tasks=1, total_train_tasks=3, operator_variants=1, training_parent_groups=["g"],
+                split_manifest=dict(train=["op"], development=[], independent=[], protected=sorted(analytics.PROTECTED)),
                 operator_receipts=[_write(tmp_path / "operator.json", receipt)], selected_layers=["CORE"])
     path = tmp_path / "BANK.json"
     _write(path, root)
