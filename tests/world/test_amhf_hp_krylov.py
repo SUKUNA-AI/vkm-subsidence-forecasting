@@ -69,6 +69,9 @@ def test_smoother_start_is_independently_read_back():
     assert direction @ residual.rhs == approx(0., abs=1e-15)
     assert residual.source_id == "p1"
     assert residual.kind == "diagonal_smoother_residual"
+    small_rhs = KrylovStart(1e-200 * rhs, "physical_rhs", "small-p1")
+    small = diagonal_smoother_start(matrix, small_rhs)
+    np.testing.assert_allclose(small.rhs / 1e-200, residual.rhs, rtol=1e-13)
 
 
 def test_bounded_covariance_blind_to_scale_and_sensitive_to_direction():

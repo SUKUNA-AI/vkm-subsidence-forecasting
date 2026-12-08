@@ -58,13 +58,17 @@ def diagonal_smoother_start(matrix, start, preconditioner_diagonal=None):
     diagonal = _fp64_vector(diagonal, len(rhs))
     if np.any(diagonal <= 0.):
         raise ValueError("The smoother diagonal is not positive")
-    correction = rhs / diagonal
+    amplitude = np.max(np.abs(rhs))
+    if amplitude == 0.:
+        raise ValueError("The smoother start requires a nonzero RHS")
+    normalized_rhs = rhs / amplitude
+    correction = normalized_rhs / diagonal
     image = matrix @ correction
-    numerator = np.dot(rhs, correction)
+    numerator = np.dot(normalized_rhs, correction)
     denominator = np.dot(correction, image)
     if not np.isfinite((numerator, denominator)).all() or min(numerator, denominator) <= 0.:
         raise ValueError("The smoother step has no positive, finite energy denominator")
-    iterate = (numerator / denominator) * correction
+    iterate = amplitude * ((numerator / denominator) * correction)
     return KrylovStart(rhs - matrix @ iterate, "diagonal_smoother_residual", start.source_id)
 
 
