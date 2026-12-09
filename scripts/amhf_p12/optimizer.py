@@ -8,6 +8,9 @@ from scripts.amhf_p12.optimizer_soap import MatrixSOAP
 
 
 OPTIMIZER_ROUTES = ("adamw-reference", "adamw-tuned", "muon-adamw", "soap-adamw")
+R2_ADAMW_REVISION = "p12-hp-r2-cold-adamw-v1"
+R2_ADAMW_BETAS = (.9, .995)
+R2_ADAMW_DECAY = 1e-3
 ADAMW_PROFILES = {
     "physical_context": (.65, 1., (.9, .995)),
     "signed_residual": (1.15, 1., (.9, .98)),
@@ -79,8 +82,10 @@ class SplitOptimizer(torch.optim.Optimizer):
 
 
 def build_optimizer(model, route="adamw-reference", *, lr=7.5e-4, weight_decay=1e-4, fused=False,
-                    clip_norm=1., soap_refresh=16, soap_max_dim=64):
+                    clip_norm=1., soap_refresh=16, soap_max_dim=64, _cold_r2=False):
     """Return an optimizer and a JSON-safe manifest for trainer state binding."""
+    if _cold_r2 and (route != "adamw-tuned" or weight_decay != R2_ADAMW_DECAY):
+        raise ValueError("The cold R2 contract requires tuned AdamW and its fixed matrix decay")
     if route not in OPTIMIZER_ROUTES:
         raise ValueError(f"Unknown P12 optimizer route {route!r}")
     if not all(math.isfinite(value) for value in (lr, weight_decay, clip_norm)) or min(lr, clip_norm) <= 0. or weight_decay < 0.:
@@ -92,6 +97,9 @@ def build_optimizer(model, route="adamw-reference", *, lr=7.5e-4, weight_decay=1
         raise ValueError("P12 requires trainable optimizer parameters")
     receipt = dict(route=route, revision="p12-hp-v1", torch_version=str(torch.__version__),
                    clip_norm=clip_norm, base_lr=lr, base_weight_decay=weight_decay, fused_adamw=bool(fused), groups=[])
+    if _cold_r2:
+        receipt.update(revision=R2_ADAMW_REVISION, state_initialization="EMPTY",
+                       weight_decay_policy="TRAINABLE_2D_EXCLUDING_NORMALIZATION_SCALING")
     if route == "adamw-reference":
         parameters = [parameter for _, parameter in named]
         receipt["groups"].append(dict(role="legacy", backend="adamw", lr=lr, weight_decay=weight_decay,
@@ -100,15 +108,21 @@ def build_optimizer(model, route="adamw-reference", *, lr=7.5e-4, weight_decay=1
         return torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay, fused=True if fused else None), receipt
 
     assigned = {}
-    for name, parameter in named:
+    for ordinal, (name, parameter) in enumerate(named):
         role = _role(name, parameter)
         backend = _matrix_route(route, role, name, parameter, soap_max_dim)
-        assigned.setdefault((backend, role), []).append((name, parameter))
+        decay = ADAMW_PROFILES[role][1]
+        if _cold_r2:
+            decay = float(parameter.ndim == 2 and role != "normalization_scaling")
+        assigned.setdefault((backend, role, decay), []).append((name, parameter, ordinal))
     groups_by_backend = {backend: [] for backend in ("adamw", "muon", "soap")}
-    for (backend, role), pairs in assigned.items():
-        scale, decay, betas = ADAMW_PROFILES[role]
-        names, parameters = map(list, zip(*pairs, strict=True))
+    for (backend, role, decay), rows in assigned.items():
+        scale, _, betas = ADAMW_PROFILES[role]
+        names, parameters, ordinals = map(list, zip(*rows, strict=True))
         group = dict(params=parameters, param_names=names, lr=lr * scale, weight_decay=weight_decay * decay)
+        if _cold_r2:
+            betas = R2_ADAMW_BETAS
+            group.update(r2_role=role, r2_lr_multiplier=scale, r2_gradient_ordinals=ordinals)
         if backend != "muon":
             group["betas"] = betas
         groups_by_backend[backend].append(group)
@@ -116,6 +130,9 @@ def build_optimizer(model, route="adamw-reference", *, lr=7.5e-4, weight_decay=1
                    parameters=names, numel=sum(parameter.numel() for parameter in parameters))
         if backend != "muon":
             row["betas"] = list(betas)
+        if _cold_r2:
+            row["lr_multiplier"] = scale
+            row["eps"] = 1e-8
         receipt["groups"].append(row)
 
     parts = {}
@@ -135,3 +152,9 @@ def build_optimizer(model, route="adamw-reference", *, lr=7.5e-4, weight_decay=1
         receipt["soap"] = {**spec, "statistics_dtype": "float32", "grouped_execution": False,
                            "first_gradient": "basis_only"}
     return (parts["adamw"] if route == "adamw-tuned" else SplitOptimizer(parts)), receipt
+
+
+def build_cold_adamw(model, *, lr, fused=False, clip_norm=1.):
+    """Use the established tuned AdamW roles with the pinned cold R2 policy."""
+    return build_optimizer(model, "adamw-tuned", lr=lr, weight_decay=R2_ADAMW_DECAY,
+                           fused=fused, clip_norm=clip_norm, _cold_r2=True)

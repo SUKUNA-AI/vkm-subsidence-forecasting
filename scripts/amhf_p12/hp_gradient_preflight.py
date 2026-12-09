@@ -2,7 +2,10 @@
 
 import argparse
 from hashlib import file_digest
+from itertools import islice
 import json
+import math
+from numbers import Real
 from pathlib import Path
 import sys
 
@@ -16,6 +19,154 @@ SPLIT = "train"
 PROBE_OPERATOR = ("B16", 3944700)
 PROBE_STAGES = ((854, 48), (855, "model_1"))
 BANK_SHA256 = "c68e3ed5ef78718a19039c060f7b5e6acdb774a50500ed72ae381faf9d7783ef"
+R2_CALIBRATION_UPDATES = 64
+
+
+def calibrate_r2_q90(gradient_norms):
+    """Use one unweighted FP64 norm per completed gradient accumulation."""
+    values = list(islice(gradient_norms, R2_CALIBRATION_UPDATES + 1))
+    if (len(values) != R2_CALIBRATION_UPDATES
+            or any(not isinstance(value, Real) or isinstance(value, bool)
+                   or not math.isfinite(value) or value <= 0. for value in values)):
+        raise ValueError("R2 clip calibration requires exactly 64 finite positive accumulated gradient norms")
+    ranked = sorted(float(value) for value in values)
+    # Type-7 sample quantile. The zero-based position is exactly 56 + 7/10.
+    q90 = ranked[56] + .7 * (ranked[57] - ranked[56])
+    return dict(sample_count=len(values), method="LINEAR_N_MINUS_ONE", quantile=.9, q90=q90,
+                rank_zero_based=[56, 57], interpolation_fraction=.7, rank_values=ranked[56:58],
+                minimum=ranked[0], maximum=ranked[-1], optimizer_updates=0)
+
+
+@torch.no_grad()
+def adamw_first_step_delta(parameter, clipped_gradient, *, lr, weight_decay, eps):
+    """Evaluate the FP64 real-arithmetic first-step affine update of cold AdamW.
+
+    None means PyTorch skips the parameter entirely. A gradient tensor of
+    zeros still admits decoupled weight decay.
+    """
+    rates = (lr, weight_decay, eps)
+    if (not all(isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value) for value in rates)
+            or lr < 0. or weight_decay < 0. or eps <= 0.):
+        raise ValueError("Cold AdamW requires finite nonnegative rates and positive epsilon")
+    if (parameter.dtype not in (torch.float32, torch.float64) or parameter.layout != torch.strided
+            or not bool(torch.isfinite(parameter).all())):
+        raise ValueError("Cold AdamW requires finite dense FP32/FP64 parameters")
+    weight = parameter.detach().double()
+    if clipped_gradient is None:
+        return torch.zeros_like(weight)
+    if (clipped_gradient.shape != parameter.shape or clipped_gradient.device != parameter.device
+            or clipped_gradient.dtype != parameter.dtype or clipped_gradient.layout != torch.strided
+            or not bool(torch.isfinite(clipped_gradient).all())):
+        raise ValueError("Cold AdamW requires a finite gradient matching the parameter")
+    gradient = clipped_gradient.detach().double()
+    delta = -lr * (weight_decay * weight + gradient / (gradient.abs() + eps))
+    if not bool(torch.isfinite(delta).all()):
+        raise FloatingPointError("The predicted first AdamW update is nonfinite")
+    return delta
+
+
+def _cold_gradient_order(groups):
+    parameters = [p for group in groups for p in group["params"]]
+    if len(parameters) != len({id(parameter) for parameter in parameters}):
+        raise ValueError("Cold AdamW parameter groups overlap")
+    if not any("r2_gradient_ordinals" in group for group in groups):
+        return parameters
+    ordered = []
+    for group in groups:
+        ordinals = group.get("r2_gradient_ordinals", ())
+        if len(ordinals) != len(group["params"]) or any(type(value) is not int for value in ordinals):
+            raise ValueError("Malformed R2 model gradient order")
+        ordered.extend(zip(ordinals, group["params"], strict=True))
+    ordered.sort(key=lambda pair: pair[0])
+    if [ordinal for ordinal, _ in ordered] != list(range(len(parameters))):
+        raise ValueError("The R2 gradient order must be a complete parameter permutation")
+    return [parameter for _, parameter in ordered]
+
+
+def _gradient_norm_fp64(gradients):
+    if any(g.layout != torch.strided or g.dtype not in (torch.float32, torch.float64) for g in gradients):
+        raise ValueError("The clip requires finite dense FP32/FP64 gradients")
+    if len({g.device for g in gradients}) > 1:
+        raise ValueError("The cold R2 clip expects gradients on one device")
+    if not gradients:
+        return 0.
+    component_norms = torch.stack([torch.linalg.vector_norm(g, dtype=torch.float64) for g in gradients])
+    result = torch.linalg.vector_norm(component_norms).item()
+    if not math.isfinite(result):
+        raise FloatingPointError("The FP64 global gradient norm is nonfinite")
+    return result
+
+
+@torch.no_grad()
+def measure_accumulated_gradient_norm(optimizer):
+    """Measure one raw, already-accumulated gradient without clipping or updating."""
+    ordered = _cold_gradient_order(optimizer.param_groups)
+    gradients = [p.grad.detach() for p in ordered if p.grad is not None]
+    if not gradients:
+        raise ValueError("The accumulated group did not produce any gradients")
+    return _gradient_norm_fp64(gradients)
+
+
+def _ratio(weight_l2, update_l2):
+    if not all(math.isfinite(value) for value in (weight_l2, update_l2)):
+        raise FloatingPointError("Cold AdamW diagnostic norms are nonfinite")
+    if weight_l2 == 0.:
+        status = "ZERO_WEIGHT_ZERO_UPDATE" if update_l2 == 0. else "ZERO_WEIGHT_NONZERO_UPDATE"
+        return dict(weight_l2=weight_l2, update_l2=update_l2, update_to_weight=None, ratio_status=status)
+    ratio = update_l2 / weight_l2
+    if not math.isfinite(ratio):
+        raise FloatingPointError("The predicted update-to-weight ratio overflowed")
+    return dict(weight_l2=weight_l2, update_l2=update_l2, update_to_weight=ratio, ratio_status="DEFINED")
+
+
+@torch.no_grad()
+def predict_first_adamw_step(optimizer, *, clip_norm=None):
+    """Read the exact groups and predict the first update without stepping.
+
+    A requested clip uses the model's FP64 global norm and the same FP32
+    multiplication policy as clip_fp64_gradients. Parameter updates are
+    ideal FP64 deltas, before PyTorch rounds the stored update.
+    """
+    if not isinstance(optimizer, torch.optim.AdamW) or any(optimizer.state.values()):
+        raise ValueError("The predictor requires cold AdamW with empty moments")
+    groups = optimizer.param_groups
+    if any(group.get("maximize") or group.get("differentiable") or group.get("amsgrad") for group in groups):
+        raise ValueError("The predictor requires ordinary minimizing cold AdamW")
+    if clip_norm is not None and (not isinstance(clip_norm, Real) or isinstance(clip_norm, bool)
+                                  or not math.isfinite(clip_norm) or clip_norm <= 0.):
+        raise ValueError("The gradient clip must be finite and positive")
+    ordered = _cold_gradient_order(groups)
+    gradients = [p.grad.detach() for p in ordered if p.grad is not None]
+    if not gradients and clip_norm is not None:
+        raise ValueError("The accumulated group did not produce any gradients")
+    gradient_norm = _gradient_norm_fp64(gradients)
+    factor = clip_norm / gradient_norm if clip_norm is not None and gradient_norm > clip_norm else 1.
+    multipliers = (() if factor == 1. else
+                   (factor**0.5,) * 2 if factor < torch.finfo(torch.float32).tiny else (factor,))
+
+    results = []
+    for group in groups:
+        weight_norms, update_norms = [], []
+        active = 0
+        for parameter in group["params"]:
+            gradient = parameter.grad
+            if gradient is not None:
+                active += 1
+                for multiplier in multipliers:
+                    gradient = gradient * multiplier
+            delta = adamw_first_step_delta(parameter, gradient, lr=group["lr"],
+                                           weight_decay=group["weight_decay"], eps=group["eps"])
+            weight_norms.append(torch.linalg.vector_norm(parameter, dtype=torch.float64).item())
+            update_norms.append(torch.linalg.vector_norm(delta).item())
+        results.append(dict(role=group.get("r2_role"), lr=group["lr"],
+                            lr_multiplier=group.get("r2_lr_multiplier"), betas=list(group["betas"]),
+                            weight_decay=group["weight_decay"], gradient_parameters=active,
+                            parameters=len(group["params"]),
+                            **_ratio(math.hypot(*weight_norms), math.hypot(*update_norms))))
+    return dict(status="PREDICTED_COLD_ADAMW", optimizer_updates=0, gradient_norm_fp64=gradient_norm,
+                clip_norm=clip_norm, clip_multiplier=factor, applied_clip_multipliers=list(multipliers),
+                groups=results, ratio=_ratio(math.hypot(*(row["weight_l2"] for row in results)),
+                                             math.hypot(*(row["update_l2"] for row in results))))
 
 
 def _norm(rows):
