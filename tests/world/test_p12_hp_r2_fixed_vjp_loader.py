@@ -20,7 +20,7 @@ def test_fixed_vjp_loader_executes_only_pinned_local_bytes(tmp_path, monkeypatch
     )
     monkeypatch.setenv("AMHF_R2_FIXED_VJP_PROBE", str(path))
     monkeypatch.setattr(loader, "sha256", lambda _: SimpleNamespace(
-        hexdigest=lambda: "284cbbd86ac8b6dde5bb9bace149b7b166509e2762f21bc252a983d3547a8feb"))
+        hexdigest=lambda: "4ff4bc283e1bc13f3433592ebe59b6d44fd6b559123e16cb5f3d3e9923faa2e2"))
     assert loader.run_fixed_vjp(1, named=2) == ((1,), {"named": 2})
     path.write_text("raise AssertionError('bytes changed')\n", encoding="utf-8")
     monkeypatch.undo()
