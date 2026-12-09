@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 
 
-REVISION = "hp-warmup-plateau-v1"
+REVISION = "hp-warmup-plateau-v2"
 
 
 @dataclass(frozen=True)
@@ -25,7 +25,8 @@ class PlateauConfig:
         if (self.warmup_updates < 0 or self.cooldown_checks < 0 or self.plateau_checks < 1
                 or self.stop_vetoes < 1 or self.stop_checks <= self.plateau_checks):
             raise ValueError("Invalid warmup, plateau or stopping thresholds")
-        if not (0. < self.min_lr_ratio <= 1. and 0. < self.reduce_factor < 1.):
+        if (type(self.min_lr_ratio) not in (int, float) or type(self.reduce_factor) not in (int, float)
+                or not (0. < self.min_lr_ratio <= 1. and 0. < self.reduce_factor < 1.)):
             raise ValueError("Invalid schedule LR ratios")
 
 
@@ -70,23 +71,27 @@ class WarmupPlateau:
                 or self.updates <= self.last_observed_update or self.stop_reason is not None):
             raise ValueError("Expected one qualified development decision per update")
         self.last_observed_update = self.updates
+        # Warmup grants patience for lack of improvement, but it does not
+        # exempt consecutive violations of the fixed development vetoes.
+        self.vetoes = self.vetoes + 1 if vetoed else 0
+        if self.vetoes >= self.config.stop_vetoes:
+            self.stop_reason = "CONSECUTIVE_VETOES"
+            return
         if self.updates < self.config.warmup_updates:
             return
 
-        self.vetoes = self.vetoes + 1 if vetoed else 0
         if improved:
             self.bad_checks = self.since_reduction = 0
         else:
             self.bad_checks += 1
-        if self.vetoes >= self.config.stop_vetoes:
-            self.stop_reason = "CONSECUTIVE_VETOES"
-        elif self.bad_checks >= self.config.stop_checks:
+        if self.bad_checks >= self.config.stop_checks:
             self.stop_reason = "NO_ACCEPTED_IMPROVEMENT"
+            return
         if self.cooldown:
             self.cooldown -= 1
         elif not improved:
             self.since_reduction += 1
-            if self.stop_reason is None and self.since_reduction >= self.config.plateau_checks:
+            if self.since_reduction >= self.config.plateau_checks:
                 self.decay = max(self.config.min_lr_ratio, self.decay * self.config.reduce_factor)
                 self.since_reduction = 0
                 self.cooldown = self.config.cooldown_checks
@@ -106,14 +111,22 @@ class WarmupPlateau:
         counters = ("updates", "last_observed_update", "bad_checks", "vetoes", "cooldown", "since_reduction")
         if (any(type(state[key]) is not int or state[key] < 0 for key in counters)
                 or state["last_observed_update"] > state["updates"]
-                or state["vetoes"] > state["bad_checks"]
+                or max(state["vetoes"], state["bad_checks"]) > state["last_observed_update"]
                 or state["cooldown"] > self.config.cooldown_checks
-                or state["since_reduction"] > self.config.plateau_checks
+                or state["since_reduction"] >= self.config.plateau_checks
+                or state["since_reduction"] > state["bad_checks"]
+                or type(state["decay"]) not in (int, float)
                 or not self.config.min_lr_ratio <= state["decay"] <= 1.
-                or state["stop_reason"] not in (None, "CONSECUTIVE_VETOES", "NO_ACCEPTED_IMPROVEMENT")):
+                or state["vetoes"] > self.config.stop_vetoes
+                or state["bad_checks"] > self.config.stop_checks):
             raise ValueError("Invalid schedule state")
+        stop = ("CONSECUTIVE_VETOES" if state["vetoes"] == self.config.stop_vetoes
+                else "NO_ACCEPTED_IMPROVEMENT" if state["bad_checks"] == self.config.stop_checks
+                else None)
+        if state["stop_reason"] != stop or (stop and state["last_observed_update"] != state["updates"]):
+            raise ValueError("Checkpoint schedule has an inconsistent terminal decision")
         factor = min(1., (state["updates"] + 1) / max(self.config.warmup_updates, 1)) * state["decay"]
-        if any(abs(actual - base * factor) > base * 1e-14
+        if any(not isfinite(actual) or abs(actual - base * factor) > base * 1e-14
                for actual, base in zip(self.get_last_lr(), self.base_lrs, strict=True)):
             raise ValueError("Optimizer and scheduler checkpoint rates disagree")
         for key in (*counters, "decay", "stop_reason"):
