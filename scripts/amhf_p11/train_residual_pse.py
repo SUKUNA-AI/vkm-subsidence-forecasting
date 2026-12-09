@@ -781,11 +781,14 @@ def train(args, plan, model, device):
     calibration_index = getattr(args, "r2_calibration_groups", None)
     calibration_index_sha = getattr(args, "r2_calibration_groups_sha256", None)
     monitor_repeat = getattr(args, "r2_monitor_repeat", False)
+    runtime_benchmark = getattr(args, "r2_runtime_benchmark", False)
     if (bool(calibration_index) != bool(calibration_index_sha)
             or calibration_index and (not r2_path or not hp_data_only)):
         raise ValueError("R2 gradient calibration requires a pinned group index and data-only execution")
     if monitor_repeat and (not r2_path or not hp_data_only or calibration_index):
         raise ValueError("R2 monitor repetition is a separate data-only check")
+    if runtime_benchmark and not calibration_index:
+        raise ValueError("R2 runtime benchmarking requires the pinned FIT group index")
     r2 = None
     reuse_actions = getattr(args, "reuse_actions", False)
     unroll_steps = getattr(args, "unroll_steps", 0)
@@ -920,9 +923,6 @@ def train(args, plan, model, device):
         if not hp_data_only and r2["max_optimizer_updates"] != len(hp_plan.order):
             raise ValueError("The R2 TRAIN plan length must match the single-run optimizer update budget")
     if calibration_index:
-        from scripts.amhf_p12.hp_r2_gradient_calibration import run_r2_gradient_calibration
-        from scripts.amhf_p12.optimizer import build_cold_adamw
-
         payload = calibration_index.read_bytes()
         if sha256(payload).hexdigest() != calibration_index_sha:
             raise ValueError("R2 calibration group index SHA-256 differs")
@@ -946,6 +946,25 @@ def train(args, plan, model, device):
             if (sha256(encoded.encode()).hexdigest() != row["whole_group_sha256"]
                     or batch_sizes != row["microbatch_sizes"] or sum(batch_sizes) != row["presentations"]):
                 raise ValueError("R2 calibration group differs from the exact published group")
+        if runtime_benchmark:
+            from scripts.amhf_p12.hp_r2_runtime_benchmark import run_r2_runtime_benchmark
+
+            def report_runtime_group(row):
+                print(json.dumps({key: row[key] for key in ("plan_group_index", "operator_id")}), flush=True)
+
+            proof = run_r2_runtime_benchmark(model, data["train"], hp_plan, monitor,
+                initialization_tensor_sha256=initialization["tensor_sha256"], group_indices=group_indices,
+                expected_plan_sha256=hp_plan.plan_sha256, group_index_sha256=calibration_index_sha,
+                should_stop=stop_requested, on_group=report_runtime_group)
+            proof.update(training_initialization_sha256=initial_sha,
+                         prepared_training_plan_sha256=hp_plan.prepared_sha256, r2_contract_sha256=r2_sha)
+            out.mkdir(parents=True, exist_ok=False)
+            put(out / "RUNTIME_BENCHMARK.json", proof)
+            return
+
+        from scripts.amhf_p12.hp_r2_gradient_calibration import run_r2_gradient_calibration
+        from scripts.amhf_p12.optimizer import build_cold_adamw
+
         optimizer, _ = build_cold_adamw(model, lr=1e-5, fused=False)
         out.mkdir(parents=True, exist_ok=False)
 
@@ -1946,6 +1965,7 @@ def cli():
     commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
     commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
     commands.choices["train"].add_argument("--r2-monitor-repeat", action="store_true")
+    commands.choices["train"].add_argument("--r2-runtime-benchmark", action="store_true")
     commands.choices["train"].add_argument("--plateau-schedule", action="store_true",
         help="Use the single HP warmup/plateau schedule and development stop rules")
     commands.choices["train"].add_argument("--warmup-steps", type=int, default=0)
