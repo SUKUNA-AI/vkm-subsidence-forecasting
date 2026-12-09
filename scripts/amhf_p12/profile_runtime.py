@@ -192,7 +192,10 @@ def compare_development(args, data, original, report):
 
 def trace_development_repeat(args, data, original, report):
     from scripts.amhf_p12.hp_checkpoint import matches_selected_checkpoint
-    from scripts.amhf_p12.trace_b08_repeat import diagnose_repeat
+    if args.trace_b08_upstream:
+        from scripts.amhf_p12.trace_b08_upstream import diagnose_upstream as diagnose
+    else:
+        from scripts.amhf_p12.trace_b08_repeat import diagnose_repeat as diagnose
 
     if not matches_selected_checkpoint(args.checkpoint_sha256):
         raise ValueError("The B08 repeat diagnostic requires the exact frozen selected checkpoint")
@@ -200,8 +203,8 @@ def trace_development_repeat(args, data, original, report):
     development = build_groups(data, model, device, ("dev",), args=args)["dev"]
     if len(development) != 1:
         raise ValueError("The B08 repeat diagnostic requires one frozen carrier")
-    report.update(mode="B08_FIXED_BATCH_REPEAT_TRACE", status="FINISHED",
-                  diagnostic=diagnose_repeat(development[0], model))
+    mode = "B08_FIXED_BATCH_UPSTREAM_TRACE" if args.trace_b08_upstream else "B08_FIXED_BATCH_REPEAT_TRACE"
+    report.update(mode=mode, status="FINISHED", diagnostic=diagnose(development[0], model))
 
 
 def select_matched_rows(selected, allowed, width):
@@ -410,6 +413,8 @@ def profile(args):
         torch.use_deterministic_algorithms(True)
     if args.capture_fixed_objective and not (args.capture_step and args.matched_reuse):
         raise ValueError("Fixed FP64 objective capture requires matched reuse and an active capture step")
+    if args.trace_b08_upstream and not args.trace_b08_repeat:
+        raise ValueError("The upstream trace requires --trace-b08-repeat")
     if args.trace_b08_repeat and (args.trace_b08_plan_sha256 is None or
                                   sha(args.plan) != args.trace_b08_plan_sha256):
         raise ValueError("The B08 repeat diagnostic requires the exact development plan SHA-256")
@@ -606,6 +611,7 @@ if __name__ == "__main__":
     modes.add_argument("--compare-development", type=Path, help="Compare exact candidate weights on all 32 B08 tasks")
     modes.add_argument("--trace-b08-repeat", action="store_true", help="Trace frozen B08 development rows 24 and 25")
     cli.add_argument("--trace-b08-plan-sha256")
+    cli.add_argument("--trace-b08-upstream", action="store_true", help="Trace stages feeding the first B08 reduction")
     cli.add_argument("--compare-checkpoint-sha256")
     cli.add_argument("--development-batch-size", type=int, default=2)
     cli.add_argument("--teacher-admission", type=Path)
