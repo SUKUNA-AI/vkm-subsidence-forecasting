@@ -962,7 +962,7 @@ def train(args, plan, model, device):
             put(out / "RUNTIME_BENCHMARK.json", proof)
             return
 
-        from scripts.amhf_p12.hp_r2_four_vjp_probe import run_four_vjp_probe as run_r2_gradient_calibration
+        from scripts.amhf_p12.hp_r2_fixed_vjp_loader import run_fixed_vjp as run_r2_gradient_calibration
         from scripts.amhf_p12.optimizer import build_cold_adamw
 
         optimizer, _ = build_cold_adamw(model, lr=1e-5, fused=False)
