@@ -20,6 +20,7 @@ from scripts.amhf_p12.hp_gradient_preflight import (
 from scripts.amhf_p12.hp_objective import C1_REVISION, _mean_nonnegative, c1_weights
 from scripts.amhf_p12.hp_residuals import _digest_model
 from scripts.amhf_p12.hp_r2_monitor import _record, _stage_metadata
+from scripts.amhf_p12.hp_storage import _id
 
 
 SCHEMA = "amhf.cold-r2.fit-gradient-calibration/1"
@@ -43,7 +44,8 @@ def _fit_rows(batches, order, bound_monitor):
     if not expected_operators:
         raise ValueError("The fixed FIT population needs its operator bindings")
     excluded = {parent for _, parent in document.excluded_parents}
-    reserved = {row["recipe_id"] for row in document.recipes}
+    # The monitor pins the parent and stage separately. Resolve their native recipe ID.
+    reserved = {_id(row["parent_id"], row["stage_id"]) for row in document.recipes}
     legal = {}
     seen_operators = set()
     scoped = []
