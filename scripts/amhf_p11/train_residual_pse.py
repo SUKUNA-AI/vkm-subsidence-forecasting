@@ -995,15 +995,16 @@ def train(args, plan, model, device):
         put(out / "GRADIENT_CALIBRATION.json", proof)
         return
     if monitor_repeat:
-        from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
+        from scripts.amhf_p12.hp_gradient_route import production_gradient_route
         from scripts.amhf_p12.hp_r2_monitor import (
             ANCHOR_TOLERANCE, METRIC_KEYS, evaluate_monitor, monitor_anchor_mismatches, score_monitor,
         )
 
         runs = []
-        with fixed_graph_evaluation() as action:
-            if action.maximum_plans != 8:
-                raise ValueError("R2 monitor repetition requires the bounded eight-plan graph cache")
+        # The monitor evaluates the same forward function as calibration and training.
+        with production_gradient_route(model) as route:
+            action = route["action"]
+            monitor_route = route["identity"]
             for _ in range(2):
                 if stop_requested():
                     break
@@ -1033,6 +1034,7 @@ def train(args, plan, model, device):
             optimizer_updates=0, maximum_deltas=deltas, anchor_mismatch_count=len(anchor_mismatches),
             anchor_mismatches=anchor_mismatches, fixed_graph_cache_limit=8,
             fixed_graph_cache_final=cached_plans, runs=runs, initialization_sha256=initial_sha,
+            gradient_route=monitor_route,
             prepared_training_plan_sha256=hp_plan.prepared_sha256,
             numerical_monitor_sha256=r2["numerical_monitor"]["sha256"], r2_contract_sha256=r2_sha, device=str(device)))
         return
@@ -1595,14 +1597,19 @@ def train(args, plan, model, device):
     pending = None
     gradient_route = ExitStack()
     try:
+        if r2 is not None:
+            # Monitor, development and training all use exactly the route that the
+            # four-group proof and 64-group calibration qualified.
+            from scripts.amhf_p12.hp_gradient_route import production_gradient_route
+
+            route = gradient_route.enter_context(production_gradient_route(model))
+            report["gradient_route"] = route["identity"]
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
             if r2 is not None:
-                from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
                 from scripts.amhf_p12.hp_r2_monitor import evaluate_monitor
 
-                with fixed_graph_evaluation():
-                    report["initial_monitor"] = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+                report["initial_monitor"] = evaluate_monitor(monitor, model, batch_size=args.batch_size)
                 report["initial"] = report["initial_monitor"]
             elif full_dev:
                 if "architecture_migration" in report:
@@ -1675,12 +1682,6 @@ def train(args, plan, model, device):
         if stagnation is not None:
             finish("STOP_STAGNATION", stagnation=stagnation)
             return
-        if r2 is not None:
-            # Train with exactly the route that the four-group proof and 64-group calibration qualified.
-            from scripts.amhf_p12.hp_gradient_route import production_gradient_route
-
-            route = gradient_route.enter_context(production_gradient_route(model))
-            report["gradient_route"] = route["identity"]
         while completed_epoch < args.epochs:
             model.train()
             order = cursor["sampler_order"]
