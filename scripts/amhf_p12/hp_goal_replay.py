@@ -39,6 +39,8 @@ class GoalScorer:
         norm = self.goal_norm * np.linalg.norm(t / self.scale)
         if not np.isfinite(response).all() or not np.isfinite(norm).all():
             raise ValueError("Nonfinite goal sensitivity")
+        if np.any((norm == 0.) & (response > 0.)):
+            raise ArithmeticError("Scaled goal norm underflow")
         alignment = np.divide(response, norm, out=np.zeros_like(response), where=norm > 0)
         if np.any(alignment > 1. + 1e-10):
             raise ArithmeticError("Goal alignment violates Cauchy-Schwarz")
@@ -54,7 +56,8 @@ def select_lanes(rows, goal_count, per_lane):
     """Round-robin absolute/alignment and classical/learned lanes.
 
     At most one replay recipe per parent within each operator binding.
-    Deterministic tie break by recipe ID; a goal with zero response is skipped.
+    Scarce lanes go first, learned wins a supply tie, and the starting lane
+    rotates on each subsequent round. No coverage guarantee for empty lanes.
     """
     if type(per_lane) is not int or not 1 <= per_lane <= 128:
         raise ValueError("per_lane must be in [1,128]")
@@ -68,11 +71,16 @@ def select_lanes(rows, goal_count, per_lane):
                 )
                 if ranked:
                     lanes.append((goal, kind, metric, deque(ranked)))
+    lanes.sort(key=lambda lane: (len({row["parent_id"] for row in lane[3]}),
+                                 lane[1] != "learned", lane[0], lane[2]))
     seen = set()
     selected = []
-    for _ in range(per_lane):
+    if not lanes:
+        return selected
+    for turn in range(per_lane):
         progress = False
-        for goal, kind, metric, queue in lanes:
+        start = turn % len(lanes)
+        for goal, kind, metric, queue in lanes[start:] + lanes[:start]:
             while queue and queue[0]["parent_id"] in seen:
                 queue.popleft()
             if queue:
@@ -141,7 +149,8 @@ def scan_family(family, per_lane):
         row["original_closure_stage_relative"] = relative
     return dict(operator_id=family.record["operator_id"], counts=dict(counts),
                 goal_count=len(goals), nonzero_goal_count=int(np.count_nonzero(np.any(goals, axis=1))),
-                selected=len(selected), selected_rows=selected)
+                selected=len(selected), selected_rows=selected,
+                selected_by_kind=dict(Counter(row["kind"] for row in selected)))
 
 
 def build_index(manifest, expected_sha, per_lane=16):
@@ -177,11 +186,16 @@ def replay_entries(document, bank_sha):
         if key in by_operator or entry["selected"] != len(entry["selected_rows"]):
             raise ValueError("Duplicate replay operator or invalid count")
         by_operator[key] = entry["selected_rows"]
+    if document.get("total_selected") != sum(map(len, by_operator.values())):
+        raise ValueError("Goal replay total does not match operator counts")
     return by_operator
 
 
 def bind_family_replay(by_operator, family):
     """Consume one operator binding without retaining other native families."""
+    if (family.hp_data is None or family.record["split"] != "train"
+            or family.record["family"] in PROTECTED):
+        raise ValueError("Goal replay requires an unprotected HP TRAIN family")
     key = family.record["operator_id"]
     if key not in by_operator:
         raise ValueError("Replay index is missing an operator")

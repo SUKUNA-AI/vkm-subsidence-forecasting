@@ -29,6 +29,14 @@ def test_lane_selection_parent_cap_and_learned_coverage():
     assert {row["recipe_id"] for row in selected} == {"a", "c", "d"}
 
 
+def test_scarce_learned_stage_not_displaced_by_same_parent():
+    rows = [dict(recipe_id=kind+parent, parent_id=parent, kind=kind,
+                 absolute_response=[1.], scaled_alignment=[1.])
+            for kind, parent in (("classical", "p1"), ("classical", "p2"), ("learned", "p1"))]
+    selected = select_lanes(rows, 1, 1)
+    assert {row["recipe_id"] for row in selected} == {"learnedp1", "classicalp2"}
+
+
 class Family:
     hp_data = object()
     record = dict(split="train", family="B16", operator_id="op")
@@ -60,10 +68,12 @@ def test_scan_and_bind_only_cached_admitted_stages():
     assert result["counts"] == {"eligible": 3, "materialized": 2, "unmaterialized": 1}
     assert result["selected"] == 2
     doc = dict(schema=SCHEMA, status="FOCUS_INDEX_ONLY", bank={"sha256": "a"},
-               operators=[result])
+               operators=[result], total_selected=2)
     assert bind_replay(doc, "a", [family]) == [{2, 3}]
     with pytest.raises(ValueError):
         bind_replay(doc, "b", [family])
+    with pytest.raises(ValueError):
+        bind_replay(dict(doc, total_selected=3), "a", [family])
     result["selected_rows"][0]["recipe_id"] = "foreign"
     with pytest.raises(ValueError):
         bind_replay(doc, "a", [family])
