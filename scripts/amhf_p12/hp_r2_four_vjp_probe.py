@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
+import gc
 import math
 import os
 from pathlib import Path
@@ -336,6 +337,10 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                     if stop():
                         interrupted = True
                         break
+                    # Diagnostic memory hygiene only: release cached blocks and measure each route's own peak.
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats(device)
                     since = perf_counter()
                     scope = "native" if route == "native-repeat" else route.removesuffix(REPEAT)
                     audit = (index == 1451 and route in ("native", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
@@ -347,6 +352,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                         interrupted = True
                         break
                     row, gradient = group
+                    gradient = gradient.detach().cpu()
                     row.update(elapsed_s=perf_counter() - since, peak_cuda_bytes=torch.cuda.max_memory_allocated(device),
                                routed_modules=calls, selected_module_count=len(selected))
                     if route == "native":
