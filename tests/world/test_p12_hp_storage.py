@@ -122,7 +122,8 @@ def test_hp_views_dedup_and_stream_original_stage(tmp_path, monkeypatch):
     assert imported["row"]["hp_shards"] == old_refs
     loaded, = bank.load_family(union_manifest, "train", operator_keys={('B16', 10)})
     assert loaded.sample_metadata(sample)["parent_id"] == parent_id
-    del loaded
+    # Release the read-only verification leases before corrupting the fixture.
+    del loaded, earlier, core_after, hard
 
     shard = bank.read(root / old_refs[0]["name"])
     assert samefile(root / shard["arrays"]["rhs"]["name"], union / shard["arrays"]["rhs"]["name"])

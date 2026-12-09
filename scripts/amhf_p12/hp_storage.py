@@ -21,6 +21,7 @@ from scipy.sparse.linalg import cg
 
 from scripts.amhf_p12 import native_bank as bank
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
+from scripts.amhf_p12.hp_shard_verification import ShardVerifier
 
 STRICT_LIMIT = 1e-10
 MODEL_STAGES = ("model_1", "model_2", "model_4", "model_8")
@@ -146,17 +147,19 @@ class _Mmaps:
         self.root, self.limit = root, limit
         self.open = OrderedDict()
         self.lock = RLock()
+        self.verifier = ShardVerifier()
 
     def get(self, reference):
         key = (reference["name"], reference["sha256"], tuple(reference["shape"]))
         with self.lock:
-            if key in self.open:
-                self.open.move_to_end(key)
-                return self.open[key]
-            array = np.load(_ref(self.root, reference), mmap_mode="r", allow_pickle=False)
-            if array.dtype != np.float64 or array.ndim != 2 or array.shape != key[2]:
-                raise ValueError("HP vector object changed its declared shape or FP64 layout")
+            array = self.verifier.get(self.root, reference, self.open.get(key))
+            if getattr(array, "_hp_shard_pin", None) is None:
+                # The portable path is a private snapshot. Do not retain it in
+                # the mmap LRU, since it is reverified on every access.
+                self.open.pop(key, None)
+                return array
             self.open[key] = array
+            self.open.move_to_end(key)
             if len(self.open) > self.limit:
                 self.open.popitem(last=False)
             return array
