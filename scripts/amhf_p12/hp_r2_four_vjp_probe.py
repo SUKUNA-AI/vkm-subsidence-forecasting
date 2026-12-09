@@ -328,8 +328,14 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
             for index, micros in groups.items():
                 results = {}
                 native = None
-                routes = ["native", "decoder", "linear-layernorm", implementation.FP64_HEAD_ROUTE, PRODUCTION_ROUTE,
-                          PRODUCTION_ROUTE + REPEAT, implementation.FP64_REFERENCE_ROUTE]
+                # The production route is the full FP64 neural route; it is its own FP64 reference.
+                reference_route = (PRODUCTION_ROUTE if PRODUCTION_ROUTE == implementation.FP64_FULL_ROUTE
+                                   else implementation.FP64_REFERENCE_ROUTE)
+                routes = ["native", "decoder", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
+                          implementation.FP64_SIGNED_ROUTE, PRODUCTION_ROUTE, PRODUCTION_ROUTE + REPEAT]
+                if reference_route not in routes:
+                    routes.append(reference_route)
+                routes = list(dict.fromkeys(routes))
                 if index == 1451:
                     routes.insert(1, "native-repeat")
                 gradients, captures = {}, {}
@@ -344,7 +350,8 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                     since = perf_counter()
                     scope = "native" if route == "native-repeat" else route.removesuffix(REPEAT)
                     audit = (index == 1451 and route in ("native", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
-                                                         PRODUCTION_ROUTE, implementation.FP64_REFERENCE_ROUTE))
+                                                         implementation.FP64_SIGNED_ROUTE, PRODUCTION_ROUTE,
+                                                         reference_route))
                     with implementation._route(model, scope, implementation.DEFAULT_BLOCK_ROWS) as (selected, calls), \
                             (_stage_capture(model, captures.setdefault(route, {})) if audit else nullcontext()):
                         group = _group(model, batches, micros, optimizer, parameters, roles, implementation, stop)
@@ -389,13 +396,13 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                     production["bounded_acceptance"] = bool(
                         production["forward_repeat_equal"] and production["gradient_repeat_equal"]
                         and angle is not None and angle <= PARAMETER_LIMIT and micros_ok)
-                reference = gradients.get(implementation.FP64_REFERENCE_ROUTE)
+                reference = gradients.get(reference_route)
                 if reference is not None:
                     for route, gradient in gradients.items():
                         results[route]["gradient_vs_fp64_reference"] = _compare(reference, gradient)
                 group_row = dict(plan_group_index=index, probe_reason=CASES[index], routes=results)
                 if captures:
-                    group_row["stage_odd_audit"] = _stage_table(captures, implementation.FP64_REFERENCE_ROUTE)
+                    group_row["stage_odd_audit"] = _stage_table(captures, reference_route)
                 del gradients, captures
                 rows.append(group_row)
                 if interrupted:
@@ -408,7 +415,8 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
     after = _digest_model(model)
     if model_digest != after or optimizer.state or _settings(device) != config:
         raise ValueError("Frozen probe changed weights, initialized optimizer state, or changed precision policy")
-    candidates = ("decoder", "linear-layernorm", "linear-layernorm-fp64head", PRODUCTION_ROUTE)
+    candidates = ("decoder", "linear-layernorm", "linear-layernorm-fp64head", "linear-layernorm-fp64signed",
+                  PRODUCTION_ROUTE)
     witness = next((row["routes"].get("native-repeat") for row in rows
                     if row["plan_group_index"] == 1451), None)
     repeat_stable = (witness is not None and witness["forward_bitwise_equal"]

@@ -36,6 +36,7 @@ from scripts.amhf_p12.hp_parameter_vjp import (
 FP64_HEAD_ROUTE = "linear-layernorm-fp64head"
 FP64_SIGNED_ROUTE = "linear-layernorm-fp64signed"
 FP64_REFERENCE_ROUTE = "fp64-full-reference"
+FP64_FULL_ROUTE = "linear-layernorm-fp64full"
 
 
 def _digest(rows):
@@ -66,7 +67,7 @@ def _native_layer_norm(module):
 @contextmanager
 def _route(model, scope, block_rows):
     fp64_head = scope == FP64_HEAD_ROUTE
-    signed = {FP64_SIGNED_ROUTE: "signed", FP64_REFERENCE_ROUTE: "full"}.get(scope)
+    signed = {FP64_SIGNED_ROUTE: "signed", FP64_REFERENCE_ROUTE: "full", FP64_FULL_ROUTE: "full"}.get(scope)
     if fp64_head or signed:
         scope = "linear-layernorm"
     selected = {
@@ -203,7 +204,7 @@ def _run(bank_path, plan_path, checkpoint_path, threads, block_rows, scopes):
                     signature = _digest((*modal, *(value.float() for value in neural), *terms.values()))
                     native = receipts["native"][len(cases)] if scope != "native" else None
                     # A higher-precision route must reproduce its own forward, not the FP32 bits.
-                    higher = scope in (FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE)
+                    higher = scope in (FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE, FP64_FULL_ROUTE)
                     if native and not higher and signature != native["forward_sha256"]:
                         raise ValueError(f"FP32/FP64 forward bits changed in {scope}, recipe {index}")
                     started = perf_counter()
@@ -285,7 +286,7 @@ def main(argv=None):
     parser.add_argument("--threads", choices=(1, 2), type=int, default=2)
     parser.add_argument("--block-rows", type=int, default=DEFAULT_BLOCK_ROWS)
     parser.add_argument("--scope", choices=("decoder", "all-linear", "linear-layernorm", FP64_HEAD_ROUTE,
-                                            FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE, "both"),
+                                            FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE, FP64_FULL_ROUTE, "both"),
                         default="both")
     args = parser.parse_args(argv)
     if args.block_rows < 1:

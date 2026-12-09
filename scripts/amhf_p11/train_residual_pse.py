@@ -1995,7 +1995,7 @@ def cli():
     commands.choices["train"].add_argument("--r2-contract-sha256")
     commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
     commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
-    commands.choices["train"].add_argument("--r2-vjp-route", choices=("linear-layernorm-fp64signed",))
+    commands.choices["train"].add_argument("--r2-vjp-route", choices=("linear-layernorm-fp64full",))
     commands.choices["train"].add_argument("--r2-vjp-four-proof", type=Path)
     commands.choices["train"].add_argument("--r2-vjp-four-proof-sha256")
     commands.choices["train"].add_argument("--r2-monitor-repeat", action="store_true")
