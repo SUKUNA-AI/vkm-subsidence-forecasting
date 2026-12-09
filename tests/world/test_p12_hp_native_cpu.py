@@ -1,6 +1,7 @@
 """CPU-only qualification of the native HP row gather transport."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,21 +63,59 @@ def test_same_pool_serializes_concurrent_calls_and_shuts_down(library):
         list(callers.map(lambda value: exercise(gather, value), range(12)))
 
 
-def test_materialized_stage_views_preserve_plan_order_and_require_admission():
+@pytest.fixture
+def materialized_family():
     mapping = {"b": np.array([[1., 2.], [3., 4.]]), "t": np.array([[5., 6.], [7., 8.]]),
                "x": np.array([[9., 10.], [11., 12.]])}
     parent_arrays = {"rhs": "b", "teacher": "t"}
     stage_arrays = {"iterate": "x"}
-    stage = {"vector_row": 1, "certificate": {"resolved": True}}
+    stage = {"vector_row": 1, "certificate": {"resolved": True},
+             "iterate_sha256": sha256(mapping["x"][1].astype("<f8").tobytes()).hexdigest()}
+    recipes = [(0, None, {}), (1, dict(stage, parent_id="p1"), stage_arrays),
+               (0, dict(stage, parent_id="p0"), stage_arrays),
+               (0, {"certificate": {"resolved": True}}, stage_arrays)]
     data = SimpleNamespace(row={"split": "train"}, maps=mapping,
-                           parents=[({"vector_row": 0}, parent_arrays), ({"vector_row": 1}, parent_arrays)],
-                           recipe=[(0, None, {}), (1, stage, stage_arrays), (0, stage, stage_arrays),
-                                   (0, {"certificate": {"resolved": True}}, stage_arrays)].__getitem__)
-    family = SimpleNamespace(hp_data=data)
-    rhs, teacher, iterate = materialized_stage_rows(family, [2, 1, 2])
+                           parents=[({"vector_row": 0, "parent_id": "p0"}, parent_arrays),
+                                    ({"vector_row": 1, "parent_id": "p1"}, parent_arrays)],
+                           recipes=recipes, recipe=recipes.__getitem__)
+    return SimpleNamespace(hp_data=data)
+
+
+def test_materialized_stage_views_preserve_plan_order_and_require_admission(materialized_family):
+    mapping = materialized_family.hp_data.maps
+    rhs, teacher, iterate = materialized_stage_rows(materialized_family, [2, np.int64(1), 2])
     for rows, key, indices in ((rhs, "b", [0, 1, 0]), (teacher, "t", [0, 1, 0]), (iterate, "x", [1, 1, 1])):
         np.testing.assert_array_equal(rows, mapping[key][indices])
         assert all(np.shares_memory(row, mapping[key]) for row in rows)
     for rejected in (0, 3):
         with pytest.raises(ValueError, match="materialized"):
-            materialized_stage_rows(family, [rejected])
+            materialized_stage_rows(materialized_family, [rejected])
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(False), 1.0, "1", -1, 99])
+def test_gather_rejects_noninteger_and_out_of_bound_indexes(materialized_family, bad):
+    data = materialized_family.hp_data
+    with pytest.raises(ValueError, match="Recipe index"):
+        materialized_stage_rows(materialized_family, [bad])
+    parent, stage, arrays = data.recipes[1]
+    data.recipes[1] = (bad, stage, arrays)
+    with pytest.raises(ValueError, match="Parent index"):
+        materialized_stage_rows(materialized_family, [1])
+    data.recipes[1] = parent, dict(stage, vector_row=bad), arrays
+    with pytest.raises(ValueError, match="Stage vector row"):
+        materialized_stage_rows(materialized_family, [1])
+    data.recipes[1] = parent, stage, arrays
+    data.parents[parent][0]["vector_row"] = bad
+    with pytest.raises(ValueError, match="Parent vector row"):
+        materialized_stage_rows(materialized_family, [1])
+
+
+def test_gather_rejects_wrong_parent_and_one_bit_iterate_change(materialized_family):
+    data = materialized_family.hp_data
+    data.recipes[1] = (0, *data.recipes[1][1:])
+    with pytest.raises(ValueError, match="different parent"):
+        materialized_stage_rows(materialized_family, [1])
+    data.recipes[1] = (1, *data.recipes[1][1:])
+    data.maps["x"].view(np.uint64)[1, 0] ^= np.uint64(1)
+    with pytest.raises(ValueError, match="certified iterate SHA-256"):
+        materialized_stage_rows(materialized_family, [1])

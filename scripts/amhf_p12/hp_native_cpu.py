@@ -80,17 +80,43 @@ class NativeFp64Gather:
 
 def materialized_stage_rows(family, indices):
     """Return verified source views for RHS, teacher and cached iterate, in plan order."""
+    from scripts.amhf_p12.hp_storage import _vector_sha
+
     data = family.hp_data
     if data is None or data.row["split"] != "train":
         raise ValueError("Native stage gather requires a qualified HP TRAIN family")
     loads, teachers, iterates = [], [], []
     for selected in indices:
-        parent_index, stage, stage_arrays = data.recipe(index(selected))
-        if stage is None or "vector_row" not in stage or not stage["certificate"]["resolved"]:
+        recipe_index = _bound_index(selected, len(data.recipes), "Recipe index")
+        parent_index, stage, stage_arrays = data.recipe(recipe_index)
+        if stage is None or "vector_row" not in stage or stage["certificate"]["resolved"] is not True:
             raise ValueError("Native stage gather requires an admitted materialized stage recipe")
-        parent, parent_arrays = data.parents[parent_index]
-        parent_row, stage_row = parent["vector_row"], stage["vector_row"]
-        loads.append(data.maps.get(parent_arrays["rhs"])[parent_row])
-        teachers.append(data.maps.get(parent_arrays["teacher"])[parent_row])
-        iterates.append(data.maps.get(stage_arrays["iterate"])[stage_row])
+        parent, parent_arrays = data.parents[_bound_index(parent_index, len(data.parents), "Parent index")]
+        if stage["parent_id"] != parent["parent_id"]:
+            raise ValueError("Materialized stage references a different parent")
+        rhs = data.maps.get(parent_arrays["rhs"])
+        teacher = data.maps.get(parent_arrays["teacher"])
+        iterate = data.maps.get(stage_arrays["iterate"])
+        if rhs.shape != teacher.shape or rhs.shape[1] != iterate.shape[1]:
+            raise ValueError("The admitted stage and parent FP64 shard dimensions differ")
+        parent_row = _bound_index(parent["vector_row"], rhs.shape[0], "Parent vector row")
+        stage_row = _bound_index(stage["vector_row"], iterate.shape[0], "Stage vector row")
+        cached = iterate[stage_row]
+        if _vector_sha(cached) != stage["iterate_sha256"]:
+            raise ValueError("Materialized stage does not match its certified iterate SHA-256")
+        loads.append(rhs[parent_row])
+        teachers.append(teacher[parent_row])
+        iterates.append(cached)
     return loads, teachers, iterates
+
+
+def _bound_index(value, size, label):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer")
+    try:
+        offset = index(value)
+    except TypeError as error:
+        raise ValueError(f"{label} must be an integer") from error
+    if not 0 <= offset < size:
+        raise ValueError(f"{label} is outside the bound array")
+    return offset
