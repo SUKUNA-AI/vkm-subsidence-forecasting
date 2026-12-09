@@ -1,4 +1,5 @@
 from copy import deepcopy
+from io import BytesIO
 from math import sqrt
 
 import pytest
@@ -51,6 +52,87 @@ def test_development_stops_even_when_scores_vary(vetoed, reason):
     assert scheduler.stop_reason == reason
     with pytest.raises(RuntimeError, match="stop"):
         scheduler.step()
+
+
+def test_warmup_vetoes_stop_while_ordinary_stale_checks_have_grace():
+    config = PlateauConfig(warmup_updates=16, stop_vetoes=2)
+    optimizer, scheduler = optimizer_and_schedule(config)
+    scheduler.step()
+    scheduler.observe(improved=False, vetoed=False)
+    assert scheduler.bad_checks == 0 and scheduler.stop_reason is None
+    for _ in range(2):
+        scheduler.step()
+        scheduler.observe(improved=False, vetoed=True)
+    assert scheduler.bad_checks == 0 and scheduler.decay == 1.
+    assert scheduler.stop_reason == "CONSECUTIVE_VETOES"
+    restored_optimizer, restored = optimizer_and_schedule(config)
+    restored_optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+    restored.load_state_dict(deepcopy(scheduler.state_dict()))
+    assert restored.state_dict() == scheduler.state_dict()
+    with pytest.raises(ValueError, match="terminal decision"):
+        restored.load_state_dict({**scheduler.state_dict(), "stop_reason": None})
+    restored_optimizer.param_groups[0]["lr"] = float("nan")
+    with pytest.raises(ValueError, match="rates disagree"):
+        restored.load_state_dict(scheduler.state_dict())
+
+
+def test_sample_weighted_accumulation_and_exact_synthetic_commit_resume():
+    config = PlateauConfig(warmup_updates=2, plateau_checks=1, stop_checks=4, stop_vetoes=2)
+    inputs = torch.tensor([.125, -.25, .75, .5, -.125, -.75, 1.25], dtype=torch.float64)
+    targets = inputs + .25
+    groups = (((0, 1), (2,)), ((3, 4), (5, 6)))
+
+    def initialize():
+        parameter = torch.nn.Parameter(torch.tensor(1., dtype=torch.float64))
+        optimizer = torch.optim.AdamW([parameter], lr=1e-4)
+        return parameter, optimizer, WarmupPlateau(optimizer, config)
+
+    def backward(parameter, optimizer, updates, *, full=False, stop=False):
+        optimizer.zero_grad(set_to_none=True)
+        rows = [list(indices) for indices in updates]
+        count = sum(map(len, rows))
+        if full:
+            rows = [[index for part in rows for index in part]]
+        for indices in rows:
+            losses = (parameter * inputs[indices] - targets[indices]).square()
+            (losses.sum() / count).backward()
+            if stop:
+                optimizer.zero_grad(set_to_none=True)
+                return
+
+    def commit(parameter, optimizer, scheduler, updates):
+        backward(parameter, optimizer, updates)
+        optimizer.step()
+        scheduler.step()
+        scheduler.observe(improved=False, vetoed=False)
+
+    parameter, optimizer, scheduler = initialize()
+    backward(parameter, optimizer, groups[0], full=True)
+    full_grad = parameter.grad.clone()
+    backward(parameter, optimizer, groups[0])
+    torch.testing.assert_close(parameter.grad, full_grad, rtol=0., atol=1e-15)
+    commit(parameter, optimizer, scheduler, groups[0])
+    buffer = BytesIO()
+    torch.save({"weight": parameter.detach(), "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(), "cursor": 1}, buffer)
+    backward(parameter, optimizer, groups[1], stop=True)
+    assert parameter.grad is None and scheduler.updates == 1
+    assert len(optimizer.state) == 1 and optimizer.state[parameter]["step"] == 1.
+    commit(parameter, optimizer, scheduler, groups[1])
+
+    resumed, resumed_optimizer, resumed_scheduler = initialize()
+    buffer.seek(0)
+    saved = torch.load(buffer, weights_only=True)
+    with torch.no_grad():
+        resumed.copy_(saved["weight"])
+    resumed_optimizer.load_state_dict(saved["optimizer"])
+    resumed_scheduler.load_state_dict(saved["scheduler"])
+    assert resumed_scheduler.updates == saved["cursor"] == 1
+    commit(resumed, resumed_optimizer, resumed_scheduler, groups[saved["cursor"]])
+    assert torch.equal(parameter, resumed)
+    assert scheduler.state_dict() == resumed_scheduler.state_dict()
+    for key in ("step", "exp_avg", "exp_avg_sq"):
+        assert torch.equal(optimizer.state[parameter][key], resumed_optimizer.state[resumed][key])
 
 
 def test_p0_reports_raw_energy_gradient_and_leaves_guard_action_intact():
