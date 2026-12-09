@@ -451,7 +451,14 @@ def launch(args):
                 process = None
                 transient = 0
                 try:
-                    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                    environment = os.environ.copy()
+                    if args.job == "train" and any(value == "--hp-prepared" or value.startswith("--hp-prepared=")
+                                                  for value in args.command):
+                        # The leased child imports Torch before the trainer runs. Bind the
+                        # publisher's reconstruction threads before any BLAS import.
+                        environment.update(OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+                    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                               env=environment)
                     state["owned_process_pid"] = process.pid
                     write(receipt, state)
                     while True:
