@@ -1,17 +1,20 @@
 """Sparse FP64 training operators and exact optimizer-boundary checkpoints."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from operator import index as integer_index
 from pathlib import Path
-from threading import Lock
+from threading import Lock, get_ident
 import os
 import random
 
 import numpy as np
 from scipy import sparse
 import torch
+
+from scripts.amhf_p12.hp_preparation_cache import HPPreparationCache
 
 
 NATIVE_CURRICULUM = "full_domain_fixed_partition_v1"
@@ -286,7 +289,7 @@ def _scales_from_images(residual, images):
 class ResidentCache:
     """Bound cache admission by explicit per-workset reservations."""
 
-    def __init__(self, budget_bytes, *, host_budget_bytes=None):
+    def __init__(self, budget_bytes, *, host_budget_bytes=None, hp_rows_budget_bytes=None):
         if type(budget_bytes) is not int or budget_bytes <= 0:
             raise ValueError("The resident cache needs a positive byte budget")
         self.budget_bytes = budget_bytes
@@ -301,25 +304,29 @@ class ResidentCache:
         self.host_entries = OrderedDict()
         self.host_reserved_bytes = 0
         self.host_evictions = 0
+        row_budget = (min(self.host_budget_bytes // 8, 64 * 1024**2)
+                      if hp_rows_budget_bytes is None else hp_rows_budget_bytes)
+        self.hp_preparation = HPPreparationCache(row_budget)
 
     def get_host(self, key, reservation, build):
         """Bound immutable CPU worksets separately from the device store."""
+        if type(reservation) is not int or not 0 < reservation <= self.host_budget_bytes:
+            raise MemoryError("A native mechanical workset exceeds the host cache reservation")
         with self._host_lock:
             if key in self.host_entries:
+                amount, values = self.host_entries[key]
+                if amount != reservation:
+                    raise ValueError("A host workset key was rebound to a different memory reservation")
                 self.host_entries.move_to_end(key)
-                return self.host_entries[key][1]
-        if not 0 < reservation <= self.host_budget_bytes:
-            raise MemoryError("A native mechanical workset exceeds the host cache reservation")
-        # A miss must not block a concurrently consumed workset.
-        values = build()
-        with self._host_lock:
+                return values
             while self.host_reserved_bytes + reservation > self.host_budget_bytes:
                 _, (amount, _) = self.host_entries.popitem(last=False)
                 self.host_reserved_bytes -= amount
                 self.host_evictions += 1
+            values = build()
             self.host_entries[key] = reservation, values
             self.host_reserved_bytes += reservation
-        return values
+            return values
 
     def get(self, key, reservation, build):
         if key in self.entries:
@@ -345,6 +352,7 @@ class ResidentCache:
         with self._host_lock:
             self.host_entries.clear()
             self.host_reserved_bytes = 0
+        self.hp_preparation.clear()
 
 
 class PinnedStaging:
@@ -387,19 +395,20 @@ class PinnedStaging:
 class _InputSlot:
     ticket: object = None
     active: bool = False
+    future: Future | None = None
+    consumer: torch.cuda.Stream | None = None
     pinned: torch.Tensor | None = None
     device: torch.Tensor | None = None
     copied: torch.cuda.Event | None = None
     consumed: torch.cuda.Event | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _NativeBatchTicket:
     slot: _InputSlot
     batch: object
     indices: tuple[int, ...]
     epoch: int | None
-    future: Future
 
 
 @dataclass(frozen=True)
@@ -407,18 +416,17 @@ class NativeDeviceRows:
     """Borrowed inputs valid until the consumer has queued the complete backward pass."""
 
     ticket: _NativeBatchTicket
-    arrays: tuple[torch.Tensor, ...]
 
     def for_batch(self, batch, indices, epoch):
         ticket = self.ticket
         if (not ticket.slot.active or ticket.slot.ticket is not ticket or ticket.batch is not batch
                 or ticket.indices != tuple(indices) or ticket.epoch != epoch):
             raise ValueError("Prefetched inputs do not bind this active physical minibatch")
-        return self.arrays
+        return ticket.slot.future.result()
 
 
 class NativeBatchPipeline:
-    """Prepare physical examples on one host worker and stage H2D ahead of compute."""
+    """Single-owner, ordered two-slot ingress with one host worker."""
 
     def __init__(self, device, budget_bytes=64 * 1024**2):
         if type(budget_bytes) is not int or budget_bytes < 16:
@@ -427,43 +435,61 @@ class NativeBatchPipeline:
         self.capacity = budget_bytes // 16
         self.stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         self.slots = [_InputSlot(), _InputSlot()]
+        self.pending = deque()
+        self.owner = get_ident()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amhf-native-curriculum")
         self.closed = False
         self.transferred_bytes = 0
         self.reused_device_slots = 0
 
+    def _check_owner(self):
+        if get_ident() != self.owner:
+            raise RuntimeError("The native batch pipeline has a single controller thread")
+
     def submit(self, batch, indices, *, epoch=None):
+        self._check_owner()
         if self.closed:
             raise RuntimeError("The native batch pipeline has closed")
         slot = next((item for item in self.slots if item.ticket is None), None)
         if slot is None:
             raise RuntimeError("Both input slots are leased")
-        selected = tuple(int(index) for index in indices)
-        if not selected:
-            raise ValueError("An input lease requires at least one physical task")
-        future = self.pool.submit(self._preload, slot, batch, selected, epoch)
-        ticket = _NativeBatchTicket(slot, batch, selected, epoch, future)
+        selected = tuple(indices)
+        if not selected or any(isinstance(index, (bool, np.bool_)) for index in selected):
+            raise ValueError("An input lease requires exact physical task indices")
+        selected = tuple(integer_index(index) for index in selected)
+        reservation = getattr(batch, "host_preparation_nbytes", None)
+        if reservation is not None and reservation(len(selected)) > self.capacity * 8:
+            raise MemoryError("A native minibatch exceeds the bounded input slots")
+        ticket = _NativeBatchTicket(slot, batch, selected, epoch)
+        slot.future = self.pool.submit(self._preload, slot, batch, selected, epoch)
         slot.ticket = ticket
+        self.pending.append(ticket)
         return ticket
 
     def _preload(self, slot, batch, selected, epoch):
         with torch.profiler.record_function("AMHF.host_curriculum"):
             arrays = batch.prepare_host(selected, epoch=epoch)
-        shape = (len(arrays), *arrays[0].shape)
-        if any(row.dtype != np.float64 or row.shape != arrays[0].shape for row in arrays):
+        if not arrays or any(row.dtype != np.float64 or row.shape != arrays[0].shape for row in arrays):
             raise ValueError("Native minibatch staging requires identical FP64 row carriers")
+        shape = (len(arrays), *arrays[0].shape)
         count = int(np.prod(shape))
         if count > self.capacity:
             raise MemoryError("A native minibatch exceeds the bounded input slots")
         if self.stream is None:
             return tuple(torch.from_numpy(row) for row in arrays)
-        if slot.pinned is None:
-            slot.pinned = torch.empty(self.capacity, dtype=torch.float64, pin_memory=True)
-            with torch.cuda.stream(self.stream):
-                slot.device = torch.empty(self.capacity, dtype=torch.float64, device=self.device)
+
         if slot.copied is not None:
-            # Only the previous DMA can still own the pinned host bytes.
+            # DMA must release the host bytes before writes or reallocation.
             slot.copied.synchronize()
+        if slot.pinned is None or slot.device is None or slot.pinned.numel() < count:
+            if slot.consumed is not None:
+                # The old allocation may still be read by backward.
+                slot.consumed.synchronize()
+            slot.pinned = slot.device = None
+            slot.pinned = torch.empty(count, dtype=torch.float64, pin_memory=True)
+            with torch.cuda.stream(self.stream):
+                slot.device = torch.empty(count, dtype=torch.float64, device=self.device)
+        elif slot.copied is not None:
             self.reused_device_slots += 1
         host = slot.pinned[:count].view(shape)
         for destination, source in zip(host, arrays, strict=True):
@@ -478,27 +504,50 @@ class NativeBatchPipeline:
         self.transferred_bytes += count * 8
         return tuple(on_device.unbind(0))
 
+    def _release(self, ticket):
+        slot = ticket.slot
+        self.pending.remove(ticket)
+        slot.future = None
+        slot.ticket = None
+
+    def discard(self, ticket):
+        """Cancel queued lookahead or drain its worker before returning the slot."""
+        self._check_owner()
+        slot = ticket.slot
+        if (self.closed or not any(slot is item for item in self.slots) or slot.ticket is not ticket
+                or slot.active or slot.consumer is not None):
+            raise RuntimeError("Input slot cannot be discarded")
+        future = slot.future
+        error = None if future.cancel() or future.cancelled() else future.exception()
+        self._release(ticket)
+        return error
+
     @contextmanager
     def consume(self, ticket):
+        self._check_owner()
         slot = ticket.slot
-        if self.closed or not any(slot is item for item in self.slots) or slot.ticket is not ticket or slot.active:
-            raise RuntimeError("Input slot is not leased to this consumer")
-        stream = None
+        if (self.closed or not self.pending or self.pending[0] is not ticket
+                or slot.ticket is not ticket or slot.active or slot.consumer is not None):
+            raise RuntimeError("Input slot is not leased to this ordered consumer")
+        slot.active = True
         try:
-            arrays = ticket.future.result()
+            slot.future.result()
             if self.stream is not None:
-                stream = torch.cuda.current_stream(self.device)
-                stream.wait_event(slot.copied)
-            slot.active = True
-            yield NativeDeviceRows(ticket, arrays)
+                slot.consumer = torch.cuda.current_stream(self.device)
+                slot.consumer.wait_event(slot.copied)
+            yield NativeDeviceRows(ticket)
         finally:
-            if stream is not None:
-                slot.consumed = torch.cuda.Event()
-                slot.consumed.record(stream)
             slot.active = False
-            slot.ticket = None
+            if slot.consumer is not None:
+                # The context includes backward. A failed event record leaves
+                # the slot quarantined for close rather than recycling it.
+                slot.consumed = torch.cuda.Event()
+                slot.consumed.record(slot.consumer)
+                slot.consumer = None
+            self._release(ticket)
 
     def close(self):
+        self._check_owner()
         if self.closed:
             return
         if any(slot.active for slot in self.slots):
@@ -506,10 +555,16 @@ class NativeBatchPipeline:
         self.closed = True
         self.pool.shutdown(wait=True, cancel_futures=True)
         if self.stream is not None:
+            self.stream.synchronize()
             for slot in self.slots:
-                for event in (slot.copied, slot.consumed):
-                    if event is not None:
-                        event.synchronize()
+                if slot.consumer is not None:
+                    slot.consumer.synchronize()
+                elif slot.consumed is not None:
+                    slot.consumed.synchronize()
+        for slot in self.slots:
+            slot.future = slot.ticket = slot.consumer = None
+            slot.pinned = slot.device = slot.copied = slot.consumed = None
+        self.pending.clear()
         self.slots.clear()
 
 
@@ -593,6 +648,9 @@ class NativeSparseBatch:
         self.model_signature = model.signature
         self._host_build_lock = Lock()
         self._cpu_solver_lock = Lock()
+        # This token identifies one loaded immutable operator binding. It
+        # cannot collide with a rebuilt family or keep old worksets alive.
+        self._hp_cache_scope = object()
 
     def _host_workset(self):
         from vkm_world.representations.world0.pse_full_domain import build_full_domain
@@ -688,7 +746,30 @@ class NativeSparseBatch:
             return trial
         return anchor
 
+    def host_preparation_nbytes(self, samples):
+        return samples * self.scope["dofs"] * 8 * (3 if self.native_curriculum else 2)
+
     def host_rows(self, indices):
+        hp_data = getattr(self.family, "hp_data", None)
+        if hp_data is not None:
+            shape = (self.scope["dofs"],)
+            rhs = np.empty((len(indices), *shape), dtype=np.float64)
+            teacher = np.empty_like(rhs)
+            for i, index in enumerate(indices):
+                parent = self.family.sample_parent_index(index)
+                key = (self._hp_cache_scope, "parent", parent)
+
+                def load_parent():
+                    rows = hp_data.sample_parent(parent)
+                    if any(row.shape != shape or row.dtype != np.float64 or not np.isfinite(row).all()
+                           for row in rows):
+                        raise NonfiniteTraining("A bound HP teacher or load is outside finite FP64")
+                    return rows
+
+                pair = self.cache.hp_preparation.get(key, 2 * rhs[i].nbytes, load_parent)
+                rhs[i], teacher[i] = pair
+                del pair
+            return rhs, teacher
         if hasattr(self.family, "sample_batch"):
             rhs, teacher = self.family.sample_batch(indices)
         else:
@@ -701,21 +782,48 @@ class NativeSparseBatch:
     def prepare_host(self, indices, *, epoch=None, host_rows=None):
         """Resolve teachers and deterministic trial motion entirely on the host."""
         selected = tuple(indices)
+        hp_scope = self.native_curriculum and getattr(self.family, "hp_data", None) is not None
+        if hp_scope:
+            if epoch is None:
+                raise ValueError("An exact HP recipe requires an explicit epoch")
+            eligible = self.family.supervised_indices()
+            if any(index not in eligible for index in selected):
+                raise ValueError("A physical parent is not an HP supervised recipe")
         with torch.profiler.record_function("AMHF.host_examples"):
             rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
         arrays = (rhs, teacher)
+        if hp_scope:
+            if host_rows is None and self.cache.hp_preparation.budget_bytes:
+                return (*arrays, self._cached_hp_stage_iterates(selected, rhs, teacher, epoch))
+            baselines = self._hp_stage_iterates(selected, rhs, teacher, epoch)
+            return (*arrays, np.stack(baselines))
         if self.native_curriculum:
-            if getattr(self.family, "hp_data", None) is not None:
-                baselines = self._hp_stage_iterates(selected, rhs, teacher, epoch)
-            else:
-                cached = getattr(self.family, "sample_cached_iterate", None) if epoch is not None else None
-                baselines = [cached(index) for index in selected] if cached else [None] * len(selected)
-                if any(baseline is None for baseline in baselines):
-                    _, _, (seed, pcg) = self._host_workset()
-                    baselines = [self._trial_state(load, index, epoch, seed, pcg) if base is None else base
-                                 for base, index, load in zip(baselines, selected, rhs, strict=True)]
+            cached = getattr(self.family, "sample_cached_iterate", None) if epoch is not None else None
+            baselines = [cached(index) for index in selected] if cached else [None] * len(selected)
+            if any(baseline is None for baseline in baselines):
+                _, _, (seed, pcg) = self._host_workset()
+                baselines = [self._trial_state(load, index, epoch, seed, pcg) if base is None else base
+                             for base, index, load in zip(baselines, selected, rhs, strict=True)]
             arrays += (np.stack(baselines),)
         return arrays
+
+    def _cached_hp_stage_iterates(self, selected, rhs, teacher, epoch):
+        """Reuse only reconstructed stages. Materialized arrays stay shard-backed."""
+        from scripts.amhf_p12.hp_storage import MODEL_STAGES
+
+        baselines = np.empty_like(rhs)
+        for i, index in enumerate(selected):
+            _, stage, _ = self.family.hp_data.recipe(index)
+
+            def verify():
+                return tuple(self._hp_stage_iterates((index,), rhs[i:i+1], teacher[i:i+1], epoch))
+
+            if stage is not None and "vector_row" not in stage and stage["stage"] not in MODEL_STAGES:
+                key = (self._hp_cache_scope, "iterate", index, stage["iterate_sha256"])
+                baselines[i], = self.cache.hp_preparation.get(key, rhs[i].nbytes, verify)
+            else:
+                baselines[i], = verify()
+        return baselines
 
     def _hp_stage_iterates(self, selected, rhs, teacher, epoch):
         from scripts.amhf_p12.hp_storage import MODEL_STAGES, _stage_certificate, _vector_sha
