@@ -1,6 +1,6 @@
 """Lease-only frozen CUDA diagnostic for four exact R2 FIT accumulation groups."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import math
 import os
@@ -226,6 +226,57 @@ def _group(model, batches, micros, optimizer, parameters, roles, implementation,
                 group_closure=role_diagnostics, unclipped_gradient_norm_fp64=norm), actual
 
 
+REPEAT = "#repeat"
+STAGE_ROWS = 16384
+
+
+@contextmanager
+def _stage_capture(model, store):
+    """Keep a fixed row sample of each module output (last call) for the odd/even stage audit."""
+    modules = [(name, module) for name, module in model.named_children() if name != "fields"]
+    network = getattr(model, "network", None)
+    if network is not None:
+        modules += [(f"network.{name}", module) for name, module in network.named_children()]
+    hooks = []
+
+    def hook(name):
+        def capture(module, args, output):
+            value = output if torch.is_tensor(output) else next((x for x in output if torch.is_tensor(x)), None)
+            if value is None or value.dim() == 0 or value.shape[0] % 2 or not value.is_floating_point():
+                return
+            half = value.shape[0] // 2
+            rows = torch.arange(0, half, max(1, half // STAGE_ROWS), device=value.device)
+            pos, neg = value.detach()[:half][rows], value.detach()[half:][rows]
+            store.setdefault("order", []).append(name) if name not in store else None
+            store[name] = (pos.double().cpu(), neg.double().cpu())
+        return capture
+
+    try:
+        for name, module in modules:
+            hooks.append(module.register_forward_hook(hook(name)))
+        yield store
+    finally:
+        for handle in hooks:
+            handle.remove()
+
+
+def _stage_table(captures, reference_route):
+    reference = captures.get(reference_route, {})
+    table = []
+    for name in reference.get("order", ()):
+        pos, neg = reference[name]
+        odd_ref, even_ref = (pos - neg) * .5, (pos + neg) * .5
+        odd_norm = odd_ref.norm().item()
+        row = dict(stage=name, even_to_odd=even_ref.norm().item() / odd_norm if odd_norm else None)
+        for route, store in captures.items():
+            if route == reference_route or name not in store or store[name][0].shape != pos.shape:
+                continue
+            p, n = store[name]
+            row[f"odd_error:{route}"] = ((p - n) * .5 - odd_ref).norm().item() / odd_norm if odd_norm else None
+        table.append(row)
+    return table
+
+
 def _compare(reference, candidate):
     scale = _norm(reference)
     difference = _norm(candidate - reference)
@@ -276,16 +327,21 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
             for index, micros in groups.items():
                 results = {}
                 native = None
-                routes = ["native", "decoder", "linear-layernorm", PRODUCTION_ROUTE]
+                routes = ["native", "decoder", "linear-layernorm", implementation.FP64_HEAD_ROUTE, PRODUCTION_ROUTE,
+                          PRODUCTION_ROUTE + REPEAT, implementation.FP64_REFERENCE_ROUTE]
                 if index == 1451:
                     routes.insert(1, "native-repeat")
+                gradients, captures = {}, {}
                 for route in routes:
                     if stop():
                         interrupted = True
                         break
                     since = perf_counter()
-                    with implementation._route(model, "native" if route == "native-repeat" else route,
-                                               implementation.DEFAULT_BLOCK_ROWS) as (selected, calls):
+                    scope = "native" if route == "native-repeat" else route.removesuffix(REPEAT)
+                    audit = (index == 1451 and route in ("native", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
+                                                         PRODUCTION_ROUTE, implementation.FP64_REFERENCE_ROUTE))
+                    with implementation._route(model, scope, implementation.DEFAULT_BLOCK_ROWS) as (selected, calls), \
+                            (_stage_capture(model, captures.setdefault(route, {})) if audit else nullcontext()):
                         group = _group(model, batches, micros, optimizer, parameters, roles, implementation, stop)
                     if group is None:
                         interrupted = True
@@ -295,9 +351,17 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                                routed_modules=calls, selected_module_count=len(selected))
                     if route == "native":
                         native = gradient
+                    gradients[route] = gradient
                     baseline = results.get("native", row)
                     row["forward_bitwise_equal"] = (tuple(r["forward_sha256"] for r in row["micros"])
                         == tuple(r["forward_sha256"] for r in baseline["micros"]))
+                    if route.endswith(REPEAT):
+                        # A higher-precision route must reproduce its own forward, not the FP32 one.
+                        own = results[route.removesuffix(REPEAT)]
+                        repeat_equal = (tuple(r["forward_sha256"] for r in row["micros"])
+                                        == tuple(r["forward_sha256"] for r in own["micros"]))
+                        own["forward_repeat_equal"] = row["forward_repeat_equal"] = repeat_equal
+                        own["gradient_repeat_equal"] = bool(torch.equal(gradients[route.removesuffix(REPEAT)], gradient))
                     row["gradient_change"] = _compare(native, gradient)
                     angle = row["parameter_closure"]["relative"]
                     route_worked = route.startswith("native") or any(info["eligible"] for info in calls.values())
@@ -309,7 +373,25 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                     results[route] = row
                     if on_group is not None:
                         on_group(dict(row, plan_group_index=index, selection_position=indices.index(index)))
-                rows.append(dict(plan_group_index=index, probe_reason=CASES[index], routes=results))
+                production = results.get(PRODUCTION_ROUTE)
+                if production is not None and PRODUCTION_ROUTE + REPEAT in results:
+                    micros_ok = all(micro["identity"] is not None and micro["identity"] <= TERM_IDENTITY_LIMIT
+                                    and all(value["relative"] is not None and value["relative"] <= 1e-10
+                                            for value in micro["modal_closure"].values())
+                                    for micro in production["micros"])
+                    angle = production["parameter_closure"]["relative"]
+                    production["bounded_acceptance"] = bool(
+                        production["forward_repeat_equal"] and production["gradient_repeat_equal"]
+                        and angle is not None and angle <= PARAMETER_LIMIT and micros_ok)
+                reference = gradients.get(implementation.FP64_REFERENCE_ROUTE)
+                if reference is not None:
+                    for route, gradient in gradients.items():
+                        results[route]["gradient_vs_fp64_reference"] = _compare(reference, gradient)
+                group_row = dict(plan_group_index=index, probe_reason=CASES[index], routes=results)
+                if captures:
+                    group_row["stage_odd_audit"] = _stage_table(captures, implementation.FP64_REFERENCE_ROUTE)
+                del gradients, captures
+                rows.append(group_row)
                 if interrupted:
                     break
     finally:
@@ -320,7 +402,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
     after = _digest_model(model)
     if model_digest != after or optimizer.state or _settings(device) != config:
         raise ValueError("Frozen probe changed weights, initialized optimizer state, or changed precision policy")
-    candidates = ("decoder", "linear-layernorm", PRODUCTION_ROUTE)
+    candidates = ("decoder", "linear-layernorm", "linear-layernorm-fp64head", PRODUCTION_ROUTE)
     witness = next((row["routes"].get("native-repeat") for row in rows
                     if row["plan_group_index"] == 1451), None)
     repeat_stable = (witness is not None and witness["forward_bitwise_equal"]

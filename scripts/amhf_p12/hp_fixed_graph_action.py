@@ -53,8 +53,12 @@ class FixedGraphAction:
             self.plans[key] = self.prepare(matrix)
         self.plans.move_to_end(key)
         _, sparse, groups = self.plans[key]
+        from vkm_world.representations.world0.structured_pse import _FP64_SIGNED_PATH
+
+        # The FP64 signed path keeps its FP64 input; FP32 coefficients widen exactly.
+        dtype = torch.float64 if _FP64_SIGNED_PATH.get() and rhs.dtype == torch.float64 else sparse.dtype
         with torch.autocast(device_type=rhs.device.type, enabled=False):
-            return self.apply(sparse, groups, rhs.to(dtype=sparse.dtype))
+            return self.apply(sparse, groups, rhs.to(dtype=dtype))
 
     def apply(self, matrix, groups, rhs):
         width = rhs.shape[1]
@@ -62,7 +66,7 @@ class FixedGraphAction:
         if not groups or not width:
             return answer + rhs[:0].sum()
         columns = matrix.indices()[1]
-        entries = matrix.values().detach()
+        entries = matrix.values().detach().to(dtype=rhs.dtype)
         for degree, output_rows, starts, offsets in groups:
             chunk_rows = self.product_limit // (degree * width)
             if chunk_rows == 0:

@@ -14,8 +14,8 @@ from pathlib import Path
 
 import torch
 
-ROUTE = "linear-layernorm-fp64head"
-SCHEMA = "amhf.r2.gradient-route/3"
+ROUTE = "linear-layernorm-fp64signed"
+SCHEMA = "amhf.r2.gradient-route/4"
 CUBLAS_WORKSPACE = ":4096:8"
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = (
@@ -28,11 +28,13 @@ SOURCES = (
     "src/vkm_world/representations/world0/structured_pse.py",
 )
 PRECISION_POLICY = {
-    "forward_values": "native FP32 neural values, FP64 mechanics and objective",
+    "forward_values": ("FP64 signed graph response of both antisymmetric branches from the first signed input "
+                       "to the odd projection; FP32 sign-independent field encoders; FP64 mechanics and objective"),
     "mechanical_action": "FP64 CSR rows via cuSPARSE SpMV CSR_ALG2, one call per row vector (CUDA)",
-    "parameter_vjp": "FP64 contraction for eligible Linear and LayerNorm calls, cast to FP32 per call",
-    "head_vjp": "FP64 odd projection, coefficient gather and mechanical decoder; FP32 cast at network output",
-    "graph_reduction": "fixed FP32 binary reduction tree, at most 8 cached plans",
+    "parameter_vjp": ("FP64 autograd through one exact FP64 view per parameter on the signed path; FP64 "
+                      "contraction for the FP32 field-encoder Linear and LayerNorm calls; FP32 .grad"),
+    "signed_path_revision": "amhf-v4-fp64-signed-path/1",
+    "graph_reduction": "fixed binary reduction tree (FP64 on the signed path), at most 8 cached plans",
     "accumulation_dtype": "float32 parameter .grad",
     "accumulation_order": "bound plan microbatch order, weight = microbatch examples / group examples",
     "clipping": "FP64 global norm at the accumulation boundary",

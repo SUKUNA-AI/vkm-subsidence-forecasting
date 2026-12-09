@@ -204,7 +204,7 @@ def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDE
 
     @contextmanager
     def route(model, scope, block_rows):
-        assert scope == full.ROUTE == "linear-layernorm-fp64head" and block_rows == 8192
+        assert scope == full.ROUTE == "linear-layernorm-fp64signed" and block_rows == 8192
         yield {"0": model[0]}, {"0": {"count": 128, "eligible": 128}}
 
     @contextmanager
@@ -246,7 +246,7 @@ def test_full_vjp_calibration_is_gated_and_read_only(bound_calibration, monkeypa
     assert report["diagnostic_groups_completed"] == 64
     assert report["clip_candidate"]["sample_count"] == 64
     assert report["fixed_graph_cache_final"] == ("bounded-plan",)
-    assert report["route"] == "linear-layernorm-fp64head"
+    assert report["route"] == "linear-layernorm-fp64signed"
     assert report["route_identity"]["route_revision"] == route_identity()["route_revision"]
     assert report["optimizer_updates"] == 0 and not fixture.optimizer.state
     assert _digest_model(fixture.model) == report["model_after_sha256"]

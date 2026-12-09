@@ -34,6 +34,8 @@ from scripts.amhf_p12.hp_parameter_vjp import (
 
 # Linear/LayerNorm FP64 parameter contractions plus the FP64 antisymmetrized head path.
 FP64_HEAD_ROUTE = "linear-layernorm-fp64head"
+FP64_SIGNED_ROUTE = "linear-layernorm-fp64signed"
+FP64_REFERENCE_ROUTE = "fp64-full-reference"
 
 
 def _digest(rows):
@@ -64,7 +66,8 @@ def _native_layer_norm(module):
 @contextmanager
 def _route(model, scope, block_rows):
     fp64_head = scope == FP64_HEAD_ROUTE
-    if fp64_head:
+    signed = {FP64_SIGNED_ROUTE: "signed", FP64_REFERENCE_ROUTE: "full"}.get(scope)
+    if fp64_head or signed:
         scope = "linear-layernorm"
     selected = {
         name: module for name, module in model.named_modules()
@@ -113,6 +116,11 @@ def _route(model, scope, block_rows):
             from vkm_world.representations.world0.structured_pse import fp64_head_gradient
 
             with fp64_head_gradient():
+                yield selected, calls
+        elif signed:
+            from vkm_world.representations.world0.structured_pse import fp64_signed_path
+
+            with fp64_signed_path(full=signed == "full"):
                 yield selected, calls
         else:
             yield selected, calls
@@ -257,7 +265,8 @@ def main(argv=None):
         parser.add_argument(name, type=Path)
     parser.add_argument("--threads", choices=(1, 2), type=int, default=2)
     parser.add_argument("--block-rows", type=int, default=DEFAULT_BLOCK_ROWS)
-    parser.add_argument("--scope", choices=("decoder", "all-linear", "linear-layernorm", FP64_HEAD_ROUTE, "both"),
+    parser.add_argument("--scope", choices=("decoder", "all-linear", "linear-layernorm", FP64_HEAD_ROUTE,
+                                            FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE, "both"),
                         default="both")
     args = parser.parse_args(argv)
     if args.block_rows < 1:

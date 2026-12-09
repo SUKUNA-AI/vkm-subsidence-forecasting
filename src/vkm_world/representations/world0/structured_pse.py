@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import contextmanager
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib import import_module
@@ -258,7 +259,64 @@ def _require_resident(valid, message):
 def _graph_spmm(matrix, rhs):
     """Keep signed graph actions at their declared precision under dense autocast."""
     with torch.autocast(device_type=rhs.device.type, enabled=False):
+        if _FP64_SIGNED_PATH.get() and rhs.dtype == torch.float64 and matrix.dtype == torch.float32:
+            return torch.sparse.mm(_fp64_operator(matrix), rhs)
         return torch.sparse.mm(matrix, rhs.to(dtype=matrix.dtype))
+
+
+_FP64_OPERATORS = {}
+
+
+def _fp64_operator(matrix):
+    """Exact FP64 copy of an immutable FP32 graph operator, cached for the operator's lifetime."""
+    key = id(matrix)
+    entry = _FP64_OPERATORS.get(key)
+    if entry is not None and entry[0]() is matrix:
+        return entry[1]
+
+    def forget(reference, key=key):
+        if _FP64_OPERATORS.get(key, (None,))[0] is reference:
+            del _FP64_OPERATORS[key]
+
+    copy = matrix.to(dtype=torch.float64)
+    _FP64_OPERATORS[key] = (weakref.ref(matrix, forget), copy)
+    return copy
+
+
+_FP64_SIGNED_PATH = ContextVar("amhf_fp64_signed_path", default=None)
+FP64_SIGNED_PATH_REVISION = "amhf-v4-fp64-signed-path/1"
+
+
+@contextmanager
+def fp64_signed_path(enabled=True, *, full=False):
+    """Evaluate the residual-conditioned signed graph response of both branches in FP64.
+
+    The two opposite-sign branches share an even component that exceeds the odd
+    response by up to five orders of magnitude, so FP32 rounding of either branch
+    destroys the odd mode before antisymmetrization. With this switch every
+    computation that sees the signed effort runs in FP64 with exact FP64 views of
+    the FP32 parameters and carrier operators; the odd mode is formed in FP64 and
+    gradients reach the FP32 parameters through one cast per parameter. Only the
+    sign-independent field encoders stay FP32 (``full=True`` lifts them too and
+    gives the full FP64 neural reference). Architecture and weights are unchanged.
+    """
+    if type(enabled) is not bool or type(full) is not bool:
+        raise ValueError("The FP64 signed-path switches must be Boolean")
+    token = _FP64_SIGNED_PATH.set(("full" if full else "signed") if enabled else None)
+    try:
+        yield
+    finally:
+        _FP64_SIGNED_PATH.reset(token)
+
+
+@contextmanager
+def _fp64_parameters(model, *, include_fields):
+    from torch.nn.utils.stateless import _reparametrize_module
+
+    lifted = {name: parameter.double() for name, parameter in model.named_parameters()
+              if include_fields or not name.startswith("fields.")}
+    with _reparametrize_module(model, lifted):
+        yield
 
 
 _FP64_HEAD_GRADIENT = ContextVar("amhf_fp64_head_gradient", default=False)
@@ -441,7 +499,8 @@ class ResidentPSECarrier:
         for rows, inverse in self.partition_inverses:
             packed = effort.T[rows]
             with torch.autocast(device_type=effort.device.type, enabled=False):
-                local = torch.bmm(inverse, packed).flatten(0, 1).T
+                # FP32 inverses widen exactly for an FP64 signed effort.
+                local = torch.bmm(inverse.to(dtype=packed.dtype), packed).flatten(0, 1).T
             solved.index_copy_(1, rows.flatten(), local)
         return solved
 
@@ -803,9 +862,20 @@ class UnifiedPhysicsPSE(nn.Module):
             if not share:
                 fields = tuple(torch.cat((x, x), dim=0) for x in fields)
                 context = torch.cat((context, context), dim=0)
-            both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
-                                     ablate_overlap=ablate_overlap, separate_overlap=self.full_domain,
-                                     share_signed_context=share, static_bf16=static_bf16, fast_graph=fast_graph)
+            signed_path = _FP64_SIGNED_PATH.get()
+            if signed_path is not None:
+                if static_bf16 or torch.is_autocast_enabled(effort.device.type):
+                    raise ValueError("The FP64 signed path excludes reduced-precision neural modes")
+                with _fp64_parameters(self, include_fields=signed_path == "full"):
+                    both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
+                                             ablate_overlap=ablate_overlap, separate_overlap=self.full_domain,
+                                             share_signed_context=share, fast_graph=fast_graph,
+                                             signed_path=signed_path)
+            else:
+                both = self._coordinates(carrier, fields, torch.cat((effort, -effort), dim=0), context,
+                                         ablate_overlap=ablate_overlap, separate_overlap=self.full_domain,
+                                         share_signed_context=share, static_bf16=static_bf16,
+                                         fast_graph=fast_graph)
             if self.full_domain:
                 modes = []
                 for mode in both:
@@ -821,9 +891,16 @@ class UnifiedPhysicsPSE(nn.Module):
         return (coordinates.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None]
 
     def _coordinates(self, carrier, fields, effort, temporal, *, ablate_overlap=False, separate_overlap=False,
-                     share_signed_context=False, static_bf16=False, fast_graph=False):
+                     share_signed_context=False, static_bf16=False, fast_graph=False, signed_path=None):
         view = carrier.view
         batch, width_d = effort.shape
+        if signed_path is not None:
+            # Exact widening of the packed FP32 effort; all signed arithmetic below is FP64.
+            effort = effort.double()
+        dtype = effort.dtype
+
+        def lift(value):
+            return value.to(dtype=dtype) if value.is_floating_point() else value
         data, edges, ids = carrier.hierarchy(batch)
         nodes = carrier.level_sizes[0]
         physical_batch = batch // 2 if share_signed_context else batch
@@ -841,16 +918,16 @@ class UnifiedPhysicsPSE(nn.Module):
                 with torch.autocast(device_type=effort.device.type, dtype=torch.bfloat16):
                     encoded = encode(rows)
             else:
-                encoded = encode(rows)
-            latent.append(signed_context(carrier.feature_pool(field, encoded, known_or_absent, fast_graph)))
-        static = view.static_features[None].expand(batch, -1, -1)
+                encoded = encode(rows.double() if signed_path == "full" else rows)
+            latent.append(lift(signed_context(carrier.feature_pool(field, encoded, known_or_absent, fast_graph))))
+        static = lift(view.static_features[None].expand(batch, -1, -1))
         signed_block_action = _graph_spmm(carrier.action, effort.T).T
         effort_context = effort.abs() if self.odd_gated else effort
         action_context = signed_block_action.abs() if self.odd_gated else signed_block_action
         residual_port = None
         coarse_correction = None
         if self.schema.residual_conditioned:
-            slots = carrier.slots[None, :, 0].expand(batch, -1)
+            slots = lift(carrier.slots[None, :, 0].expand(batch, -1))
             valid = torch.ones_like(effort, dtype=torch.bool)
             local_features = (effort_context, action_context, slots)
             if self.full_domain:
@@ -879,7 +956,7 @@ class UnifiedPhysicsPSE(nn.Module):
             coarse = pooled_rows(local, carrier.kernel_component,
                                  carrier.kernel_owned[None].expand(batch, -1), carrier.component_count)
             coarse = self.coarse_residual(coarse)[:, carrier.kernel_component]
-            latent.extend((local, coarse, signed_context(temporal)))
+            latent.extend((local, coarse, lift(signed_context(temporal))))
             residual_port = _graph_spmm(carrier.residual_to_port, effort.T).T
         kernels = self.kernels(torch.cat((static, *latent), dim=2)).flatten(0, 1)
         aligned = []
@@ -890,7 +967,8 @@ class UnifiedPhysicsPSE(nn.Module):
             aligned.extend((left, right, jump))
         if share_signed_context:
             aligned = [signed_context(torch.cat(aligned, dim=2))]
-        tags = carrier.port_tags[None].expand(batch, -1, -1)
+        aligned = [lift(value) for value in aligned]
+        tags = lift(carrier.port_tags[None].expand(batch, -1, -1))
         if residual_port is not None:
             left = residual_port[:, carrier.left, None]
             right = residual_port[:, carrier.right, None]
@@ -904,7 +982,7 @@ class UnifiedPhysicsPSE(nn.Module):
             known = known | (carrier.residual_port_known[carrier.left] | carrier.residual_port_known[carrier.right])
         edge_count = view.edges.shape[1]
         pair_features = pooled_rows(pairs, carrier.edge_id, known, edge_count)
-        edge_static = torch.cat((view.edge_features, carrier.block_edges), dim=1)[None].expand(batch, -1, -1)
+        edge_static = lift(torch.cat((view.edge_features, carrier.block_edges), dim=1)[None].expand(batch, -1, -1))
         message = self.network(kernels, torch.cat((edge_static, pair_features), dim=2).flatten(0, 1), data, edges, ids)
         coord_latent = message.reshape(batch, nodes, -1)[:, carrier.coefficient_owner]
         physical_port = []
@@ -912,10 +990,10 @@ class UnifiedPhysicsPSE(nn.Module):
             values = channels[name][:, :, (0, 1, 3)].permute(1, 0, 2).reshape(carrier.port_map.shape[1],
                                                                              physical_batch * 3)
             projected = _graph_spmm(carrier.port_map, values)
-            physical_port.append(signed_context(projected.reshape(width_d, physical_batch, 3).permute(1, 0, 2)))
-        u = signed_context(channels["local_U"][:, :, (0, 1, 3)])
+            physical_port.append(lift(signed_context(projected.reshape(width_d, physical_batch, 3).permute(1, 0, 2))))
+        u = lift(signed_context(channels["local_U"][:, :, (0, 1, 3)]))
         inputs = torch.cat((coord_latent, effort_context[:, :, None], action_context[:, :, None],
-                            carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
+                            lift(carrier.slots[None].expand(batch, -1, -1)), u, *physical_port), dim=2)
         if separate_overlap and _fp64_head_active(self, inputs):
             # Native FP32 value bits; FP64 gather/decoder gradient path rounded once at the network output.
             context = inputs[..., coord_latent.shape[-1]:]
