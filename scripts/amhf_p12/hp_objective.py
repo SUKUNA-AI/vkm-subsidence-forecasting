@@ -274,3 +274,100 @@ def hp_objective(raw_error, guarded_error, stage_rhs, parent_rhs, *, weighted, e
     if not bool(torch.isfinite(loss)):
         raise FloatingPointError("The HP training loss is not representable in FP64")
     return HPObjectiveResult(loss, terms, enabled, raw_stage, guarded_stage, raw_parent, guarded_parent)
+
+
+C1_REVISION = "AMHF_R2_C1_PSEUDO_HUBER_V1"
+
+
+def c1_weights():
+    """The fixed weights of the R2 cold-start C1 contract."""
+    return dict(raw=.25, guarded=.25, growth=.15, weighted=.10, energy=.15, motion=.05, goal=.05)
+
+
+@dataclass(frozen=True)
+class C1ObjectiveResult(HPObjectiveResult):
+    raw_absolute: torch.Tensor
+    guarded_absolute: torch.Tensor
+    revision: str = C1_REVISION
+
+
+def _c1_auxiliary(name, component, supervised):
+    if (not isinstance(component, RelativeMetric) or component.ratio.shape != supervised.shape
+            or component.ratio.device != supervised.device):
+        raise ValueError(f"{name} requires a RelativeMetric on the input batch and device")
+    if bool(torch.any(component.eligible & ~supervised)):
+        raise ValueError(f"{name} cannot enable rows excluded from supervised training")
+    return component
+
+
+def _c1_absolute_norm(residual, eligible):
+    residual = torch.where(eligible[:, None], residual.detach(), 0.)
+    scale = residual.abs().amax(dim=1)
+    safe = torch.where(scale > 0., scale, 1.)
+    norms = torch.linalg.vector_norm(residual / safe[:, None], dim=1) * scale
+    if not bool(torch.all(torch.isfinite(norms))):
+        raise FloatingPointError("The absolute original residual norm is not representable in FP64")
+    return norms
+
+
+def _c1_paired_penalty(first, second):
+    left, right = pseudo_huber(first.ratio), pseudo_huber(second.ratio)
+    # Halve before adding when necessary, but retain subnormal sums in the
+    # ordinary case instead of rounding both half-terms to zero.
+    large = torch.maximum(left.detach(), right.detach()) >= torch.finfo(torch.float64).max / 2.
+    scale = torch.where(large, 2., 1.)
+    return (left / scale + right / scale) * (scale * .5)
+
+
+def c1_objective(raw_error, guarded_error, stage_rhs, parent_rhs, *, weighted_raw, weighted_guarded,
+                 guarded_energy, guarded_motion, guarded_goal, eligible=None):
+    """R2 C1 with one detached safeguard decision from the caller.
+
+    All four vector inputs are [batch, original constrained coordinates] FP64.
+    Both stage and parent relative residuals contribute gradients. The
+    weighted metrics use the preweighted stage RHS and share eligibility.
+    Energy, motion and optional goal use the caller's qualified guarded
+    metrics with explicit masks. The goal has no implicit floor and an
+    omitted goal contributes zero without changing the configured weights.
+    Delta is fixed at 1 and every term uses the physical batch count.
+
+    The guard minimizes the original residual on its admitted active set.
+    Its coefficients remain detached. In particular gradients of guarded
+    weighted, energy, motion and goal terms are the fixed-coefficient
+    surrogate. Absolute residual norms are detached diagnostics. This
+    objective does not evaluate official metrics or alter qualification.
+    """
+    raw_stage = relative_norm(raw_error, stage_rhs, eligible=eligible)
+    supervised = raw_stage.eligible
+    if not bool(supervised.any()):
+        raise ValueError("C1 requires at least one eligible supervised recipe")
+    guarded_stage = relative_norm(guarded_error, stage_rhs, eligible=supervised)
+    raw_parent = relative_norm(raw_error, parent_rhs, eligible=supervised)
+    guarded_parent = relative_norm(guarded_error, parent_rhs, eligible=supervised)
+    weighted_raw = _c1_auxiliary("Raw weighted residual", weighted_raw, supervised)
+    weighted_guarded = _c1_auxiliary("Guarded weighted residual", weighted_guarded, supervised)
+    if not torch.equal(weighted_raw.eligible, weighted_guarded.eligible):
+        raise ValueError("Raw and guarded weighted residuals must share eligibility")
+    guarded_energy = _c1_auxiliary("Guarded energy", guarded_energy, supervised)
+    guarded_motion = _c1_auxiliary("Guarded motion", guarded_motion, supervised)
+    if guarded_goal is not None:
+        guarded_goal = _c1_auxiliary("Guarded goal", guarded_goal, supervised)
+    goal = torch.zeros_like(raw_stage.ratio) if guarded_goal is None else pseudo_huber(guarded_goal.ratio)
+    goal_eligible = torch.zeros_like(supervised) if guarded_goal is None else guarded_goal.eligible
+    terms = dict(
+        raw=_c1_paired_penalty(raw_stage, raw_parent),
+        guarded=_c1_paired_penalty(guarded_stage, guarded_parent),
+        growth=raw_growth(raw_stage.ratio),
+        weighted=_c1_paired_penalty(weighted_raw, weighted_guarded),
+        energy=pseudo_huber(guarded_energy.ratio),
+        motion=pseudo_huber(guarded_motion.ratio),
+        goal=goal,
+    )
+    enabled = dict(raw=supervised, guarded=supervised, growth=supervised, weighted=weighted_raw.eligible,
+                   energy=guarded_energy.eligible, motion=guarded_motion.eligible, goal=goal_eligible)
+    weights = c1_weights()
+    loss = sum(weights[name] * _mean_nonnegative(values) for name, values in terms.items())
+    if not bool(torch.isfinite(loss)):
+        raise FloatingPointError("The C1 training loss is not representable in FP64")
+    return C1ObjectiveResult(loss, terms, enabled, raw_stage, guarded_stage, raw_parent, guarded_parent,
+                             _c1_absolute_norm(raw_error, supervised), _c1_absolute_norm(guarded_error, supervised))
