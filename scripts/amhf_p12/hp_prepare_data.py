@@ -16,7 +16,7 @@ from scripts.amhf_p12.hp_goal_replay import SCHEMA as GOAL_SCHEMA, build_index
 from scripts.amhf_p12.hp_training_window import build_window
 
 SCHEMA = "vkm.amhf.hp-data-preparation/1"
-AUDIT_WINDOWS = (64, 256, 512)
+AUDIT_WINDOWS = (64, 128, 256, 512)
 
 
 def audit_plan(plan, window_updates):
@@ -36,13 +36,16 @@ def audit_plan(plan, window_updates):
     parents = Counter()
     total_assignments, total_tags = Counter(), Counter()
     windows = []
+    full_update_size = plan["batch_size"] * plan["accumulation"]
     for start in range(0, len(runs), window_updates):
         origins, stages, operators, tags, assignments = (Counter() for _ in range(5))
+        update_sizes = Counter()
         local_parents = set()
         count = 0
         for update in runs[start:start+window_updates]:
             if not update or len({batch["loader_group"] for batch in update}) != 1:
                 raise ValueError("Each update must bind a single operator group")
+            update_sizes[sum(len(batch["indices"]) for batch in update)] += 1
             for batch in update:
                 for index, row in zip(batch["indices"], batch["recipes"], strict=True):
                     key = (batch["loader_group"], index)
@@ -64,23 +67,32 @@ def audit_plan(plan, window_updates):
                     tags.update(row["focus_tags"])
                     assignments[row["focus_assignment"]] += 1
                     count += 1
+        update_count = sum(update_sizes.values())
         total_assignments.update(assignments)
         total_tags.update(tags)
         windows.append(dict(update_start=start, update_end=min(start+window_updates, len(runs)),
                             planned_presentations=count, unique_parents=len(local_parents),
                             cumulative_unique_parents=len(parents), cumulative_unique_recipes=len(seen),
                             origin_counts=dict(origins), stage_counts=dict(stages), operator_counts=dict(operators),
-                            quota_assignments=dict(assignments), tag_counts=dict(tags)))
-    if (not seen or len(seen) != focus["selected_recipes"] or len(seen) != plan["scheduled_presentations"]
+                            quota_assignments=dict(assignments), tag_counts=dict(tags),
+                            update_count=update_count, full_update_size=full_update_size,
+                            full_updates=update_sizes[full_update_size],
+                            partial_updates=update_count-update_sizes[full_update_size],
+                            presentations_per_update={str(size): update_sizes[size] for size in sorted(update_sizes)},
+                            min_presentations_per_update=min(update_sizes, default=0),
+                            max_presentations_per_update=max(update_sizes, default=0),
+                            mean_presentations_per_update=count/update_count if update_count else None))
+    if (len(seen) != focus["selected_recipes"] or len(seen) != plan["scheduled_presentations"]
             or len(seen) != coverage["base_population"] or len(parents) != focus["selected_parents"]
-            or max(parents.values()) > focus["parent_cap"]
+            or max(parents.values(), default=0) > focus["parent_cap"]
             or total_assignments != Counter({k:v for k,v in focus["quota_assigned"].items() if v})
             or total_tags != Counter({k:v for k,v in focus["tag_counts"].items() if v})):
         raise ValueError("Actual planned inventory does not match the focus contract")
-    effective_parents = len(seen)**2 / sum(n*n for n in parents.values())
-    return dict(status="PLANNED_ONLY", window_updates=window_updates, windows=windows,
+    effective_parents = len(seen)**2 / sum(n*n for n in parents.values()) if parents else 0.
+    return dict(status="EMPTY_SELECTION" if plan.get("status") == "EMPTY_SELECTION" else "PLANNED_ONLY",
+                selection_reason=plan.get("selection_reason"), window_updates=window_updates, windows=windows,
                 unique_recipes=len(seen), unique_parents=len(parents),
-                effective_parent_count=effective_parents, max_recipes_per_parent=max(parents.values()),
+                effective_parent_count=effective_parents, max_recipes_per_parent=max(parents.values(), default=0),
                 full_bank_recipes=focus["full_bank_recipes"], full_bank_parents=focus["full_bank_parents"],
                 recipe_fraction=len(seen)/focus["full_bank_recipes"],
                 parent_fraction=len(parents)/focus["full_bank_parents"],
@@ -190,7 +202,9 @@ def prepare(args):
         previous = load_coverage(prior_path) if prior_path is not None else None
         ledger = new_ledger(plan, previous=previous)
         _publish(ledger_path, ledger)
-    result = dict(schema=SCHEMA, status="PARTIAL_PLAN" if audit["shortfall"] else "PLAN_READY_NOT_TRAINING_READY",
+    status = ("EMPTY_SELECTION" if audit["status"] == "EMPTY_SELECTION" else
+              "PARTIAL_PLAN" if audit["shortfall"] else "PLAN_READY_NOT_TRAINING_READY")
+    result = dict(schema=SCHEMA, status=status, selection_reason=audit.get("selection_reason"),
                   program=bank.pin(program), bank=source, checkpoint=checkpoint, goal_index=goal_pin,
                   training_plan=bank.pin(plan_path), window_audit=bank.pin(audit_path),
                   coverage_ledger=bank.pin(ledger_path), previous_coverage_ledger=prior_pin,

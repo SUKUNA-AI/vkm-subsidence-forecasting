@@ -21,6 +21,12 @@ RECIPE_FIELDS = ("layer", "parent_id", "recipe_id", "stage_id", "carrier",
 def _previous_contract(previous, contract):
     if previous.get("schema") != "vkm.amhf.hp-representative-window/1":
         raise ValueError("Previous window has an incompatible schema")
+    old_focus = previous.get("focus_request")
+    if old_focus is not None:
+        old_focus = dict(old_focus)
+        # These optional fields did not exist in the initial focused-window format.
+        old_focus.setdefault("coverage_revision", None)
+        old_focus.setdefault("previous_ledger_sha256", None)
     old = dict(bank_sha=previous["bank"]["sha256"],
                checkpoint_sha=previous["frozen_checkpoint"]["sha256"],
                sampler_revision=previous["sampler_revision"], seed=previous["seed"],
@@ -28,7 +34,7 @@ def _previous_contract(previous, contract):
                batch_size=previous["batch_size"], accumulation=previous["accumulation"],
                replay_percent=previous.get("replay_percent", previous["coverage"].get("static_replay_percent_cap", 0)),
                goal_sha=(previous.get("goal_replay") or {}).get("sha256"),
-               focus_request=previous.get("focus_request"))
+               focus_request=old_focus)
     if old != contract:
         raise ValueError("Previous window changed the bank, weights, cycle, sampler or focus/replay policy")
     return previous["coverage"]["next_cursor"]
@@ -129,11 +135,40 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
                    for row in rows if (group, row.recipe_index) in assignments]
                   for group, rows in enumerate(labels)]
         active = [group for group in active if labels[group]]
-    order, coverage = hierarchical_epoch([labels[g] for g in active], seed, cycle, batch_size, accumulation,
-                                         operator_groups=[groups[g] for g in active], max_updates=updates,
-                                         cursor=cursor, bank_sha256=source["sha256"],
-                                         replay_percent=replay_percent,
-                                         replay_eligible=[indexed[g] for g in active] if replay_percent else None)
+    empty_focus = focus and not active
+    if empty_focus:
+        import hashlib
+        import json
+        from scripts.amhf_p12.sampling import HIERARCHICAL_BURST_UPDATES
+
+        reason = "NO_RECIPES_ELIGIBLE_UNDER_FOCUS_AND_COMMITTED_COVERAGE_POLICY"
+        empty_identity = dict(revision=HIERARCHICAL_REVISION, bank_sha256=source["sha256"],
+                              seed=seed, cycle=cycle, batch_size=batch_size, accumulation=accumulation,
+                              focus_request=focus_request, status="EMPTY_SELECTION", reason=reason)
+        schedule_sha = hashlib.sha256(json.dumps(empty_identity, sort_keys=True, separators=(",", ":"),
+                                                  ensure_ascii=False).encode("utf-8")).hexdigest()
+        next_cursor = dict(revision=HIERARCHICAL_REVISION, schedule_sha256=schedule_sha, update_offset=0)
+        if cursor is not None and cursor != next_cursor:
+            raise ValueError("Resume cursor does not bind the empty focused schedule")
+        order = []
+        coverage = dict(revision=HIERARCHICAL_REVISION, schedule_sha256=schedule_sha,
+                        inventory_sha256=schedule_sha, bank_sha256=source["sha256"], cycle=cycle,
+                        mode="empty_focused_subset", total_updates=0, offset=0,
+                        next_cursor=next_cursor, cycle_complete=True,
+                        burst_updates=HIERARCHICAL_BURST_UPDATES, batch_size=batch_size,
+                        accumulation=accumulation, base_population=0, available_per_operator=[],
+                        base_seen=0, replay_seen=0, recipe_coverage=0., effective_epoch=0.,
+                        parent_population=0, parents_seen=0, parent_coverage=None,
+                        window_unique_parents=0, window_base_presentations=0,
+                        window_replay_presentations=0, window_replay_update_offsets=[],
+                        static_replay_percent_cap=replay_percent,
+                        selection_status="EMPTY_SELECTION", selection_reason=reason)
+    else:
+        order, coverage = hierarchical_epoch([labels[g] for g in active], seed, cycle, batch_size, accumulation,
+                                             operator_groups=[groups[g] for g in active], max_updates=updates,
+                                             cursor=cursor, bank_sha256=source["sha256"],
+                                             replay_percent=replay_percent,
+                                             replay_eligible=[indexed[g] for g in active] if replay_percent else None)
     coverage["population_scope"] = "FOCUSED_SUBSET" if focus else "FULL_BANK"
     if focus:
         tags = {(row.group, row.index): row.tags for row in focus_rows if (row.group, row.index) in assignments}
@@ -154,6 +189,8 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
     if bank.pin(manifest) != source or bank.pin(checkpoint) != weights:
         raise ValueError("Bank or frozen weights changed during planning")
     return dict(schema="vkm.amhf.hp-representative-window/1", bank=source, frozen_checkpoint=weights,
+                status="EMPTY_SELECTION" if empty_focus else "PLANNED_WINDOW",
+                selection_reason=coverage.get("selection_reason"),
                 frozen_checkpoint_step=CHECKPOINT_STEP, sampler_revision=HIERARCHICAL_REVISION, updates_limit=updates,
                 seed=seed, cycle=cycle, batch_size=batch_size, accumulation=accumulation, incoming_cursor=cursor,
                 coverage=coverage, scheduled_updates=len(runs),

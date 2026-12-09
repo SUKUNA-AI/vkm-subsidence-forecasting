@@ -14,6 +14,12 @@ def test_audit_full_plan_windows_and_effective_parents(inputs):
     assert audit['effective_parent_count'] <= audit['unique_parents']
     assert audit['full_bank_recipes'] == 90
     assert audit['optimizer_updates'] == 0
+    first = audit['windows'][0]
+    assert first['update_count'] == 3
+    assert first['full_update_size'] == 2
+    assert sum(first['presentations_per_update'].values()) == 3
+    assert first['planned_presentations'] == sum(
+        int(size) * count for size, count in first['presentations_per_update'].items())
 
 
 def test_audit_rejects_partial_and_tampered_plans(inputs):
@@ -87,7 +93,7 @@ def test_prepare_resumes_interrupted_bundle_and_audits_all_window_sizes(inputs, 
     assert result['actual_presentations_committed'] == 0
     assert result['coverage_ledger']['sha256']
     audit = json.loads((args.output/'WINDOW_AUDIT.json').read_text())
-    assert set(audit['alternative_window_audits']) == {'64', '256', '512'}
+    assert set(audit['alternative_window_audits']) == {'64', '128', '256', '512'}
     ledger = json.loads((args.output/'COVERAGE_LEDGER.json').read_text())
     assert ledger['committed']['presentations'] == 0
     with pytest.raises(FileExistsError):

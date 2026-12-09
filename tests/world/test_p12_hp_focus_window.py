@@ -124,3 +124,51 @@ def test_committed_coverage_drives_next_cycle_without_plan_side_effects(inputs, 
     assert carried["committed"] == ledger["committed"]
     assert carried["planned"]["unique_recipes"] == 24
     assert carried["progress"]["update_offset"] == 0
+
+
+def test_previous_window_normalizes_missing_optional_ledger_fields(inputs):
+    first = build(inputs, focus_recipes=24, updates=2)
+    first["focus_request"].pop("coverage_revision")
+    first["focus_request"].pop("previous_ledger_sha256")
+
+    second = build(inputs, focus_recipes=24, previous=first)
+    whole = build(inputs, focus_recipes=24)
+
+    assert first["window"] + second["window"] == whole["window"]
+    assert second["incoming_cursor"] == first["coverage"]["next_cursor"]
+
+
+def test_fully_committed_focus_inventory_returns_explicit_empty_window(inputs, tmp_path):
+    import hashlib
+    from scripts.amhf_p12 import hp_coverage as coverage
+    from scripts.amhf_p12.hp_prepare_data import audit_plan
+
+    path = tmp_path/"ledger.json"
+    ledger = None
+    empty = None
+    completed_cycles = 0
+    for cycle in range(4):
+        sha = hashlib.sha256(path.read_bytes()).hexdigest() if ledger is not None else None
+        plan = build(inputs, focus_recipes=66, cycle=cycle,
+                     coverage_ledger=path if ledger is not None else None,
+                     coverage_ledger_sha256=sha)
+        if plan["status"] == "EMPTY_SELECTION":
+            empty = plan
+            break
+        ledger, _ = coverage.commit_completed(coverage.new_ledger(plan, previous=ledger), plan,
+                                              update_start=0, update_end=len(plan["window"]),
+                                              commit_id=f"cycle-{cycle}")
+        coverage.save_atomic(path, ledger)
+        completed_cycles += 1
+
+    assert completed_cycles > 0
+    assert empty is not None
+    assert empty["selection_reason"] == "NO_RECIPES_ELIGIBLE_UNDER_FOCUS_AND_COMMITTED_COVERAGE_POLICY"
+    assert empty["window"] == []
+    assert empty["scheduled_updates"] == empty["scheduled_presentations"] == 0
+    assert empty["coverage"]["cycle_complete"]
+    assert audit_plan(empty, 3)["status"] == "EMPTY_SELECTION"
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    resumed = build(inputs, focus_recipes=66, cycle=empty["cycle"], previous=empty,
+                    coverage_ledger=path, coverage_ledger_sha256=sha)
+    assert resumed["window"] == []
