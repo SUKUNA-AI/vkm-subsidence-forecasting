@@ -84,12 +84,12 @@ def test_hard_storage_unmodified_and_reconstructed_stage_and_parent_reused():
         return expected[index].copy()
 
     batch = NativeSparseBatch.__new__(NativeSparseBatch)
-    batch.scope = {"dofs": n}
+    batch.scope = {"carrier": "B06", "dofs": n}
     batch.cache = ResidentCache(4096, hp_rows_budget_bytes=1024)
     batch._hp_cache_scope = object()
     batch.native_curriculum = True
     batch.family = SimpleNamespace(
-        matrix=matrix, supervised_indices=lambda: range(1, 3), sample_parent_index=lambda index: 0,
+        matrix=matrix, dt_s=1., supervised_indices=lambda: range(1, 3), sample_parent_index=lambda index: 0,
         sample_cached_iterate=stored,
         hp_data=SimpleNamespace(recipe=lambda index: (0, records[index], None), sample_parent=parent_row))
     batch._host_workset = lambda: (None, None, (None, None))
