@@ -37,6 +37,19 @@ def contraction_scratch_bytes(inputs, weight, *, block_rows=DEFAULT_BLOCK_ROWS, 
     return staging + 3 * accumulators // 2 + 8 * output_cols * int(bias)
 
 
+class _NativeValue(torch.autograd.Function):
+    """Expose exact native value bits while differentiating only the tapped path."""
+
+    @staticmethod
+    def forward(ctx, native, tapped):
+        return native.view_as(native)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, cotangent):
+        return None, cotangent
+
+
 class _ParameterTap(torch.autograd.Function):
     @staticmethod
     def forward(ctx, output, inputs, weight, bias, block_rows):
@@ -102,7 +115,7 @@ def fp64_linear(inputs, weight, bias=None, *, enabled=False, block_rows=DEFAULT_
     detached_bias = None if bias is None else bias.detach()
     gradient_path = F.linear(inputs, weight.detach(), detached_bias)
     tapped = _ParameterTap.apply(gradient_path, inputs.detach(), weight, bias, block_rows)
-    return native.detach() + (tapped - tapped.detach())
+    return _NativeValue.apply(native.detach(), tapped)
 
 
 def norm_contraction_scratch_bytes(inputs, *, block_rows=DEFAULT_BLOCK_ROWS):
@@ -176,4 +189,4 @@ def fp64_layer_norm(inputs, normalized_shape, weight=None, bias=None, eps=1e-5, 
         inputs, normalized_shape, detached_weight, detached_bias, eps)
     tapped = _LayerNormTap.apply(
         gradient_path, inputs.detach(), mean.detach(), rstd.detach(), weight, bias, block_rows)
-    return native.detach() + (tapped - tapped.detach())
+    return _NativeValue.apply(native.detach(), tapped)

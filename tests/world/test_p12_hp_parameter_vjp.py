@@ -5,12 +5,24 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn.functional as F
 
-from scripts.amhf_p12.hp_parameter_vjp import contraction_scratch_bytes, fp64_layer_norm, fp64_linear, linear_eligible
+from scripts.amhf_p12.hp_parameter_vjp import (
+    _NativeValue, contraction_scratch_bytes, fp64_layer_norm, fp64_linear, linear_eligible,
+)
 from scripts.amhf_p12.hp_parameter_vjp_probe import _native_layer_norm
 
 
 def bits(tensor):
     return tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+
+
+def test_native_value_preserves_signed_zero_and_only_tapped_path_receives_vjp():
+    native = torch.tensor([-0., 0., -0.])
+    tapped = native.clone().requires_grad_(True)
+    output = _NativeValue.apply(native, tapped)
+    assert torch.equal(bits(output), bits(native))
+    assert torch.signbit(output).tolist() == [True, False, True]
+    gradient, = torch.autograd.grad(output.sum(), (tapped,))
+    assert torch.equal(gradient, torch.ones_like(tapped))
 
 
 @pytest.mark.parametrize("layout", ["vector", "matrix", "strided_matrix", "volume", "transpose", "expand"])
