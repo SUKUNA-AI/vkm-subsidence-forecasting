@@ -42,7 +42,8 @@ class Batch:
         self.dtype = torch.float64
         self.calls = []
 
-    def selection_rows(self, model, ids):
+    def selection_rows(self, model, ids, *, epoch):
+        assert epoch == 1
         assert not model.training
         assert not torch.is_grad_enabled()
         self.calls.append(ids.tolist())

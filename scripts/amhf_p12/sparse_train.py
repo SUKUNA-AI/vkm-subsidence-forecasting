@@ -1062,13 +1062,13 @@ class NativeSparseBatch:
         return torch.stack(losses).mean() if unroll_steps else losses[0]
 
     @torch.no_grad()
-    def selection_rows(self, model, indices):
+    def selection_rows(self, model, indices, *, epoch=None):
         """Pair all development metrics with the same deterministic original-force anchor."""
         from vkm_world.representations.world0.forecast_learning import best_residual_modes, measure_seed_gain
 
         if not self.native_curriculum:
             raise ValueError("Full development selection requires the fixed-partition anchor")
-        carrier, prepared, target, rhs, base, _, physics = self.prepare(model, indices)
+        carrier, prepared, target, rhs, base, _, physics = self.prepare(model, indices, epoch=epoch)
         fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
         matrix = self.family.matrix
         guarded, resolved = [], []

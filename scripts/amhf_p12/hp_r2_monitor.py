@@ -265,7 +265,7 @@ def evaluate_monitor(bound, model, *, batch_size=2):
             for start in range(0, len(recipes), batch_size):
                 chunk = recipes[start:start + batch_size]
                 indices = torch.tensor([row["recipe_index"] for row in chunk], dtype=torch.long)
-                columns = batch.selection_rows(model, indices)
+                columns = batch.selection_rows(model, indices, epoch=1)
                 for key in METRIC_KEYS:
                     tensor = columns[key]
                     dtype = torch.bool if key == "resolved_gain" else torch.float64
