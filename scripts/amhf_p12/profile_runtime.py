@@ -401,6 +401,23 @@ def profile_matched_reuse(args, data, original, report, output):
                         else "FIXED_OBJECTIVE_CAPTURED_WITH_END_TO_END_HOLD")
 
 
+@contextmanager
+def b08_graph_action(args, report):
+    if not args.b08_fixed_graph_spmm:
+        yield
+        return
+    from unittest.mock import patch
+
+    from scripts.amhf_p12.hp_fixed_graph_action import FixedGraphAction
+    from vkm_world.representations.world0 import structured_pse
+
+    action = FixedGraphAction()
+    with patch.object(structured_pse, "_graph_spmm", new=action):
+        yield
+    report["neural_sparse_action"] = dict(recipe="FP32_CANONICAL_ROW_PAIRWISE", product_limit=action.product_limit,
+                                          operators=action.summary())
+
+
 def profile(args):
     if os.getenv("P12_CUDA_LEASE") != "ACTIVE":
         raise RuntimeError("The AMHF profiling run requires its bound GPU lease")
@@ -413,9 +430,18 @@ def profile(args):
         torch.use_deterministic_algorithms(True)
     if args.capture_fixed_objective and not (args.capture_step and args.matched_reuse):
         raise ValueError("Fixed FP64 objective capture requires matched reuse and an active capture step")
+    if args.b08_fixed_graph_spmm:
+        same_checkpoint = (args.compare_development and args.development_batch_size == 2 and
+                           args.compare_checkpoint_sha256 == args.checkpoint_sha256)
+        if not args.deterministic_profile or not (args.trace_b08_repeat or same_checkpoint):
+            raise ValueError("The fixed graph action is limited to deterministic B08 repeat controls")
+        from scripts.amhf_p12.hp_checkpoint import matches_selected_checkpoint
+
+        if not matches_selected_checkpoint(args.checkpoint_sha256):
+            raise ValueError("The fixed graph action requires the exact frozen selected checkpoint")
     if args.trace_b08_upstream and not args.trace_b08_repeat:
         raise ValueError("The upstream trace requires --trace-b08-repeat")
-    if args.trace_b08_repeat and (args.trace_b08_plan_sha256 is None or
+    if (args.trace_b08_repeat or args.b08_fixed_graph_spmm) and (args.trace_b08_plan_sha256 is None or
                                   sha(args.plan) != args.trace_b08_plan_sha256):
         raise ValueError("The B08 repeat diagnostic requires the exact development plan SHA-256")
     if args.compare_development or args.matched_reuse or args.trace_b08_repeat:
@@ -429,12 +455,13 @@ def profile(args):
                       native_library_sha256=args.native_library_sha256,
                       checkpoint=args.checkpoint_sha256, deterministic=args.deterministic_profile, cases=[])
         put(output, report)
-        if args.compare_development:
-            compare_development(args, data, original, report)
-        elif args.trace_b08_repeat:
-            trace_development_repeat(args, data, original, report)
-        else:
-            profile_matched_reuse(args, data, original, report, output)
+        with b08_graph_action(args, report):
+            if args.compare_development:
+                compare_development(args, data, original, report)
+            elif args.trace_b08_repeat:
+                trace_development_repeat(args, data, original, report)
+            else:
+                profile_matched_reuse(args, data, original, report, output)
         put(output, report)
         return
     torch.manual_seed(261211)
@@ -611,6 +638,8 @@ if __name__ == "__main__":
     modes.add_argument("--compare-development", type=Path, help="Compare exact candidate weights on all 32 B08 tasks")
     modes.add_argument("--trace-b08-repeat", action="store_true", help="Trace frozen B08 development rows 24 and 25")
     cli.add_argument("--trace-b08-plan-sha256")
+    cli.add_argument("--b08-fixed-graph-spmm", action="store_true",
+                     help="Use fixed FP32 sparse neural row sums only for exact frozen B08 repeat controls")
     cli.add_argument("--trace-b08-upstream", action="store_true", help="Trace stages feeding the first B08 reduction")
     cli.add_argument("--compare-checkpoint-sha256")
     cli.add_argument("--development-batch-size", type=int, default=2)
