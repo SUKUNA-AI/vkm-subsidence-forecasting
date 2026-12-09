@@ -999,9 +999,12 @@ def train(args, plan, model, device):
         optimizer_manifest = None
     if r2 is not None:
         from scripts.amhf_p12.hp_schedule import CoverageGatedAdaptivePlateau, CoveragePlateauConfig
+        from scripts.amhf_p12.optimizer import ADAMW_PROFILES
 
-        schedule_config = CoveragePlateauConfig(peak_lr=args.learning_rate)
-        scheduler = CoverageGatedAdaptivePlateau(optimizer, schedule_config)
+        schedule_config = CoveragePlateauConfig(peak_lr=args.learning_rate,
+                                               evaluation_interval=r2["monitor_every_presentations"])
+        scales = tuple(ADAMW_PROFILES[row["role"]][0] for row in optimizer_manifest["groups"])
+        scheduler = CoverageGatedAdaptivePlateau(optimizer, schedule_config, group_lr_scales=scales)
     elif plateau_schedule:
         schedule_config = PlateauConfig(warmup_steps, min_lr_ratio or .125)
         scheduler = WarmupPlateau(optimizer, schedule_config)
@@ -1409,7 +1412,7 @@ def train(args, plan, model, device):
                                     optimizer_updates=durable_step))
         put(result_path, terminal)
 
-    def validate_candidate():
+    def validate_candidate(*, terminal=False):
         nonlocal best
         details = {}
         if r2 is not None:
@@ -1426,7 +1429,9 @@ def train(args, plan, model, device):
             decision = score_monitor(dev_metrics, report["initial_monitor"],
                                      best_score=best if np.isfinite(best) else None)
             quality = decision["score"]
-            update = scheduler.observe(quality, coverage=observed, admissible=decision.get("admissible", True))
+            is_terminal = terminal and observed.presentations // scheduler.config.evaluation_interval <= scheduler.last_cadence_index
+            update = scheduler.observe(quality, coverage=observed, admissible=decision.get("admissible", True),
+                                       is_terminal=is_terminal)
             improved = update["run_best_updated"]
             details.update(selection=decision, scheduler_event=update,
                            committed_presentations=coverage["presentations"],
@@ -1757,7 +1762,7 @@ def train(args, plan, model, device):
                 save_boundary()
                 finish("PARTIAL_TIMEBOX")
                 return
-            dev_metrics, quality, improved = validate_candidate()
+            dev_metrics, quality, improved = validate_candidate(terminal=r2 is not None)
             stage_frontier(dev_metrics)
             completed_epoch = cursor["epoch"]
             report["epochs"].append(dict(epoch=completed_epoch, optimizer_steps=cursor["next_update"],
