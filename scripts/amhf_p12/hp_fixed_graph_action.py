@@ -1,5 +1,6 @@
 """Profile-only sparse neural action with a fixed FP32 reduction tree."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -14,11 +15,14 @@ class FixedGraphAction:
     dense input; the deterministic qualification is limited to frozen forward.
     """
 
-    def __init__(self, *, product_limit=4 * 1024**2):
+    def __init__(self, *, product_limit=4 * 1024**2, maximum_plans=None):
         if product_limit <= 0:
             raise ValueError("The fixed graph action needs a positive workspace bound")
+        if maximum_plans is not None and (type(maximum_plans) is not int or maximum_plans < 1):
+            raise ValueError("The fixed graph action needs a positive plan cache bound")
         self.product_limit = product_limit
-        self.plans = {}
+        self.maximum_plans = maximum_plans
+        self.plans = OrderedDict()
 
     def prepare(self, matrix):
         if matrix.layout != torch.sparse_coo or matrix.dim() != 2 or matrix.dtype != torch.float32:
@@ -44,7 +48,10 @@ class FixedGraphAction:
             raise ValueError("Dense graph input must align with the fixed sparse operator")
         key = id(matrix)
         if key not in self.plans:
+            if self.maximum_plans is not None and len(self.plans) == self.maximum_plans:
+                self.plans.popitem(last=False)
             self.plans[key] = self.prepare(matrix)
+        self.plans.move_to_end(key)
         _, sparse, groups = self.plans[key]
         with torch.autocast(device_type=rhs.device.type, enabled=False):
             return self.apply(sparse, groups, rhs.to(dtype=sparse.dtype))
@@ -88,7 +95,8 @@ def fixed_graph_evaluation():
 
     previous = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    action = FixedGraphAction()
+    # Full validation may visit many evicted/rebuilt carriers in the shared resident cache.
+    action = FixedGraphAction(maximum_plans=8)
     try:
         torch.use_deterministic_algorithms(True)
         with patch.object(structured_pse, "_graph_spmm", new=action):

@@ -41,3 +41,15 @@ def test_workspace_limit_rejects_an_oversized_row():
     matrix = torch.sparse_coo_tensor([[0, 0], [0, 1]], [1., 2.], (1, 2), check_invariants=True)
     with pytest.raises(ValueError, match="workspace bound"):
         FixedGraphAction(product_limit=3)(matrix, torch.ones((2, 2)))
+
+
+def test_evicted_graph_plan_recomputes_same_fixed_action():
+    first = torch.sparse_coo_tensor([[0, 0, 0], [2, 0, 1]], [1., 1e8, -1e8], (1, 3)).coalesce()
+    second = first.clone()
+    rhs = torch.ones((3, 1))
+    action = FixedGraphAction(maximum_plans=1)
+    expected = action(first, rhs)
+    action(second, rhs)
+    assert tuple(action.plans) == (id(second),)
+    assert torch.equal(action(first, rhs), expected)
+    assert tuple(action.plans) == (id(first),)
