@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 import weakref
@@ -6,6 +7,7 @@ import weakref
 import numpy as np
 import pytest
 from scipy import sparse
+import torch
 
 from scripts.amhf_p12.hp_preparation_cache import HPPreparationCache
 from scripts.amhf_p12.hp_storage import _vector_sha
@@ -192,3 +194,122 @@ def test_pipeline_error_resume_clears_future_and_cpu_storage():
         assert resumed.slot.future is None
     finally:
         pipe.close()
+
+@pytest.fixture
+def fake_dma(monkeypatch):
+    trace = []
+    enqueued, continue_copy = Event(), Event()
+    fault = RuntimeError("original H2D event failure")
+    config = SimpleNamespace(trace=trace, enqueued=enqueued, continue_copy=continue_copy, fault=fault,
+                             block_copy=False, event_fault=None, drain_fails=False)
+
+    class Stream:
+        def synchronize(self):
+            trace.append("drain")
+            if config.drain_fails:
+                raise RuntimeError("secondary copy stream failure")
+
+        def wait_event(self, event):
+            trace.append("wait")
+
+    class CopyEvent:
+        def record(self, stream):
+            trace.append("record")
+            if config.event_fault == "record":
+                config.event_fault = None
+                raise fault
+
+        def synchronize(self):
+            trace.append("event-sync")
+
+    def make_event():
+        trace.append("event")
+        if config.event_fault == "event":
+            config.event_fault = None
+            raise fault
+        return CopyEvent()
+
+    original_empty = torch.empty
+    original_copy = torch.Tensor.copy_
+
+    def allocate(*args, **kwargs):
+        kwargs.pop("pin_memory", None)  # Keep the entire fixture on CPU.
+        return original_empty(*args, **kwargs)
+
+    def copy(destination, source, *, non_blocking=False):
+        if non_blocking:
+            trace.append("enqueue")
+            enqueued.set()
+            if config.block_copy and not continue_copy.wait(5):
+                raise TimeoutError("test controller did not release fake DMA")
+        return original_copy(destination, source, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", make_event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: Stream())
+    config.stream = Stream()
+    return config
+
+
+class _FakeH2DBatch:
+    def prepare_host(self, indices, *, epoch):
+        return (np.full((1, 4), indices[0], dtype=np.float64),)
+
+
+@pytest.mark.parametrize("event_fault", ["event", "record"])
+def test_failed_h2d_event_drains_before_slot_can_be_reused(fake_dma, event_fault):
+    fake_dma.event_fault = event_fault
+    batch = _FakeH2DBatch()
+    pipe = NativeBatchPipeline("cpu", budget_bytes=512)
+    pipe.stream = fake_dma.stream
+    try:
+        failed = pipe.submit(batch, (1,))
+        with pytest.raises(RuntimeError, match="original H2D") as first, pipe.consume(failed):
+            pytest.fail("A failed transfer was published")
+        assert first.value is fake_dma.fault
+        prefix = ["enqueue", "event"] + (["record"] if event_fault == "record" else [])
+        assert fake_dma.trace == [*prefix, "drain"]
+        assert failed.slot.ticket is None
+        retry = pipe.submit(batch, (2,))
+        assert retry.slot is failed.slot
+        with pipe.consume(retry) as rows:
+            assert rows.for_batch(batch, (2,), None)[0].tolist() == [[2.] * 4]
+        enqueues = [i for i, action in enumerate(fake_dma.trace) if action == "enqueue"]
+        assert len(enqueues) == 2 and fake_dma.trace.index("drain") < enqueues[1]
+    finally:
+        pipe.close()
+
+
+def test_undrainable_h2d_preserves_error_and_quarantines_already_queued_work(fake_dma):
+    fake_dma.event_fault = "record"
+    fake_dma.drain_fails = fake_dma.block_copy = True
+    batch = _FakeH2DBatch()
+    pipe = NativeBatchPipeline("cpu", budget_bytes=512)
+    pipe.stream = fake_dma.stream
+    try:
+        failed = pipe.submit(batch, (1,))
+        assert fake_dma.enqueued.wait(5)
+        queued = pipe.submit(batch, (2,))
+        fake_dma.continue_copy.set()
+        with pytest.raises(RuntimeError, match="original H2D") as first, pipe.consume(failed):
+            pytest.fail("The broken transfer was published")
+        assert first.value is fake_dma.fault
+        assert failed.slot.ticket is failed
+        assert failed.slot.pinned is not None and failed.slot.device is not None
+        assert pipe.discard(failed) is fake_dma.fault and failed.slot.ticket is failed
+        with pytest.raises(RuntimeError, match="quarantined"):
+            queued.slot.future.result(timeout=5)
+        with pytest.raises(RuntimeError, match="quarantined"):
+            pipe.submit(batch, (3,))
+        with pytest.raises(RuntimeError, match="original H2D") as close:
+            pipe.close()
+        assert close.value is fake_dma.fault
+        assert failed.slot.pinned is not None and failed.slot.device is not None
+        assert fake_dma.trace.count("enqueue") == 1
+    finally:
+        fake_dma.continue_copy.set()
+        fake_dma.drain_fails = False
+        pipe.close()
+    assert failed.slot.ticket is None and failed.slot.pinned is None and failed.slot.device is None
