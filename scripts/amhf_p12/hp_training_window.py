@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scripts.amhf_p12 import native_bank as bank
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
+from scripts.amhf_p12.hp_coverage import REVISION as COVERAGE_REVISION, load as load_coverage, preferences
 from scripts.amhf_p12.hp_focus import REVISION as FOCUS_REVISION, recipe_from_metadata, select_focus
 from scripts.amhf_p12.hp_goal_replay import bind_family_replay, replay_entries
 from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, hierarchical_epoch, hierarchical_inputs
@@ -35,7 +36,8 @@ def _previous_contract(previous, contract):
 
 def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulation, cursor=None,
                  goal_replay=None, goal_replay_sha256=None, replay_percent=0,
-                 focus_recipes=None, focus_parent_cap=2, cycle=0, previous=None):
+                 focus_recipes=None, focus_parent_cap=2, cycle=0, previous=None,
+                 coverage_ledger=None, coverage_ledger_sha256=None):
     source = bank.pin(manifest)
     weights = bank.pin(checkpoint)
     if not matches_selected_checkpoint(weights["sha256"]):
@@ -49,6 +51,10 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         raise ValueError("Focus budget and parent cap must be positive integers")
     if bool(goal_replay) != bool(goal_replay_sha256):
         raise ValueError("Goal index and SHA-256 must be supplied together")
+    if bool(coverage_ledger) != bool(coverage_ledger_sha256):
+        raise ValueError("Coverage ledger and SHA-256 must be supplied together")
+    if coverage_ledger and not focus:
+        raise ValueError("Cross-cycle focused planning requires a focused subset")
     if focus and replay_percent or replay_percent and not goal_replay:
         raise ValueError("Focus and static replay cannot be combined; replay requires a goal index")
     if goal_replay and not (focus or replay_percent):
@@ -56,7 +62,21 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
     replay_ref = bank.pin(goal_replay) if goal_replay is not None else None
     if replay_ref is not None and replay_ref["sha256"] != goal_replay_sha256:
         raise ValueError("Goal replay index SHA-256 changed")
-    focus_request = (dict(revision=FOCUS_REVISION, recipes=focus_recipes, parent_cap=focus_parent_cap)
+    ledger_ref = bank.pin(coverage_ledger) if coverage_ledger is not None else None
+    ledger_document = None
+    if ledger_ref is not None:
+        if ledger_ref["sha256"] != coverage_ledger_sha256:
+            raise ValueError("Coverage ledger SHA-256 changed")
+        ledger_document = load_coverage(coverage_ledger)
+        policy = ledger_document["policy"]
+        if (ledger_document["bank"]["sha256"] != source["sha256"]
+                or policy["revision"] != COVERAGE_REVISION
+                or policy["sampler_revision"] != HIERARCHICAL_REVISION
+                or policy["focus_revision"] != FOCUS_REVISION):
+            raise ValueError("Coverage ledger does not bind this bank and focused policy")
+    focus_request = (dict(revision=FOCUS_REVISION, recipes=focus_recipes, parent_cap=focus_parent_cap,
+                          coverage_revision=COVERAGE_REVISION if ledger_document else None,
+                          previous_ledger_sha256=coverage_ledger_sha256 if ledger_document else None)
                      if focus else None)
     contract = dict(bank_sha=source["sha256"], checkpoint_sha=weights["sha256"],
                     sampler_revision=HIERARCHICAL_REVISION, seed=seed, cycle=cycle,
@@ -97,11 +117,14 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         raise ValueError("Goal index contains foreign operators or no qualified recipes")
     if replay_ref is not None and bank.pin(goal_replay) != replay_ref:
         raise ValueError("Goal replay index changed during planning")
+    if ledger_ref is not None and bank.pin(coverage_ledger) != ledger_ref:
+        raise ValueError("Coverage ledger changed during planning")
     active = list(range(len(groups)))
     assignments = focus_report = None
     if focus:
         assignments, focus_report = select_focus(focus_rows, focus_recipes, seed=seed,
-                                                 cycle=cycle, parent_cap=focus_parent_cap)
+                                                 cycle=cycle, parent_cap=focus_parent_cap,
+                                                 coverage=preferences(ledger_document) if ledger_document else None)
         labels = [[replace(row, complexity=f"focus/{assignments[group, row.recipe_index]}/{row.complexity}")
                    for row in rows if (group, row.recipe_index) in assignments]
                   for group, rows in enumerate(labels)]
@@ -136,7 +159,7 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
                 coverage=coverage, scheduled_updates=len(runs),
                 scheduled_presentations=sum(len(item["indices"]) for update in runs for item in update),
                 optimizer_updates=0, window=runs, goal_replay=replay_ref, replay_percent=replay_percent,
-                focus_request=focus_request, focus=focus_report,
+                focus_request=focus_request, focus=focus_report, previous_coverage_ledger=ledger_ref,
                 objective_inputs=dict(residual="b - A d_k", correction="d_star - d_k", parent_rhs="b",
                                       energy_operator="original constrained CSR FP64",
                                       goal_covectors="pinned operator payload", model_diagnostics="HARD certificates",
@@ -162,6 +185,8 @@ def main():
     parser.add_argument("--replay-percent", type=int, default=0)
     parser.add_argument("--focus-recipes", type=int)
     parser.add_argument("--focus-parent-cap", type=int, default=2)
+    parser.add_argument("--coverage-ledger", type=Path)
+    parser.add_argument("--coverage-ledger-sha256")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -170,7 +195,9 @@ def main():
                           batch_size=args.batch_size, accumulation=args.accumulation, previous=previous,
                           goal_replay=args.goal_replay, goal_replay_sha256=args.goal_replay_sha256,
                           replay_percent=args.replay_percent, focus_recipes=args.focus_recipes,
-                          focus_parent_cap=args.focus_parent_cap, cycle=args.cycle)
+                          focus_parent_cap=args.focus_parent_cap, cycle=args.cycle,
+                          coverage_ledger=args.coverage_ledger,
+                          coverage_ledger_sha256=args.coverage_ledger_sha256)
     bank.put(args.output, result)
     print(result["scheduled_updates"], result["scheduled_presentations"], flush=True)
 
