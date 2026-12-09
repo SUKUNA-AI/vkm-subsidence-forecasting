@@ -1,12 +1,16 @@
 """Load the pinned local diagnostic in the isolated GPU probe worktree."""
 
 from hashlib import sha256
+import os
 from pathlib import Path
 from types import ModuleType
 
 
 def run_fixed_vjp(*args, **kwargs):
-    path = Path("E:/Диплом/work/amhf_r2_20261209/R2_FIXED_GRAPH_FOUR_VJP_PROBE.py")
+    configured = os.environ.get("AMHF_R2_FIXED_VJP_PROBE")
+    if not configured:
+        raise ValueError("Set AMHF_R2_FIXED_VJP_PROBE to the pinned local diagnostic")
+    path = Path(configured).resolve()
     source = path.read_bytes()
     if sha256(source).hexdigest() != "284cbbd86ac8b6dde5bb9bace149b7b166509e2762f21bc252a983d3547a8feb":
         raise ValueError("Pinned fixed graph probe bytes differ")
