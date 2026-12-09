@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 ROUTE = "linear-layernorm-fp64head"
-SCHEMA = "amhf.r2.gradient-route/2"
+SCHEMA = "amhf.r2.gradient-route/3"
 CUBLAS_WORKSPACE = ":4096:8"
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = (
@@ -23,10 +23,13 @@ SOURCES = (
     "scripts/amhf_p12/hp_parameter_vjp.py",
     "scripts/amhf_p12/hp_parameter_vjp_probe.py",
     "scripts/amhf_p12/hp_fixed_graph_action.py",
+    "scripts/amhf_p12/deterministic_csr.py",
+    "scripts/amhf_p12/sparse_train.py",
     "src/vkm_world/representations/world0/structured_pse.py",
 )
 PRECISION_POLICY = {
     "forward_values": "native FP32 neural values, FP64 mechanics and objective",
+    "mechanical_action": "FP64 CSR rows via cuSPARSE SpMV CSR_ALG2, one call per row vector (CUDA)",
     "parameter_vjp": "FP64 contraction for eligible Linear and LayerNorm calls, cast to FP32 per call",
     "head_vjp": "FP64 odd projection, coefficient gather and mechanical decoder; FP32 cast at network output",
     "graph_reduction": "fixed FP32 binary reduction tree, at most 8 cached plans",
@@ -51,14 +54,24 @@ def route_identity(root=ROOT):
     revision = sha256(repr((SCHEMA, ROUTE, sorted(sources.items()),
                             sorted(PRECISION_POLICY.items()))).encode("utf-8")).hexdigest()
     return dict(schema=SCHEMA, route=ROUTE, route_revision=revision, sources_sha256=sources,
-                precision_policy=dict(PRECISION_POLICY))
+                precision_policy=dict(PRECISION_POLICY), mechanical_runtime=mechanical_runtime())
+
+
+def mechanical_runtime():
+    """Library identity of the CUDA mechanical action; None where CUDA is unavailable."""
+    if not torch.cuda.is_available():
+        return None
+    from scripts.amhf_p12.deterministic_csr import library_identity
+
+    return library_identity()
 
 
 def check_route_identity(recorded, *, root=ROOT, role="receipt"):
     """Reject a receipt or contract pin that does not name the live route."""
     live = route_identity(root)
     if not isinstance(recorded, dict) or any(recorded.get(key) != live[key]
-                                             for key in ("schema", "route", "route_revision", "sources_sha256")):
+                                             for key in ("schema", "route", "route_revision", "sources_sha256",
+                                                         "mechanical_runtime")):
         raise ValueError(f"The {role} does not bind the live R2 gradient route")
     return live
 

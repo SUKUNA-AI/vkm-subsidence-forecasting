@@ -14,6 +14,7 @@ import numpy as np
 from scipy import sparse
 import torch
 
+from scripts.amhf_p12.deterministic_csr import csr_rows
 from scripts.amhf_p12.hp_preparation_cache import HPPreparationCache
 
 
@@ -43,15 +44,17 @@ def _csr_tensor(matrix, device):
 
 
 class _LinearCSR(torch.autograd.Function):
+    """FP64 CSR row action; CUDA uses the deterministic per-row cuSPARSE SpMV route."""
+
     @staticmethod
     def forward(ctx, rows, operator, adjoint):
         ctx.save_for_backward(adjoint)
-        return torch.sparse.mm(operator, rows.T.contiguous()).T
+        return csr_rows(operator, rows)
 
     @staticmethod
     def backward(ctx, residual):
         adjoint, = ctx.saved_tensors
-        return torch.sparse.mm(adjoint, residual.T.contiguous()).T, None, None
+        return csr_rows(adjoint, residual), None, None
 
 
 class CSRAction:
