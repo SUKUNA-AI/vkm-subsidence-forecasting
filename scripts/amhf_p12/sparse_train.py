@@ -403,6 +403,7 @@ class _InputSlot:
     device: torch.Tensor | None = None
     copied: torch.cuda.Event | None = None
     consumed: torch.cuda.Event | None = None
+    h2d_error: BaseException | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -448,10 +449,16 @@ class NativeBatchPipeline:
         if get_ident() != self.owner:
             raise RuntimeError("The native batch pipeline has a single controller thread")
 
+    def _check_h2d(self):
+        for slot in self.slots:
+            if slot.h2d_error is not None:
+                raise RuntimeError("The native copy stream has a quarantined input slot") from slot.h2d_error
+
     def submit(self, batch, indices, *, epoch=None):
         self._check_owner()
         if self.closed:
             raise RuntimeError("The native batch pipeline has closed")
+        self._check_h2d()
         slot = next((item for item in self.slots if item.ticket is None), None)
         if slot is None:
             raise RuntimeError("Both input slots are leased")
@@ -469,6 +476,7 @@ class NativeBatchPipeline:
         return ticket
 
     def _preload(self, slot, batch, selected, epoch):
+        self._check_h2d()  # A lookahead may have been queued before a worker faulted.
         with torch.profiler.record_function("AMHF.host_curriculum"):
             arrays = batch.prepare_host(selected, epoch=epoch)
         if not arrays or any(row.dtype != np.float64 or row.shape != arrays[0].shape for row in arrays):
@@ -496,21 +504,35 @@ class NativeBatchPipeline:
         host = slot.pinned[:count].view(shape)
         for destination, source in zip(host, arrays, strict=True):
             destination.copy_(torch.from_numpy(source))
-        with torch.profiler.record_function("AMHF.prefetched_H2D"), torch.cuda.stream(self.stream):
-            if slot.consumed is not None:
-                self.stream.wait_event(slot.consumed)
-            on_device = slot.device[:count].view(shape)
-            on_device.copy_(host, non_blocking=True)
-            slot.copied = torch.cuda.Event()
-            slot.copied.record(self.stream)
+        try:
+            with torch.profiler.record_function("AMHF.prefetched_H2D"), torch.cuda.stream(self.stream):
+                if slot.consumed is not None:
+                    self.stream.wait_event(slot.consumed)
+                on_device = slot.device[:count].view(shape)
+                on_device.copy_(host, non_blocking=True)
+                copied = torch.cuda.Event()
+                copied.record(self.stream)
+        except BaseException as error:
+            # DMA may already own the pinned bytes even if no event was
+            # recorded. Drain only the copy stream, or retain both buffers.
+            try:
+                self.stream.synchronize()
+            except BaseException as drain_error:
+                slot.h2d_error = error
+                error.add_note(f"Native copy stream could not be drained: {drain_error}")
+            else:
+                slot.copied = None
+            raise
+        slot.copied = copied
         self.transferred_bytes += count * 8
         return tuple(on_device.unbind(0))
 
     def _release(self, ticket):
         slot = ticket.slot
-        self.pending.remove(ticket)
-        slot.future = None
-        slot.ticket = None
+        if slot.h2d_error is None:
+            self.pending.remove(ticket)
+            slot.future = None
+            slot.ticket = None
 
     def discard(self, ticket):
         """Cancel queued lookahead or drain its worker before returning the slot."""
@@ -550,21 +572,27 @@ class NativeBatchPipeline:
 
     def close(self):
         self._check_owner()
-        if self.closed:
+        if self.closed and not self.slots:
             return
         if any(slot.active for slot in self.slots):
             raise RuntimeError("Exit the active input lease before closing the pipeline")
         self.closed = True
         self.pool.shutdown(wait=True, cancel_futures=True)
         if self.stream is not None:
-            self.stream.synchronize()
-            for slot in self.slots:
-                if slot.consumer is not None:
-                    slot.consumer.synchronize()
-                elif slot.consumed is not None:
-                    slot.consumed.synchronize()
+            try:
+                self.stream.synchronize()
+                for slot in self.slots:
+                    if slot.consumer is not None:
+                        slot.consumer.synchronize()
+                    elif slot.consumed is not None:
+                        slot.consumed.synchronize()
+            except BaseException:
+                for slot in self.slots:
+                    if slot.h2d_error is not None:
+                        raise slot.h2d_error
+                raise
         for slot in self.slots:
-            slot.future = slot.ticket = slot.consumer = None
+            slot.future = slot.ticket = slot.consumer = slot.h2d_error = None
             slot.pinned = slot.device = slot.copied = slot.consumed = None
         self.pending.clear()
         self.slots.clear()
