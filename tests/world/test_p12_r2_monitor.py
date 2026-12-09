@@ -6,7 +6,7 @@ import torch
 
 from scripts.amhf_p12.hp_r2_monitor import (
     METRIC_KEYS, MonitorDocument, _stage_order, bind_monitor, eligible_fit_indices, evaluate_monitor,
-    load_monitor, score_monitor,
+    load_monitor, monitor_anchor_mismatches, score_monitor,
 )
 
 
@@ -107,6 +107,11 @@ def test_monitor_uses_fp64_native_metrics_preserves_mode_and_scores_from_cold_in
     assert improved["score"] == pytest.approx((0.5 + 1 + 1) / 3)
     current = evaluate_monitor(bound, model)
     current["rows"][0]["base_residual"] = 0.5
+    mismatches = monitor_anchor_mismatches(current, initial)
+    assert len(mismatches) == 1 and not mismatches[0]["identity_differences"]
+    anchor = mismatches[0]["anchor_differences"]["base_residual"]
+    assert anchor["initial"] == 1. and anchor["repeat"] == 0.5
+    assert anchor["absolute"] == anchor["relative"] == 0.5
     with pytest.raises(ValueError, match="FP64 anchors"):
         score_monitor(current, initial)
     batch.dtype = torch.float32

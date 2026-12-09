@@ -283,6 +283,32 @@ def evaluate_monitor(bound, model, *, batch_size=2):
                 rows=rows, **_summaries(rows))
 
 
+def monitor_anchor_mismatches(snapshot, initial):
+    """Return exact cold-anchor mismatches for a failed repeat receipt."""
+    mismatches = []
+    for position, (current, anchor) in enumerate(zip(snapshot["rows"], initial["rows"], strict=True)):
+        identity = {
+            key: {"initial": anchor[key], "repeat": current[key]}
+            for key in (*RECIPE_KEYS, "operator_id", "recipe_index")
+            if current[key] != anchor[key]
+        }
+        anchors = {}
+        for key in ("base_residual", "base_energy"):
+            absolute = abs(current[key] - anchor[key])
+            scale = max(abs(current[key]), abs(anchor[key]))
+            if not math.isclose(current[key], anchor[key], rel_tol=ANCHOR_TOLERANCE, abs_tol=0.):
+                anchors[key] = dict(initial=anchor[key], repeat=current[key], absolute=absolute,
+                                    relative=absolute / scale if scale else None,
+                                    relative_tolerance=ANCHOR_TOLERANCE)
+        if identity or anchors:
+            mismatches.append(dict(selection_position=position,
+                                   operator_id=current.get("operator_id"),
+                                   recipe_index=current.get("recipe_index"),
+                                   recipe_id=current.get("recipe_id"),
+                                   identity_differences=identity, anchor_differences=anchors))
+    return mismatches
+
+
 def score_monitor(snapshot, initial, *, best_score=None):
     """Score only the fixed TRAIN monitor against its cold initial normalization."""
     identity = ("policy", "bank_sha256", "monitor_sha256", "plan_sha256", "task_count", "batch_size")

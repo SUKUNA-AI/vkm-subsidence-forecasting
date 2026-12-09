@@ -996,21 +996,29 @@ def train(args, plan, model, device):
         return
     if monitor_repeat:
         from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
-        from scripts.amhf_p12.hp_r2_monitor import ANCHOR_TOLERANCE, METRIC_KEYS, evaluate_monitor, score_monitor
+        from scripts.amhf_p12.hp_r2_monitor import (
+            ANCHOR_TOLERANCE, METRIC_KEYS, evaluate_monitor, monitor_anchor_mismatches, score_monitor,
+        )
 
         runs = []
-        with fixed_graph_evaluation():
+        with fixed_graph_evaluation() as action:
+            if action.maximum_plans != 8:
+                raise ValueError("R2 monitor repetition requires the bounded eight-plan graph cache")
             for _ in range(2):
                 if stop_requested():
                     break
                 start = monotonic()
                 snapshot = evaluate_monitor(monitor, model, batch_size=args.batch_size)
                 runs.append(dict(snapshot=snapshot, seconds=monotonic() - start))
-        deltas = {}
+            cached_plans = action.summary()
+        deltas, anchor_mismatches = {}, []
         stable = len(runs) == 2
         if stable:
             left, right = (run["snapshot"] for run in runs)
-            score_monitor(right, left)
+            anchor_mismatches = monitor_anchor_mismatches(right, left)
+            stable = not anchor_mismatches
+            if stable:
+                score_monitor(right, left)
             pairs = list(zip(left["rows"], right["rows"], strict=True))
             for key in METRIC_KEYS:
                 if key == "resolved_gain":
@@ -1022,7 +1030,9 @@ def train(args, plan, model, device):
                                   for a, b in pairs)
         out.mkdir(parents=True, exist_ok=False)
         put(out / "MONITOR_REPEAT.json", dict(status="R2_MONITOR_REPEAT_PASS" if stable else "R2_MONITOR_REPEAT_OPEN",
-            optimizer_updates=0, maximum_deltas=deltas, runs=runs, initialization_sha256=initial_sha,
+            optimizer_updates=0, maximum_deltas=deltas, anchor_mismatch_count=len(anchor_mismatches),
+            anchor_mismatches=anchor_mismatches, fixed_graph_cache_limit=8,
+            fixed_graph_cache_final=cached_plans, runs=runs, initialization_sha256=initial_sha,
             prepared_training_plan_sha256=hp_plan.prepared_sha256,
             numerical_monitor_sha256=r2["numerical_monitor"]["sha256"], r2_contract_sha256=r2_sha, device=str(device)))
         return
