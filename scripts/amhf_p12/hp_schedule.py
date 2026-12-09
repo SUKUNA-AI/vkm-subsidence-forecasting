@@ -135,7 +135,7 @@ class WarmupPlateau:
 
 
 
-COLD_REVISION = "hp-coverage-gated-adaptive-plateau-v1"
+COLD_REVISION = "hp-coverage-gated-adaptive-plateau-v2"
 
 
 @dataclass(frozen=True)
@@ -172,14 +172,15 @@ class CoveragePlateauConfig:
     min_presentations: int = 4096
     min_unique_parents: int = 1000
     min_operator_links: int = 24
+    evaluation_interval: int = 2048
 
     def __post_init__(self):
         counts = (self.warmup_updates, self.patience_checks, self.cooldown_checks,
                   self.max_reductions, self.exhausted_stop_checks, self.min_presentations,
-                  self.min_unique_parents, self.min_operator_links)
+                  self.min_unique_parents, self.min_operator_links, self.evaluation_interval)
         if (any(type(count) is not int or count < 0 for count in counts)
                 or self.warmup_updates == 1
-                or min(self.patience_checks, self.exhausted_stop_checks) < 1):
+                or min(self.patience_checks, self.exhausted_stop_checks, self.evaluation_interval) < 1):
             raise ValueError("Invalid cold schedule counts")
         values = (self.start_lr, self.peak_lr, self.floor_lr, self.significant_fraction, self.reduce_factor)
         if (any(type(value) not in (int, float) or not isfinite(value) for value in values)
@@ -191,23 +192,34 @@ class CoveragePlateauConfig:
 class CoverageGatedAdaptivePlateau:
     """Cold schedule for a fixed monitor. Lower finite nonnegative scores are better."""
 
-    _COUNTERS = ("updates", "last_observed_update", "plateau_bad_checks",
-                 "cooldown", "reductions", "exhausted_bad_checks")
+    _COUNTERS = ("updates", "last_observed_update", "last_cadence_index", "skipped_cadence_checks",
+                 "invalid_checks", "plateau_bad_checks", "cooldown", "reductions", "exhausted_bad_checks")
     _STATE = (*_COUNTERS, "run_best", "run_best_update", "significant_reference",
-              "significant_update", "stop_reason")
+              "significant_update", "last_scheduled_admissible", "terminal_admissible",
+              "fatal_update", "stop_reason")
 
-    def __init__(self, optimizer, config=None):
+    def __init__(self, optimizer, config=None, *, group_lr_scales=None):
         self.optimizer = optimizer
         self.config = CoveragePlateauConfig() if config is None else config
         self.base_lrs = tuple(float(group["lr"]) for group in optimizer.param_groups)
-        if not self.base_lrs or any(not isfinite(lr) or lr <= 0. for lr in self.base_lrs):
-            raise ValueError("Cold optimizer groups must be constructed at the peak base rate")
-        self.scales = tuple(lr / self.config.peak_lr for lr in self.base_lrs)
-        if any(not isfinite(scale) or scale * self.config.floor_lr <= 0. for scale in self.scales):
-            raise ValueError("Cold optimizer group scales exceed finite LR resolution")
+        declared = (1.,) * len(self.base_lrs) if group_lr_scales is None else tuple(group_lr_scales)
+        if (not self.base_lrs or len(declared) != len(self.base_lrs)
+                or any(type(scale) not in (int, float) or not isfinite(scale)
+                       or scale * self.config.floor_lr <= 0. for scale in declared)):
+            raise ValueError("Cold optimizer group scales must be declared, positive and finite")
+        self.scales = tuple(float(scale) for scale in declared)
+        expected = tuple(self.config.peak_lr * scale for scale in self.scales)
+        if any(not isfinite(lr) for lr in expected) or self.base_lrs != expected:
+            raise ValueError("Cold optimizer group rates must match the configured peak and declared scales")
         self.updates = 0
         self.last_observed_update = -1
+        self.last_cadence_index = 0
+        self.skipped_cadence_checks = 0
+        self.invalid_checks = 0
+        self.last_scheduled_admissible = None
         self.last_coverage = None
+        self.terminal_coverage = None
+        self.terminal_admissible = None
         self.run_best = None
         self.run_best_update = None
         self.significant_reference = None
@@ -216,6 +228,7 @@ class CoverageGatedAdaptivePlateau:
         self.cooldown = 0
         self.reductions = 0
         self.exhausted_bad_checks = 0
+        self.fatal_update = None
         self.stop_reason = None
         self._apply()
 
@@ -248,27 +261,41 @@ class CoverageGatedAdaptivePlateau:
                 and coverage.unique_parents >= cfg.min_unique_parents
                 and coverage.operator_links >= cfg.min_operator_links)
 
+    def _ensure_running(self):
+        if self.stop_reason is not None or self.terminal_coverage is not None:
+            raise RuntimeError("The scheduled cold run reached its stop criterion")
+
     def step(self):
         """Advance only after a successful optimizer update."""
-        if self.stop_reason is not None:
-            raise RuntimeError("The scheduled cold run reached its stop criterion")
+        self._ensure_running()
         self.updates += 1
         self._apply()
 
-    def _decision(self, gate=False, best=False, significant=False, reduced=False):
+    def _decision(self, gate=False, best=False, significant=False, reduced=False,
+                  *, kind="scheduled", skipped=0):
         return dict(coverage_gate_open=gate, run_best_updated=best, significant_improvement=significant,
                     reduced_lr=reduced, base_lr=self._base_lr(self.updates, self.reductions),
-                    stop_reason=self.stop_reason)
+                    stop_reason=self.stop_reason, kind=kind, cadence_index=self.last_cadence_index,
+                    skipped_cadence_checks=skipped)
 
-    def observe(self, score=None, coverage=None, admissible=False, fatal=False):
-        """Admit one monitor check at a committed boundary, or stop on a fatal error."""
-        if self.stop_reason is not None:
-            raise RuntimeError("The scheduled cold run reached its stop criterion")
+    def _fatal(self):
+        self.fatal_update = self.updates
+        self.stop_reason = "FATAL_NUMERICAL"
+        return self._decision(kind="fatal")
+
+    def _update_best(self, score, admissible):
+        improved = admissible and (self.run_best is None or score < self.run_best)
+        if improved:
+            self.run_best, self.run_best_update = score, self.updates
+        return improved
+
+    def observe(self, score=None, coverage=None, admissible=False, fatal=False, *, is_terminal=False):
+        """Record one crossed presentation cadence, a terminal readback, or a fatal condition."""
+        self._ensure_running()
         if type(fatal) is not bool:
             raise ValueError("A fatal monitor signal must be a boolean")
         if fatal:
-            self.stop_reason = "FATAL_NUMERICAL"
-            return self._decision()
+            return self._fatal()
         if score is not None:
             if type(score) not in (float, int):
                 raise ValueError("A monitor score must be a real scalar")
@@ -277,11 +304,10 @@ class CoverageGatedAdaptivePlateau:
             except OverflowError:
                 score = float("inf")
             if not isfinite(score):
-                self.stop_reason = "FATAL_NUMERICAL"
-                return self._decision()
+                return self._fatal()
             if score < 0.:
                 raise ValueError("A monitor score must be nonnegative")
-        if type(admissible) is not bool or admissible and score is None:
+        if type(admissible) is not bool or type(is_terminal) is not bool or admissible and score is None:
             raise ValueError("An admissible monitor check needs a finite score")
         if (not isinstance(coverage, CommittedCoverage) or coverage.optimizer_updates != self.updates
                 or self.updates <= self.last_observed_update):
@@ -291,31 +317,46 @@ class CoverageGatedAdaptivePlateau:
         ):
             raise ValueError("Committed monitor coverage cannot decrease")
 
+        cadence_index = coverage.presentations // self.config.evaluation_interval
+        if is_terminal:
+            if cadence_index != self.last_cadence_index:
+                raise ValueError("A crossed cadence must use a scheduled monitor check")
+            self.terminal_coverage = coverage
+            self.terminal_admissible = admissible
+            return self._decision(best=self._update_best(score, admissible), kind="terminal")
+        if cadence_index <= self.last_cadence_index:
+            raise ValueError("No new committed presentation cadence was crossed")
+
+        skipped = cadence_index - self.last_cadence_index - 1
+        self.last_cadence_index = cadence_index
+        self.skipped_cadence_checks += skipped
         self.last_observed_update = self.updates
         self.last_coverage = coverage
-        best = admissible and (self.run_best is None or score < self.run_best)
-        if best:
-            self.run_best, self.run_best_update = score, self.updates
-        if not self._gate(coverage):
-            return self._decision(best=best)
+        self.last_scheduled_admissible = admissible
+        gate = self._gate(coverage)
+        if not admissible:
+            self.invalid_checks += 1
+            return self._decision(gate=gate, kind="inadmissible", skipped=skipped)
+        best = self._update_best(score, admissible)
+        if not gate:
+            return self._decision(best=best, skipped=skipped)
 
         in_cooldown = self.cooldown > 0
         if in_cooldown:
             self.cooldown -= 1
-        if admissible and self.significant_reference is None:
+        if self.significant_reference is None:
             self.significant_reference, self.significant_update = self.run_best, self.run_best_update
-            self.plateau_bad_checks = self.exhausted_bad_checks = 0
-            return self._decision(gate=True, best=best)
-        if (admissible and score < self.significant_reference
+            return self._decision(gate=True, best=best, skipped=skipped)
+        if (score < self.significant_reference
                 and score <= self.significant_reference * (1. - self.config.significant_fraction)):
             self.significant_reference, self.significant_update = score, self.updates
             self.plateau_bad_checks = self.exhausted_bad_checks = 0
-            return self._decision(gate=True, best=best, significant=True)
+            return self._decision(gate=True, best=best, significant=True, skipped=skipped)
         if not self._can_reduce(self.reductions):
             self.exhausted_bad_checks += 1
             if self.exhausted_bad_checks == self.config.exhausted_stop_checks:
                 self.stop_reason = "NO_SIGNIFICANT_PROGRESS"
-            return self._decision(gate=True, best=best)
+            return self._decision(gate=True, best=best, skipped=skipped)
         if not in_cooldown:
             self.plateau_bad_checks += 1
             if self.plateau_bad_checks == self.config.patience_checks:
@@ -323,64 +364,89 @@ class CoverageGatedAdaptivePlateau:
                 self.plateau_bad_checks = 0
                 self.cooldown = self.config.cooldown_checks
                 self._apply()
-                return self._decision(gate=True, best=best, reduced=True)
-        return self._decision(gate=True, best=best)
+                return self._decision(gate=True, best=best, reduced=True, skipped=skipped)
+        return self._decision(gate=True, best=best, skipped=skipped)
 
     def state_dict(self):
         return dict(revision=COLD_REVISION, config=asdict(self.config), base_lrs=list(self.base_lrs),
+                    group_lr_scales=list(self.scales),
                     last_coverage=None if self.last_coverage is None else asdict(self.last_coverage),
+                    terminal_coverage=None if self.terminal_coverage is None else asdict(self.terminal_coverage),
                     **{field: getattr(self, field) for field in self._STATE})
 
-    def _checked_coverage(self, state):
-        payload = state["last_coverage"]
-        if payload is None and state["last_observed_update"] == -1:
+    @staticmethod
+    def _unpack_coverage(payload):
+        if payload is None:
             return None
         if not isinstance(payload, dict) or payload.keys() != CommittedCoverage.__dataclass_fields__.keys():
             raise ValueError("Checkpoint coverage is not an exact committed prefix")
-        coverage = CommittedCoverage(**payload)
-        if coverage.optimizer_updates != state["last_observed_update"]:
-            raise ValueError("Checkpoint coverage differs from its monitor boundary")
-        return coverage
+        return CommittedCoverage(**payload)
 
     def load_state_dict(self, state):
-        fields = {*self._STATE, "revision", "config", "base_lrs", "last_coverage"}
+        fields = {*self._STATE, "revision", "config", "base_lrs", "group_lr_scales",
+                  "last_coverage", "terminal_coverage"}
         expected_config = asdict(self.config)
         if (not isinstance(state, dict) or state.keys() != fields or state["revision"] != COLD_REVISION
                 or state["config"] != expected_config
                 or any(type(state["config"][key]) is not type(value) for key, value in expected_config.items())
-                or state["base_lrs"] != list(self.base_lrs)
-                or any(type(value) is not float for value in state["base_lrs"])):
+                or state["base_lrs"] != list(self.base_lrs) or state["group_lr_scales"] != list(self.scales)
+                or any(type(value) is not float for value in (*state["base_lrs"], *state["group_lr_scales"]))):
             raise ValueError("Checkpoint cold schedule identity differs from the requested schedule")
         config = self.config
         if (any(type(state[key]) is not int for key in self._COUNTERS)
                 or not -1 <= state["last_observed_update"] <= state["updates"] or state["updates"] < 0
+                or not 0 <= state["invalid_checks"] <= state["last_cadence_index"] - state["skipped_cadence_checks"]
+                or not 0 <= state["skipped_cadence_checks"] <= max(0, state["last_cadence_index"] - 1)
                 or not 0 <= state["reductions"] <= config.max_reductions
                 or not 0 <= state["cooldown"] <= config.cooldown_checks
                 or not 0 <= state["plateau_bad_checks"] < config.patience_checks
                 or not 0 <= state["exhausted_bad_checks"] <= config.exhausted_stop_checks):
             raise ValueError("Invalid cold schedule counters")
-        coverage = self._checked_coverage(state)
-        for key, update_key in (("run_best", "run_best_update"), ("significant_reference", "significant_update")):
+        coverage = self._unpack_coverage(state["last_coverage"])
+        terminal = self._unpack_coverage(state["terminal_coverage"])
+        cadence = state["last_cadence_index"]
+        if (coverage is None and (cadence != 0 or state["last_observed_update"] != -1
+                                 or state["last_scheduled_admissible"] is not None)
+                or coverage is not None and (cadence < 1 or coverage.optimizer_updates != state["last_observed_update"]
+                                             or coverage.presentations // config.evaluation_interval != cadence
+                                             or type(state["last_scheduled_admissible"]) is not bool
+                                             or not state["last_scheduled_admissible"] and not state["invalid_checks"])
+                or terminal is None and state["terminal_admissible"] is not None
+                or terminal is not None and (terminal.optimizer_updates != state["updates"]
+                                             or terminal.optimizer_updates <= state["last_observed_update"]
+                                             or terminal.presentations // config.evaluation_interval != cadence
+                                             or type(state["terminal_admissible"]) is not bool
+                                             or coverage is not None and any(
+                                                 getattr(terminal, k) < value for k, value in asdict(coverage).items()))):
+            raise ValueError("Checkpoint coverage differs from its monitor boundary")
+        monitor_end = state["updates"] if terminal is not None and state["terminal_admissible"] else state["last_observed_update"]
+        for key, update_key, upper in (("run_best", "run_best_update", monitor_end),
+                                      ("significant_reference", "significant_update", state["last_observed_update"])):
             value, update = state[key], state[update_key]
             if ((value is None) != (update is None)
                     or value is not None and (type(value) is not float or not isfinite(value) or value < 0.
-                                             or type(update) is not int or not 0 <= update <= state["last_observed_update"])):
+                                             or type(update) is not int or not 0 <= update <= upper)):
                 raise ValueError("Invalid cold monitor score history")
         can_reduce = self._can_reduce(state["reductions"])
         gated = coverage is not None and self._gate(coverage)
         exhausted = state["exhausted_bad_checks"] == config.exhausted_stop_checks
         stop = state["stop_reason"]
+        fatal_update = state["fatal_update"]
         if (state["significant_reference"] is not None
                 and (state["run_best"] is None or state["run_best"] > state["significant_reference"]
                      or state["significant_update"] > state["run_best_update"])
-                or not gated and (state["significant_reference"] is not None or state["reductions"]
-                                  or state["plateau_bad_checks"] or state["cooldown"] or state["exhausted_bad_checks"])
+                or state["significant_reference"] is None and (state["reductions"] or state["plateau_bad_checks"]
+                                                               or state["cooldown"] or state["exhausted_bad_checks"])
+                or not gated and state["significant_reference"] is not None
                 or state["cooldown"] and not state["reductions"]
                 or can_reduce and state["exhausted_bad_checks"]
                 or not can_reduce and state["plateau_bad_checks"]
                 or stop not in (None, "FATAL_NUMERICAL", "NO_SIGNIFICANT_PROGRESS")
                 or (stop == "NO_SIGNIFICANT_PROGRESS") != exhausted
-                or exhausted and state["last_observed_update"] != state["updates"]):
+                or exhausted and state["last_observed_update"] != state["updates"]
+                or stop == "FATAL_NUMERICAL" and (type(fatal_update) is not int or fatal_update != state["updates"])
+                or stop != "FATAL_NUMERICAL" and fatal_update is not None
+                or terminal is not None and stop is not None):
             raise ValueError("Checkpoint cold schedule has inconsistent monitor decisions")
         expected_lrs = self._learning_rates(state["updates"], state["reductions"])
         if tuple(self.get_last_lr()) != expected_lrs:
@@ -388,3 +454,4 @@ class CoverageGatedAdaptivePlateau:
         for key in self._STATE:
             setattr(self, key, state[key])
         self.last_coverage = coverage
+        self.terminal_coverage = terminal

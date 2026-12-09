@@ -22,12 +22,12 @@ def create_schedule(config=None):
         {"params": parameters[:1], "lr": config.peak_lr},
         {"params": parameters[1:], "lr": config.peak_lr / 4},
     ])
-    return parameters, optimizer, CoverageGatedAdaptivePlateau(optimizer, config)
+    return parameters, optimizer, CoverageGatedAdaptivePlateau(optimizer, config, group_lr_scales=(1., .25))
 
 
 def monitor(schedule, score, *, admissible=True):
     schedule.step()
-    coverage = CommittedCoverage(schedule.updates, 4096 + schedule.updates, 1000, 24)
+    coverage = CommittedCoverage(schedule.updates, 4096 + schedule.config.evaluation_interval * schedule.updates, 1000, 24)
     return schedule.observe(score, coverage, admissible)
 
 
@@ -45,24 +45,26 @@ def test_cold_warmup_uses_actual_successful_updates_and_preserves_group_multipli
 
 
 def test_gate_requires_warmup_and_all_three_coverage_dimensions():
-    cfg = CoveragePlateauConfig(warmup_updates=2)
+    cfg = CoveragePlateauConfig(warmup_updates=2, evaluation_interval=1024)
     _, _, schedule = create_schedule(cfg)
     # A finite admissible early checkpoint can still contribute to run_best.
-    assert schedule.observe(.9, CommittedCoverage(0, 0, 0, 0), True)["run_best_updated"]
+    schedule.step()
+    early = schedule.observe(.9, CommittedCoverage(1, 1024, 700, 20), True)
+    assert early["run_best_updated"] and not early["coverage_gate_open"]
     for row in (
-        CommittedCoverage(1, 2000, 700, 20),
-        CommittedCoverage(2, 4095, 999, 23),
-        CommittedCoverage(3, 4096, 999, 23),
-        CommittedCoverage(4, 4096, 1000, 23),
+        CommittedCoverage(2, 2048, 999, 23),
+        CommittedCoverage(3, 3072, 999, 23),
+        CommittedCoverage(4, 4096, 999, 23),
+        CommittedCoverage(5, 5120, 1000, 23),
     ):
         schedule.step()
         assert not schedule.observe(1., row, True)["coverage_gate_open"]
         assert schedule.plateau_bad_checks == schedule.reductions == 0
     schedule.step()
-    decision = schedule.observe(1., CommittedCoverage(5, 4096, 1000, 24), True)
+    decision = schedule.observe(1., CommittedCoverage(6, 6144, 1000, 24), True)
     assert decision["coverage_gate_open"] and not decision["significant_improvement"]
     assert schedule.run_best == schedule.significant_reference == .9
-    assert schedule.significant_update == 0 and schedule.plateau_bad_checks == 0
+    assert schedule.significant_update == 1 and schedule.plateau_bad_checks == 0
 
 
 def test_significant_reference_stays_separate_from_small_run_best_improvements():
@@ -215,11 +217,89 @@ def test_resume_terminal_plateau_preserves_stop_and_rejects_repeated_decision():
         restored.observe(fatal=True)
 
 
-def test_nonadmissible_cold_monitor_cannot_block_plateau_indefinitely():
+def test_nonadmissible_cadence_checks_record_an_event_without_using_patience_or_cooldown():
     cfg = CoveragePlateauConfig(warmup_updates=0, patience_checks=1, max_reductions=1,
                                 exhausted_stop_checks=2)
     _, _, schedule = create_schedule(cfg)
-    assert monitor(schedule, None, admissible=False)["reduced_lr"]
-    assert schedule.run_best is None and schedule.significant_reference is None
-    assert monitor(schedule, None, admissible=False)["stop_reason"] is None
-    assert monitor(schedule, None, admissible=False)["stop_reason"] == "NO_SIGNIFICANT_PROGRESS"
+    for _ in range(4):
+        event = monitor(schedule, None, admissible=False)
+        assert event["kind"] == "inadmissible" and not event["reduced_lr"]
+    assert schedule.invalid_checks == 4 and schedule.run_best is None and schedule.significant_reference is None
+    monitor(schedule, .9)
+    assert monitor(schedule, .9)["reduced_lr"]
+    suspended = schedule.get_last_lr()
+    for _ in range(4):
+        assert monitor(schedule, None, admissible=False)["stop_reason"] is None
+    assert schedule.cooldown == 2 and schedule.exhausted_bad_checks == 0
+    assert schedule.get_last_lr() == suspended and schedule.invalid_checks == 8
+    assert monitor(schedule, .9)["stop_reason"] is None
+    assert monitor(schedule, .9)["stop_reason"] == "NO_SIGNIFICANT_PROGRESS"
+
+
+def test_cadence_pins_index_and_skip_count_across_checkpoint():
+    cfg = CoveragePlateauConfig(warmup_updates=0)
+    _, optimizer, schedule = create_schedule(cfg)
+    schedule.step()
+    before = schedule.state_dict()
+    with pytest.raises(ValueError, match="cadence"):
+        schedule.observe(1., CommittedCoverage(1, 2047, 1000, 24), True)
+    assert schedule.state_dict() == before
+    due = schedule.observe(1., CommittedCoverage(1, 2056, 1000, 24), True)
+    assert due["cadence_index"] == 1 and due["skipped_cadence_checks"] == 0
+    schedule.step()
+    with pytest.raises(ValueError, match="cadence"):
+        schedule.observe(1., CommittedCoverage(2, 4095, 1000, 24), True)
+    jump = schedule.observe(1., CommittedCoverage(2, 8194, 1000, 24), True)
+    assert jump["cadence_index"] == 4 and jump["skipped_cadence_checks"] == 2
+    _, restored_optimizer, restored = create_schedule(cfg)
+    restored_optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+    restored.load_state_dict(json.loads(json.dumps(schedule.state_dict())))
+    assert restored.state_dict() == schedule.state_dict()
+    restored.step()
+    with pytest.raises(ValueError, match="cadence"):
+        restored.observe(1., CommittedCoverage(3, 8195, 1000, 24), True)
+    assert restored.last_cadence_index == 4 and restored.skipped_cadence_checks == 2
+
+
+def test_terminal_monitor_is_run_best_only_and_cannot_replace_due_cadence():
+    cfg = CoveragePlateauConfig(warmup_updates=0)
+    _, optimizer, schedule = create_schedule(cfg)
+    monitor(schedule, 1.)
+    schedule.step()
+    with pytest.raises(ValueError, match="scheduled"):
+        schedule.observe(.85, CommittedCoverage(2, 8192, 1000, 24), True, is_terminal=True)
+    before = schedule.state_dict()
+    accepted = schedule.observe(.85, CommittedCoverage(2, 6400, 1000, 24), True, is_terminal=True)
+    assert accepted["kind"] == "terminal" and accepted["run_best_updated"] and not accepted["coverage_gate_open"]
+    assert schedule.run_best == .85 and schedule.significant_reference == 1.
+    for field in ("last_observed_update", "last_cadence_index", "cooldown", "reductions", "exhausted_bad_checks"):
+        assert schedule.state_dict()[field] == before[field]
+    _, restored_optimizer, restored = create_schedule(cfg)
+    restored_optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+    restored.load_state_dict(json.loads(json.dumps(schedule.state_dict())))
+    assert restored.state_dict() == schedule.state_dict()
+    with pytest.raises(RuntimeError, match="stop"):
+        restored.step()
+
+
+def test_declared_tuned_adamw_scales_bind_peak_without_forcing_maximum_group_to_one():
+    from scripts.amhf_p12.optimizer import ADAMW_PROFILES, build_optimizer
+
+    config = CoveragePlateauConfig()
+    model = torch.nn.Module()
+    model.residual_encoder = torch.nn.Linear(2, 2)
+    model.network = torch.nn.Linear(2, 2)
+    optimizer, manifest = build_optimizer(model, route="adamw-tuned", lr=config.peak_lr)
+    scales = tuple(ADAMW_PROFILES[row["role"]][0] for row in manifest["groups"])
+    assert 1.15 in scales and 1. in scales
+    with pytest.raises(ValueError, match="configured peak"):
+        CoverageGatedAdaptivePlateau(optimizer, config)
+    accepted = CoverageGatedAdaptivePlateau(optimizer, config, group_lr_scales=scales)
+    assert accepted.get_last_lr() == [config.start_lr * scale for scale in scales]
+    for _ in range(config.warmup_updates):
+        accepted.step()
+    assert accepted.get_last_lr() == [config.peak_lr * scale for scale in scales]
+
+    wrong, _ = build_optimizer(model, route="adamw-tuned", lr=1e-3)
+    with pytest.raises(ValueError, match="configured peak"):
+        CoverageGatedAdaptivePlateau(wrong, config, group_lr_scales=scales)
