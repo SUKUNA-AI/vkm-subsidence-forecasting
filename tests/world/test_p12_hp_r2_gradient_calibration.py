@@ -187,3 +187,69 @@ def test_interrupted_and_nonfinite_runs_never_publish_clip_candidate(bound_calib
     assert report["evaluated_presentations"] == 2 and report["diagnostic_groups_completed"] == 0
     assert report["clip_candidate"] is None
     assert all(p.grad is None for p in fixture.model.parameters())
+
+
+def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDED_ROUTE_PASS"):
+    from contextlib import contextmanager
+    from scripts.amhf_p12 import hp_r2_full_vjp as full
+
+    hashes = {"hp_parameter_vjp": "route-hash"}
+    monkeypatch.setenv("P12_CUDA_LEASE", "ACTIVE")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+    @contextmanager
+    def candidate():
+        yield SimpleNamespace(DEFAULT_BLOCK_ROWS=8192, _route=route), hashes
+
+    @contextmanager
+    def route(model, scope, block_rows):
+        assert scope == "linear-layernorm" and block_rows == 8192
+        yield {"0": model[0]}, {"0": {"count": 128, "eligible": 128}}
+
+    @contextmanager
+    def graph():
+        yield SimpleNamespace(maximum_plans=8, summary=lambda: ("bounded-plan",))
+
+    monkeypatch.setattr(full, "_candidate_code", candidate)
+    monkeypatch.setattr(full, "fixed_graph_evaluation", graph)
+    tensor_sha = _digest_model(fixture.model)
+    proof = dict(schema="amhf.cold-r2.fixed-graph-four-vjp-probe/1", status=proof_status,
+                 route_revision=full.ROUTE_REV, route_sources_sha256=hashes,
+                 plan_sha256=PLAN_SHA, group_index_sha256="4" * 64,
+                 monitor_sha256=fixture.monitor.document.monitor_sha256,
+                 model_before_sha256=tensor_sha, model_after_sha256=tensor_sha,
+                 optimizer_updates=0, native_repeat_stable=True,
+                 passed_bounded_routes=["linear-layernorm"])
+    path = tmp_path / "four.json"
+    path.write_text(json.dumps(proof), encoding="utf-8")
+
+    def invoke():
+        return full.run_full_vjp(
+            fixture.model, fixture.batches, fixture.plan, fixture.monitor, fixture.optimizer,
+            four_proof_path=path, four_proof_sha256=sha256(path.read_bytes()).hexdigest(),
+            group_indices=INDICES, expected_plan_sha256=PLAN_SHA, group_index_sha256="4" * 64,
+            initialization_tensor_sha256=tensor_sha, term_probe_groups=tuple(range(64)),
+        )
+    return invoke
+
+
+def test_full_vjp_calibration_is_gated_and_read_only(bound_calibration, monkeypatch, tmp_path):
+    fixture = bound_calibration
+    report = _full_vjp_invocation(fixture, monkeypatch, tmp_path)()
+    assert report["status"] == "PASS_R2_GRADIENT_CALIBRATION"
+    assert report["qualification_status"] == "PASS_FULL_PARAMETER_VJP"
+    assert report["schema"] == "amhf.cold-r2.full-fp64-parameter-vjp-calibration/1"
+    assert report["diagnostic_groups_completed"] == 64
+    assert report["clip_candidate"]["sample_count"] == 64
+    assert report["fixed_graph_cache_final"] == ("bounded-plan",)
+    assert report["optimizer_updates"] == 0 and not fixture.optimizer.state
+    assert _digest_model(fixture.model) == report["model_after_sha256"]
+    assert len(fixture.calls) == 128
+
+
+def test_full_vjp_rejects_unpassed_four_proof_before_forward(bound_calibration, monkeypatch, tmp_path):
+    fixture = bound_calibration
+    invoke = _full_vjp_invocation(fixture, monkeypatch, tmp_path, proof_status="FAIL_BOUNDED_ROUTES")
+    with pytest.raises(ValueError, match="exact route and cold inputs"):
+        invoke()
+    assert not fixture.calls and not fixture.optimizer.state

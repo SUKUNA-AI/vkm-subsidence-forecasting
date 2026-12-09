@@ -780,11 +780,18 @@ def train(args, plan, model, device):
     r2_sha = getattr(args, "r2_contract_sha256", None)
     calibration_index = getattr(args, "r2_calibration_groups", None)
     calibration_index_sha = getattr(args, "r2_calibration_groups_sha256", None)
+    vjp_route = getattr(args, "r2_vjp_route", None)
+    vjp_four_proof = getattr(args, "r2_vjp_four_proof", None)
+    vjp_four_proof_sha = getattr(args, "r2_vjp_four_proof_sha256", None)
     monitor_repeat = getattr(args, "r2_monitor_repeat", False)
     runtime_benchmark = getattr(args, "r2_runtime_benchmark", False)
     if (bool(calibration_index) != bool(calibration_index_sha)
             or calibration_index and (not r2_path or not hp_data_only)):
         raise ValueError("R2 gradient calibration requires a pinned group index and data-only execution")
+    if ((vjp_route is None) != (vjp_four_proof is None)
+            or (vjp_route is None) != (vjp_four_proof_sha is None)
+            or vjp_route and (not calibration_index or runtime_benchmark)):
+        raise ValueError("Full R2 VJP calibration requires its route, four-group proof and separate calibration mode")
     if monitor_repeat and (not r2_path or not hp_data_only or calibration_index):
         raise ValueError("R2 monitor repetition is a separate data-only check")
     if runtime_benchmark and not calibration_index:
@@ -962,7 +969,12 @@ def train(args, plan, model, device):
             put(out / "RUNTIME_BENCHMARK.json", proof)
             return
 
-        from scripts.amhf_p12.hp_r2_fixed_vjp_loader import run_fixed_vjp as run_r2_gradient_calibration
+        if vjp_route:
+            from scripts.amhf_p12.hp_r2_full_vjp import run_full_vjp as run_r2_gradient_calibration
+            vjp_evidence = dict(four_proof_path=vjp_four_proof, four_proof_sha256=vjp_four_proof_sha)
+        else:
+            from scripts.amhf_p12.hp_r2_fixed_vjp_loader import run_fixed_vjp as run_r2_gradient_calibration
+            vjp_evidence = {}
         from scripts.amhf_p12.optimizer import build_cold_adamw
 
         optimizer, _ = build_cold_adamw(model, lr=1e-5, fused=False)
@@ -976,7 +988,7 @@ def train(args, plan, model, device):
             initialization_tensor_sha256=initialization["tensor_sha256"],
             group_indices=group_indices, expected_plan_sha256=hp_plan.plan_sha256,
             group_index_sha256=calibration_index_sha, term_probe_groups=tuple(range(64)),
-            should_stop=stop_requested, on_group=report_calibration_group)
+            should_stop=stop_requested, on_group=report_calibration_group, **vjp_evidence)
         proof.update(training_initialization_sha256=initial_sha,
                      prepared_training_plan_sha256=hp_plan.prepared_sha256,
                      r2_contract_sha256=r2_sha, device=str(device))
@@ -1964,6 +1976,9 @@ def cli():
     commands.choices["train"].add_argument("--r2-contract-sha256")
     commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
     commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
+    commands.choices["train"].add_argument("--r2-vjp-route", choices=("linear-layernorm",))
+    commands.choices["train"].add_argument("--r2-vjp-four-proof", type=Path)
+    commands.choices["train"].add_argument("--r2-vjp-four-proof-sha256")
     commands.choices["train"].add_argument("--r2-monitor-repeat", action="store_true")
     commands.choices["train"].add_argument("--r2-runtime-benchmark", action="store_true")
     commands.choices["train"].add_argument("--plateau-schedule", action="store_true",
