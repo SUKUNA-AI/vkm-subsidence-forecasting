@@ -39,7 +39,15 @@ def test_scarce_learned_stage_not_displaced_by_same_parent():
 
 
 class Family:
-    hp_data = object()
+    class HPData:
+        @staticmethod
+        def recipe(i):
+            from scripts.amhf_p12.hp_storage import _vector_sha
+
+            stage = None if i == 4 else dict(iterate_sha256=_vector_sha(np.zeros(2)))
+            return 0, stage, None
+
+    hp_data = HPData()
     record = dict(split="train", family="B16", operator_id="op")
     matrix = np.diag([4., 1.])
     goals = np.array([[1., 0.], [0., 1.]])
@@ -84,6 +92,16 @@ def test_scan_and_bind_only_cached_admitted_stages():
     result["selected_rows"][0]["recipe_id"] = "foreign"
     with pytest.raises(ValueError):
         bind_replay(doc, "a", [family])
+
+
+def test_materialized_iterate_must_match_certificate():
+    family = Family()
+    family.hp_data = Family.HPData()
+    original = family.hp_data.recipe
+    family.hp_data.recipe = lambda i: ((0, dict(iterate_sha256="0"*64), None)
+                                      if i == 2 else original(i))
+    with pytest.raises(ValueError, match="iterate_sha256"):
+        scan_family(family, 1)
 
 
 def test_protected_family_rejected():

@@ -128,6 +128,14 @@ def _score_distributions(rows, goal_count):
     return result
 
 
+def _verify_iterate_certificate(family, index, iterate):
+    from scripts.amhf_p12.hp_storage import _vector_sha
+
+    _, stage, _ = family.hp_data.recipe(index)
+    if stage is None or _vector_sha(iterate) != stage["iterate_sha256"]:
+        raise ValueError("Materialized iterate does not match its iterate_sha256 certificate")
+
+
 def scan_family(family, per_lane):
     if (family.hp_data is None or family.record["split"] != "train"
             or family.record["family"] in PROTECTED):
@@ -150,6 +158,7 @@ def scan_family(family, per_lane):
             counts["unmaterialized"] += 1
             counts[f"unmaterialized_{kind}"] += 1
             continue
+        _verify_iterate_certificate(family, index, iterate)
         counts["materialized"] += 1
         counts[f"materialized_{kind}"] += 1
         if identity["parent_id"] != previous_parent:
@@ -254,6 +263,7 @@ def bind_replay(document, bank_sha, families):
 
 def main():
     from scripts.amhf_p12 import native_bank as bank
+    from scripts.amhf_p12.hp_coverage import save_atomic
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bank", type=Path)
@@ -264,7 +274,7 @@ def main():
     if args.output.exists():
         raise FileExistsError(args.output)
     result = build_index(args.bank, args.bank_sha256, args.per_lane)
-    bank.put(args.output, result)
+    save_atomic(args.output, result)
     print(f"selected={result['total_selected']} sha256={bank.sha(args.output)}", flush=True)
 
 

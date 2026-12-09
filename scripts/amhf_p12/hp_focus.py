@@ -120,7 +120,8 @@ def select_focus(recipes, budget, *, seed, cycle=0, parent_cap=2, coverage=None)
         if recipe_seen > previous["max_repeats"]:
             return False
         if (previous["parent_cap"] is not None
-                and previous["parents"].get(row.parent_id, 0) >= previous["parent_cap"]):
+                and previous["parents"].get(row.parent_id, 0) + parent_counts[row.parent_id]
+                >= previous["parent_cap"]):
             return False
         return True
 

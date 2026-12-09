@@ -56,3 +56,19 @@ def test_focus_distinct_indices_and_overlap_are_counted_explicitly():
     assert report["tag_counts"]["hard"] >= report["quota_assigned"]["hard"]
     assert report["tag_counts"]["predictor"] >= report["quota_assigned"]["predictor"]
     assert len(report["operator_counts"]) == 3
+
+
+def test_cross_cycle_parent_cap_includes_current_window_selection():
+    rows = [FocusRecipe(0, i, parent, (), f"recipe-{i}")
+            for i, parent in enumerate(("p", "p", "q"))]
+    coverage = dict(recipe_ids=frozenset({"old"}), parent_counts={"p": 1},
+                    recipe_counts={"old": 1}, max_recipe_repeats=0,
+                    parent_presentation_cap=2,
+                    deficit_policy="FILL_FROM_UNSEEN_BASE_THEN_REPORT_SHORTFALL")
+
+    selected, report = select_focus(rows, 3, seed=0, parent_cap=2, coverage=coverage)
+
+    assert len(selected) == 2
+    assert report["shortfall"] == 1
+    assert sum(row.parent_id == "p" for row in rows if (row.group, row.index) in selected) == 1
+    assert sum(row.parent_id == "q" for row in rows if (row.group, row.index) in selected) == 1
