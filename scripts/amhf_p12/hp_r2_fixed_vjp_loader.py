@@ -8,7 +8,7 @@ from types import ModuleType
 def run_fixed_vjp(*args, **kwargs):
     path = Path("E:/Диплом/work/amhf_r2_20261209/R2_FIXED_GRAPH_FOUR_VJP_PROBE.py")
     source = path.read_bytes()
-    if sha256(source).hexdigest() != "b01344479bee35b87a9472e7889bb6ecad8cd58b8c6d43468c11cd2740e01728":
+    if sha256(source).hexdigest() != "284cbbd86ac8b6dde5bb9bace149b7b166509e2762f21bc252a983d3547a8feb":
         raise ValueError("Pinned fixed graph probe bytes differ")
     module = ModuleType("r2_pinned_fixed_four_vjp")
     module.__file__ = str(path)
