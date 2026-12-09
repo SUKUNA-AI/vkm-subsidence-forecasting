@@ -87,6 +87,16 @@ def _matrix_if_present(value, columns, device):
     return CSRAction(value, device)
 
 
+def _is_c1_config(config):
+    if not isinstance(config, str):
+        return False
+    from scripts.amhf_p12.hp_objective import C1_REVISION
+
+    if config != C1_REVISION:
+        raise ValueError("Unknown versioned HP objective")
+    return True
+
+
 class SparseObjective:
     """Project and measure on the original constrained system in FP64."""
 
@@ -188,8 +198,12 @@ class SparseObjective:
         errors["residual"] = torch.cat((raw_residual.log1p(), guarded_residual))
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
-    def protected_pair(self, fine, coarse, rhs, target, *, hp_config=None, parent_rhs=None, eligible=None):
+    def protected_pair(self, fine, coarse, rhs, target, *, hp_config=None, parent_rhs=None, eligible=None,
+                       goal_eligible=None):
         """Keep the original guard and reuse its FP64 actions for the requested objective."""
+        c1 = _is_c1_config(hp_config)
+        if goal_eligible is not None and not c1:
+            raise ValueError("An explicit observation mask requires the C1 objective")
         with torch.no_grad():
             fine_force, coarse_force, target_force = self.operator(torch.cat((fine, coarse, target))).chunk(3)
             images = torch.stack((fine_force, coarse_force), dim=1)
@@ -214,6 +228,10 @@ class SparseObjective:
         # Around the strict residual scale, keep the direct original-force evaluation.
         if bool(sensitive.any()):
             residual = torch.where(sensitive[:, None], self.operator(values) - paired_rhs, residual)
+        if c1:
+            objective = self._c1_objective(-residual, rhs, parent_rhs, target, error, error_force, energy_ref,
+                                            eligible=eligible, goal_eligible=goal_eligible)
+            return objective, guarded
         if hp_config is not None:
             from scripts.amhf_p12.hp_objective import hp_objective, relative_energy, relative_norm
 
@@ -236,6 +254,35 @@ class SparseObjective:
         errors = self._errors_from_forces(error, paired_rhs, paired_target, residual, error_force,
                                          energy_ref.repeat(2), training=True)
         return self._paired_weighted_loss(errors), guarded
+
+    def _c1_objective(self, residual, rhs, parent_rhs, target, errors, error_forces, energy_ref, *,
+                      eligible, goal_eligible):
+        from scripts.amhf_p12.hp_objective import c1_objective, relative_energy, relative_norm
+
+        raw_residual, guarded_residual = residual.chunk(2)
+        guarded_error = errors.chunk(2)[1]
+        guarded_error_force = error_forces.chunk(2)[1]
+        if eligible is None:
+            eligible = torch.ones_like(energy_ref, dtype=torch.bool)
+        weighted_rhs = rhs * self.root_invdiag
+        weighted_raw = relative_norm(raw_residual * self.root_invdiag, weighted_rhs, eligible=eligible)
+        weighted_guarded = relative_norm(guarded_residual * self.root_invdiag, weighted_rhs, eligible=eligible)
+        energy = relative_energy((guarded_error * guarded_error_force).sum(1), energy_ref, eligible=eligible)
+        motion = relative_norm(guarded_error, target, eligible=eligible)
+        goal = None
+        if goal_eligible is not None:
+            if (not isinstance(goal_eligible, torch.Tensor) or goal_eligible.dtype != torch.bool
+                    or goal_eligible.shape != eligible.shape or goal_eligible.device != eligible.device):
+                raise ValueError("C1 observation eligibility must be a bool vector on the batch device")
+            if bool((goal_eligible & ~eligible).any()):
+                raise ValueError("C1 observation cannot enable an excluded supervised recipe")
+            if bool(goal_eligible.any()):
+                if self.goals is None:
+                    raise ValueError("An active C1 observation mask requires qualified observation rows")
+                goal = relative_norm(self.goals(guarded_error), self.goals(target), eligible=goal_eligible)
+        return c1_objective(raw_residual, guarded_residual, rhs, parent_rhs,
+                            weighted_raw=weighted_raw, weighted_guarded=weighted_guarded, guarded_energy=energy,
+                            guarded_motion=motion, guarded_goal=goal, eligible=eligible)
 
 
 @torch.no_grad()
@@ -958,11 +1005,16 @@ class NativeSparseBatch:
         return tuple(physics.correction(mode.double()) for mode in modes)
 
     def loss(self, model, indices, *, epoch=0, host_rows=None, device_rows=None, unroll_steps=0,
-             reuse_actions=False, hp_config=None, hp_observer=None):
+             reuse_actions=False, hp_config=None, hp_observer=None, hp_goal_eligible=None):
+        c1 = _is_c1_config(hp_config)
+        if hp_goal_eligible is not None and not c1:
+            raise ValueError("An explicit observation mask requires the C1 objective")
         if hp_config is not None and (not reuse_actions or self.execution_policy != "resident-fp32-hp"):
             raise ValueError("The robust objective requires the FP32 HP sparse-action path")
         if type(unroll_steps) is not int or unroll_steps not in (0, 1, 2):
             raise ValueError("Native rollout permits zero, one or two additional corrector steps")
+        if c1 and unroll_steps:
+            raise ValueError("The R2 C1 objective is defined for one action")
         if unroll_steps and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
             raise ValueError("Additional native corrector steps require the HP protected curriculum")
         if reuse_actions and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
@@ -986,9 +1038,10 @@ class NativeSparseBatch:
                 if hp_config is None:
                     loss, trial = physics.protected_pair(fine, coarse, residual, correction_target)
                 else:
+                    goal_option = {} if hp_goal_eligible is None else {"goal_eligible": hp_goal_eligible}
                     objective, trial = physics.protected_pair(
                         fine, coarse, residual, correction_target, hp_config=hp_config, parent_rhs=rhs,
-                        eligible=eligible)
+                        eligible=eligible, **goal_option)
                     if hp_observer is not None:
                         hp_observer(step, objective)
                     loss = objective.loss
