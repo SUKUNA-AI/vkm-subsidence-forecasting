@@ -152,3 +152,34 @@ def test_p0_reports_raw_energy_gradient_and_leaves_guard_action_intact():
     grad, = torch.autograd.grad(energy, stage_input)
     assert energy.item() == pytest.approx(2. * (sqrt(1.05) - 1.))
     assert grad.item() == pytest.approx(-.8 / sqrt(1.05))
+
+def test_p0_detached_unroll_keeps_active_rows_after_exact_convergence():
+    from types import SimpleNamespace
+    from scripts.amhf_p12.sparse_train import NativeSparseBatch
+
+    tensor = lambda rows: torch.tensor(rows, dtype=torch.float64)
+    rhs = tensor([[1., 0.], [1., 1.]])
+    base = torch.zeros_like(rhs)
+    physics = SparseObjective.__new__(SparseObjective)
+    physics.operator = lambda value: value
+    physics.root_invdiag = torch.ones(2, dtype=torch.float64)
+    carrier = SimpleNamespace(pack_device=lambda frames, residual: residual)
+    batch = NativeSparseBatch.__new__(NativeSparseBatch)
+    batch.execution_policy = "resident-fp32-hp"
+    batch.native_curriculum = True
+    batch.prepare = lambda *args, **kwargs: (carrier, rhs, rhs, rhs, base, rhs, physics, (None, None))
+    actions = iter((tensor([[1., 0.], [1., 0.]]), tensor([[0., 0.], [0., .5]])))
+
+    def decode(*args):
+        fine = next(actions).requires_grad_()
+        return fine, torch.zeros_like(fine)
+
+    batch._decoded_modes = decode
+    results = []
+    loss = batch.loss(None, [0, 1], unroll_steps=1, reuse_actions=True,
+                      hp_config=HPObjectiveConfig(), hp_observer=lambda step, output: results.append(output))
+    assert len(results) == 2 and torch.isfinite(loss)
+    assert results[0].raw_stage.eligible.tolist() == [True, True]
+    assert results[1].raw_stage.eligible.tolist() == [False, True]
+    assert results[1].guarded_stage.ratio.tolist() == [0., 0.]
+    loss.backward()

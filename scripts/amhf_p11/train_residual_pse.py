@@ -19,6 +19,14 @@ from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter
 from types import SimpleNamespace
 
+# The R1 stage producer used one BLAS/OpenMP thread. Apply that setting in
+# the child CLI before numerical libraries are imported, never in workers.
+_HP_CLI = __name__ == "__main__" and any(
+    arg == "--hp-prepared" or arg.startswith("--hp-prepared=") for arg in sys.argv[1:])
+if _HP_CLI:
+    for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+        os.environ[variable] = "1"
+
 import numpy as np
 from scipy import linalg, sparse
 import torch
@@ -859,16 +867,20 @@ def train(args, plan, model, device):
                                resolve_family=lambda group: data["train"][group].family)
     if hp_data_only:
         verify_started = monotonic()
-        inspected = []
-        for group, ids in hp_plan.order[0]:
-            batch = data["train"][group]
-            _, _, baselines = batch.prepare_host(ids, epoch=1)
-            inspected.append(dict(group=group, stages=len(baselines), bytes=baselines.nbytes))
+        inspected = {}
+        for update in hp_plan.order:
+            for group, ids in update:
+                batch = data["train"][group]
+                _, _, baselines = batch.prepare_host(ids, epoch=1)
+                measured = inspected.setdefault(group, dict(group=group, stages=0, bytes=0))
+                measured["stages"] += len(baselines)
+                measured["bytes"] += baselines.nbytes
         out.mkdir(parents=True, exist_ok=False)
         put(out / "TRAINING.json", dict(status="HP_DATA_ONLY_VERIFIED", optimizer_updates=0,
             bank_sha256=bank_sha, development_sha256=hp_dev_sha, prepared_sha256=hp_prepared_sha,
-            schedule_sha256=hp_plan.schedule_sha256, inspected=inspected, coverage=hp_plan.coverage_at(0),
-            group_build_s=group_build_s, first_update_prepare_s=monotonic() - verify_started))
+            schedule_sha256=hp_plan.schedule_sha256, inspected=list(inspected.values()), coverage=hp_plan.coverage_at(0),
+            verified_updates=len(hp_plan.order), verified_presentations=sum(row["stages"] for row in inspected.values()),
+            group_build_s=group_build_s, plan_prepare_s=monotonic() - verify_started))
         return
     fused = optimized and device.type == "cuda"
     if optimizer_route:
@@ -942,6 +954,7 @@ def train(args, plan, model, device):
         run_config.update(hp_prepared_sha256=hp_plan.prepared_sha256, hp_plan_sha256=hp_plan.plan_sha256,
                           hp_audit_sha256=hp_plan.audit_sha256, hp_schedule_sha256=hp_plan.schedule_sha256,
                           development_bank_sha256=hp_dev_sha, sampler_revision="fixed_hp_plan_v1",
+                          reconstruction_revision="R1_CLASSICAL_SINGLE_BLAS_THREAD",
                           objective_revision="HP_FP64_PSEUDO_HUBER_V1",
                           hp_objective=asdict(hp_config))
     result_path = out / "TRAINING.json"
@@ -1679,7 +1692,7 @@ def cli():
     if plan != json.loads(json.dumps(register(plan["scale"], independent_round=plan.get("independent_round",0),
                                               architecture=plan.get("architecture","v3")))):
         raise ValueError("P11 manufactured split and loss are frozen")
-    torch.set_num_threads(2)
+    torch.set_num_threads(1 if _HP_CLI else 2)
     for setting in ("batch_size", "partition_size", "cache_bytes", "eval_per_operator", "epochs", "accumulation",
                     "checkpoint_every", "schedule_steps", "max_steps", "validate_every"):
         number = getattr(args, setting, None)
