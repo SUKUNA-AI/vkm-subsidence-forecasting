@@ -49,6 +49,14 @@ def _rss():
     return psutil.Process().memory_info()._asdict()
 
 
+def _native_layer_norm(module):
+    # PhysicsNeMo's Torch provider subclasses LayerNorm to add state-dict
+    # hooks. A different forward (for example a fused provider) is untested.
+    return (isinstance(module, torch.nn.LayerNorm) and len(module.normalized_shape) == 1
+            and type(module).forward is torch.nn.LayerNorm.forward
+            and "forward" not in vars(module))
+
+
 @contextmanager
 def _route(model, scope, block_rows):
     selected = {
@@ -58,8 +66,10 @@ def _route(model, scope, block_rows):
              or scope == "decoder" and name.startswith(("decode.", "overlap_decoder.")))
     }
     if scope == "linear-layernorm":
-        selected.update((name, module) for name, module in model.named_modules()
-                        if type(module) is torch.nn.LayerNorm and len(module.normalized_shape) == 1)
+        normalization = {name: module for name, module in model.named_modules() if _native_layer_norm(module)}
+        if not normalization:
+            raise ValueError("No matching native Torch LayerNorm provider")
+        selected.update(normalization)
     if scope != "native" and not selected:
         raise ValueError(f"No matching linear modules for route {scope}")
     replaced = []
@@ -193,8 +203,8 @@ def _run(bank_path, plan_path, checkpoint_path, threads, block_rows, scopes):
                                       selected_linear_count=sum(type(x) is torch.nn.Linear for x in selected.values()),
                                       executed_linear_count=sum(row["kind"] == "linear" and row["eligible"] > 0
                                                                 for row in calls.values()),
-                                      selected_layernorm_count=sum(type(x) is torch.nn.LayerNorm
-                                                                   for x in selected.values()),
+                                      selected_layernorm_count=sum(type(x) is not torch.nn.Linear
+                                                                  for x in selected.values()),
                                       executed_layernorm_count=sum(row["kind"] == "layernorm" and row["eligible"] > 0
                                                                    for row in calls.values()),
                                       native_fallback_modules=[name for name, row in calls.items()

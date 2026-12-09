@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 import torch.nn.functional as F
 
 from scripts.amhf_p12.hp_parameter_vjp import contraction_scratch_bytes, fp64_layer_norm, fp64_linear, linear_eligible
+from scripts.amhf_p12.hp_parameter_vjp_probe import _native_layer_norm
 
 
 def bits(tensor):
@@ -138,3 +139,19 @@ def test_layernorm_preserves_small_signed_affine_gradient_in_final_partial_block
     expected = ((inputs[0].double() - mean[0].double()) * rstd[0].double() * 2.**-30).float()
     torch.testing.assert_close(dw, expected, rtol=1e-6, atol=0.)
     torch.testing.assert_close(db, torch.full_like(db, 2.**-30), rtol=0., atol=0.)
+
+
+def test_native_layernorm_detection_preserves_provider_boundaries():
+    class StateHooksOnly(torch.nn.LayerNorm):
+        pass
+
+    class DifferentForward(torch.nn.LayerNorm):
+        def forward(self, inputs):
+            return super().forward(inputs).relu()
+
+    native = StateHooksOnly((3,))
+    assert _native_layer_norm(native)
+    assert not _native_layer_norm(DifferentForward((3,)))
+    assert not _native_layer_norm(StateHooksOnly((3, 5)))
+    native.forward = lambda inputs: inputs
+    assert not _native_layer_norm(native)
