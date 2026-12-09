@@ -42,11 +42,13 @@ class Batch:
         self.dtype = torch.float64
         self.calls = []
 
-    def selection_rows(self, model, ids, *, epoch):
+    def selection_rows(self, model, ids, *, epoch, energy_trace=None):
         assert epoch == 1
         assert not model.training
         assert not torch.is_grad_enabled()
         self.calls.append(ids.tolist())
+        if energy_trace is not None:
+            energy_trace.extend({"row": int(i)} for i in ids)
         return {key: torch.full((len(ids),), True if key == "resolved_gain" else self.raw if key == "raw_residual" else 1.,
                                 dtype=torch.bool if key == "resolved_gain" else self.dtype)
                 for key in METRIC_KEYS} | {"guarded_surface_m": torch.full((len(ids),), 0.123)}
@@ -125,3 +127,38 @@ def test_monitor_pin_detects_change_before_parsing(tmp_path):
     path.write_text("changed bytes", encoding="utf-8")
     with pytest.raises(ValueError, match="monitor SHA-256"):
         load_monitor(path, monitor_sha256=digest(1), bank_path=path, bank_sha256=digest(2))
+
+
+def test_monitor_energy_trace_is_optional_and_aligned_with_rows():
+    document, batch, plan = fixture()
+    bound = bind_monitor(document, [batch], plan)
+    model = torch.nn.Linear(1, 1).train()
+    plain = evaluate_monitor(bound, model)
+    traced = evaluate_monitor(bound, model, energy_trace=True)
+    assert "energy_trace" not in plain
+    assert traced["energy_trace"] == [{"row": document.recipes[0]["recipe_index"], "chunk_start": 0}]
+    assert {k: v for k, v in traced.items() if k != "energy_trace"} == plain
+    assert monitor_anchor_mismatches(traced, plain) == []
+    with pytest.raises(ValueError, match="Boolean"):
+        evaluate_monitor(bound, model, energy_trace=1)
+
+
+def test_base_energy_trace_reports_bit_identity_of_the_energy_pipeline():
+    from scipy import sparse
+
+    from scripts.amhf_p12.sparse_train import CSRAction, base_energy_trace
+
+    matrix = sparse.csr_matrix([[4., -1., 0.], [-1., 4., -1.], [0., -1., 3.]])
+    physics = SimpleNamespace(operator=CSRAction(matrix, torch.device("cpu"), symmetric=True))
+    target = torch.tensor([[1., 2., 3.], [0.5, -1., 2.]], dtype=torch.float64)
+    base = 0.25 * target
+    rhs = physics.operator(target)
+    records = base_energy_trace(physics, rhs, target, base)
+    assert len(records) == 2
+    error = (base - target).numpy()
+    for i, record in enumerate(records):
+        assert record["A_target_repeat_equal"] and record["A_error_repeat_equal"] and record["A_target_width1_equal"]
+        assert float.fromhex(record["denominator"]) == pytest.approx(target[i].numpy() @ matrix @ target[i].numpy())
+        assert float.fromhex(record["numerator"]) == pytest.approx(error[i] @ matrix @ error[i])
+        assert record["width"] == 2 and len(record["target"]) == 16
+    assert records[0]["target"] != records[1]["target"]

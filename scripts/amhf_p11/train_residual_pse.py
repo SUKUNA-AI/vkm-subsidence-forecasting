@@ -1008,7 +1008,7 @@ def train(args, plan, model, device):
                 if stop_requested():
                     break
                 start = monotonic()
-                snapshot = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+                snapshot = evaluate_monitor(monitor, model, batch_size=args.batch_size, energy_trace=True)
                 runs.append(dict(snapshot=snapshot, seconds=monotonic() - start))
             cached_plans = action.summary()
         deltas, anchor_mismatches = {}, []
@@ -1994,7 +1994,7 @@ def cli():
     commands.choices["train"].add_argument("--r2-contract-sha256")
     commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
     commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
-    commands.choices["train"].add_argument("--r2-vjp-route", choices=("linear-layernorm",))
+    commands.choices["train"].add_argument("--r2-vjp-route", choices=("linear-layernorm-fp64head",))
     commands.choices["train"].add_argument("--r2-vjp-four-proof", type=Path)
     commands.choices["train"].add_argument("--r2-vjp-four-proof-sha256")
     commands.choices["train"].add_argument("--r2-monitor-repeat", action="store_true")

@@ -253,19 +253,23 @@ def _summaries(rows):
 
 
 @torch.no_grad()
-def evaluate_monitor(bound, model, *, batch_size=2):
+def evaluate_monitor(bound, model, *, batch_size=2, energy_trace=False):
     """Use actual native FP64 selection rows for each pinned stage, once."""
+    if type(energy_trace) is not bool:
+        raise ValueError("Monitor energy tracing is a Boolean diagnostic switch")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Monitor batch size must be a positive integer")
     previous_mode = model.training
     model.eval()
-    measured = {}
+    measured, traced = {}, {}
     try:
         for batch, recipes in bound.batches:
             for start in range(0, len(recipes), batch_size):
                 chunk = recipes[start:start + batch_size]
                 indices = torch.tensor([row["recipe_index"] for row in chunk], dtype=torch.long)
-                columns = batch.selection_rows(model, indices, epoch=1)
+                records = [] if energy_trace else None
+                columns = (batch.selection_rows(model, indices, epoch=1) if records is None
+                           else batch.selection_rows(model, indices, epoch=1, energy_trace=records))
                 for key in METRIC_KEYS:
                     tensor = columns[key]
                     dtype = torch.bool if key == "resolved_gain" else torch.float64
@@ -274,10 +278,15 @@ def evaluate_monitor(bound, model, *, batch_size=2):
                 for offset, recipe in enumerate(chunk):
                     key = (recipe["operator_id"], recipe["recipe_index"])
                     measured[key] = {**recipe, **{name: columns[name][offset].item() for name in METRIC_KEYS}}
+                    if records is not None:
+                        traced[key] = dict(records[offset], chunk_start=start)
     finally:
         model.train(previous_mode)
     rows = [measured[row["operator_id"], row["recipe_index"]] for row in bound.document.recipes]
-    return dict(policy=SCORE_POLICY, monitor_sha256=bound.document.monitor_sha256,
+    extra = {}
+    if energy_trace:
+        extra["energy_trace"] = [traced[row["operator_id"], row["recipe_index"]] for row in bound.document.recipes]
+    return dict(**extra, policy=SCORE_POLICY, monitor_sha256=bound.document.monitor_sha256,
                 bank_sha256=bound.document.bank_sha256, plan_sha256=bound.plan_sha256,
                 task_count=len(rows), batch_size=batch_size, goal_status="NO_QUALIFIED_MONITOR_GOALS",
                 rows=rows, **_summaries(rows))

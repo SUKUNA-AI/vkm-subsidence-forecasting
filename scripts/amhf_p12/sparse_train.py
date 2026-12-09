@@ -1062,7 +1062,7 @@ class NativeSparseBatch:
         return torch.stack(losses).mean() if unroll_steps else losses[0]
 
     @torch.no_grad()
-    def selection_rows(self, model, indices, *, epoch=None):
+    def selection_rows(self, model, indices, *, epoch=None, energy_trace=None):
         """Pair all development metrics with the same deterministic original-force anchor."""
         from vkm_world.representations.world0.forecast_learning import best_residual_modes, measure_seed_gain
 
@@ -1086,7 +1086,42 @@ class NativeSparseBatch:
                            for metric, values in physics.errors(value, rhs, target).items()})
         if self.resident_hot_path and physics.goals is not None:
             result["guarded_surface_m"] = physics.goals(candidates["guarded"] - target).abs().amax(1).cpu()
+        if energy_trace is not None:
+            energy_trace.extend(base_energy_trace(physics, rhs, target, base))
         return result
+
+
+@torch.no_grad()
+def base_energy_trace(physics, rhs, target, base):
+    """Diagnostic bit identity of the FP64 base-energy pipeline, one record per row.
+
+    Recomputes the sparse actions of SparseObjective.errors after the measured
+    metrics, repeats them once at the same width and once per single row.
+    """
+    from hashlib import sha256
+
+    def digest(row):
+        return sha256(row.detach().cpu().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+    error = base - target
+    actions = dict(A_target=physics.operator(target), A_error=physics.operator(error),
+                   A_base=physics.operator(base))
+    repeated = dict(A_target=physics.operator(target), A_error=physics.operator(error))
+    numerator = (actions["A_error"] * error).sum(1)
+    denominator = (actions["A_target"] * target).sum(1)
+    records = []
+    for i in range(rhs.shape[0]):
+        record = {name: digest(value[i]) for name, value in
+                  dict(rhs=rhs, target=target, base=base, **actions).items()}
+        record.update({f"{name}_repeat_equal": bool(torch.equal(value[i], actions[name][i]))
+                       for name, value in repeated.items()})
+        record["A_target_width1_equal"] = bool(torch.equal(physics.operator(target[i:i + 1])[0],
+                                                           actions["A_target"][i]))
+        record.update(numerator=numerator[i].item().hex(), denominator=denominator[i].item().hex(),
+                      width=int(rhs.shape[0]), target_stride=list(target.stride()),
+                      target_offset=int(target.storage_offset()), target_align=int(target.data_ptr() % 512))
+        records.append(record)
+    return records
 
 
 def clip_fp64_gradients(model, max_norm=1.):
