@@ -149,11 +149,16 @@ def _micro(model, batch, indices, parameters, fraction, implementation):
         raise ValueError("The probe requires the unchanged C1 one-action loss")
     if loss.dtype != torch.float64 or any(mode.dtype != torch.float64 for mode in modes):
         raise ValueError("The probe requires authoritative FP64 mechanics and modal gradients")
-    signature = implementation._digest((loss, *modes, *guards, guarded, *objective.terms.values(),
-                                        *objective.enabled.values(), objective.raw_stage.ratio,
-                                        objective.guarded_stage.ratio, objective.raw_parent.ratio,
-                                        objective.guarded_parent.ratio, objective.raw_absolute,
-                                        objective.guarded_absolute))
+    components = {
+        "loss": (loss,), "modes": tuple(modes), "guards": tuple(guards), "guarded": (guarded,),
+        **{f"term:{name}": (value,) for name, value in objective.terms.items()},
+        **{f"enabled:{name}": (value,) for name, value in objective.enabled.items()},
+        "ratios": (objective.raw_stage.ratio, objective.guarded_stage.ratio,
+                   objective.raw_parent.ratio, objective.guarded_parent.ratio,
+                   objective.raw_absolute, objective.guarded_absolute),
+    }
+    signature = implementation._digest(tuple(value for group in components.values() for value in group))
+    component_signatures = {name: implementation._digest(values) for name, values in components.items()}
     weighted = {name: weight * _mean_nonnegative(objective.terms[name])
                 for name, weight in c1_weights().items() if bool(objective.enabled[name].any())}
     weighted_values = [value.detach().item() for value in weighted.values()]
@@ -172,7 +177,8 @@ def _micro(model, batch, indices, parameters, fraction, implementation):
     modal = {name: _closure(_vector((direct[i],), (modes[i],)),
                             tuple(_vector((values[i],), (modes[i],)) for values in rows.values()))
              for i, name in enumerate(("fine", "coarse"))}
-    return dict(forward_sha256=signature, identity=identity, modal_closure=modal, runtime_module=runtime.__name__,
+    return dict(forward_sha256=signature, forward_components_sha256=component_signatures,
+                identity=identity, modal_closure=modal, runtime_module=runtime.__name__,
                 guarded_coefficients=guards[0].tolist()), _vector(direct[2:], parameters), term_vectors
 
 
