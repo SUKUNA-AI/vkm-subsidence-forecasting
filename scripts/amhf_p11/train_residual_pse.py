@@ -962,15 +962,15 @@ def train(args, plan, model, device):
             put(out / "RUNTIME_BENCHMARK.json", proof)
             return
 
-        from scripts.amhf_p12.hp_r2_gradient_calibration import run_r2_gradient_calibration
+        from scripts.amhf_p12.hp_r2_four_vjp_probe import run_four_vjp_probe as run_r2_gradient_calibration
         from scripts.amhf_p12.optimizer import build_cold_adamw
 
         optimizer, _ = build_cold_adamw(model, lr=1e-5, fused=False)
         out.mkdir(parents=True, exist_ok=False)
 
         def report_calibration_group(row):
-            print(json.dumps({key: row[key] for key in ("selection_position", "plan_group_index", "physical_count",
-                                                        "unclipped_gradient_norm_fp64")}), flush=True)
+            print(json.dumps({key: row[key] for key in ("selection_position", "plan_group_index", "route",
+                                                        "parameter_closure_relative") if key in row}), flush=True)
 
         proof = run_r2_gradient_calibration(model, data["train"], hp_plan, monitor, optimizer,
             initialization_tensor_sha256=initialization["tensor_sha256"],
