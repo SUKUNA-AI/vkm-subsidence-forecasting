@@ -51,12 +51,41 @@ class RelativeMetric:
         return result
 
 
+class _RelativeNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, numerator, numerator_scale, reference_scale, reference_norm):
+        scaled = numerator / numerator_scale[:, None]
+        numerator_norm = torch.linalg.vector_norm(scaled, dim=1)
+        shape_ratio = numerator_norm / reference_norm
+        scale_ratio = numerator_scale / reference_scale
+        normal_scale = torch.isfinite(scale_ratio) & (scale_ratio >= torch.finfo(torch.float64).tiny)
+        # A scale ratio may overflow or underflow although the final ratio
+        # is representable. Multiply by the shape ratio first in that case.
+        ordinary = shape_ratio * torch.where(normal_scale, scale_ratio, 0.)
+        exceptional = (torch.where(normal_scale, 0., shape_ratio)
+                       * torch.where(normal_scale, 1., numerator_scale)) / reference_scale
+        ctx.save_for_backward(scaled, numerator_norm, reference_scale, reference_norm)
+        return torch.where(normal_scale, ordinary, exceptional)
+
+    @staticmethod
+    def backward(ctx, upstream):
+        scaled, numerator_norm, reference_scale, reference_norm = ctx.saved_tensors
+        denominator = torch.where(numerator_norm > 0., numerator_norm, 1.)
+        direction = scaled / denominator[:, None]
+        # The derivative is the numerator unit direction divided by the
+        # reference norm. Avoid differentiating through enormous scale
+        # products that cancel mathematically but can overflow in backward.
+        gradient = ((upstream[:, None] * direction) / reference_norm[:, None]) / reference_scale[:, None]
+        return gradient, None, None, None
+
+
 def relative_norm(numerator, reference, *, eligible=None):
     """Compute ||numerator||₂ / ||reference||₂ with explicit row eligibility.
 
     Scaling and the reference are frozen. No epsilon is added. An eligible
     zero or nonfinite reference is an error. For training-only excluded rows
     the caller supplies an explicit mask; their numerator contributes zero.
+    The analytic gradient at a zero numerator is defined as zero.
     """
     _fp64(numerator, "Numerator", 2)
     _fp64(reference, "Reference", 2)
@@ -72,18 +101,10 @@ def relative_norm(numerator, reference, *, eligible=None):
         raise FloatingPointError("An eligible numerator or reference is nonfinite, or the reference is zero")
     reference_scale = torch.where(eligible, reference_scale, 1.)
     numerator_scale = torch.where(numerator_scale > 0., numerator_scale, reference_scale)
-    numerator_norm = torch.linalg.vector_norm(numerator / numerator_scale[:, None], dim=1)
     reference_norm = torch.linalg.vector_norm(reference / reference_scale[:, None], dim=1)
-    shape_ratio = numerator_norm / torch.where(eligible, reference_norm, 1.)
-    scale_ratio = numerator_scale / reference_scale
-    normal_scale = torch.isfinite(scale_ratio) & (scale_ratio >= torch.finfo(torch.float64).tiny)
-    # A row's scale ratio can overflow or underflow although the final ratio
-    # is representable. Align the multiplication with the reference in that
-    # case, keeping the inactive arithmetic finite for backward.
-    ordinary = shape_ratio * torch.where(normal_scale, scale_ratio, 0.)
-    exceptional = (torch.where(normal_scale, 0., shape_ratio)
-                   * torch.where(normal_scale, 1., numerator_scale)) / reference_scale
-    return RelativeMetric(torch.where(normal_scale, ordinary, exceptional), eligible)
+    reference_norm = torch.where(eligible, reference_norm, 1.)
+    ratio = _RelativeNorm.apply(numerator, numerator_scale, reference_scale, reference_norm)
+    return RelativeMetric(ratio, eligible)
 
 
 def relative_squared(numerator, reference, *, eligible=None):

@@ -32,10 +32,18 @@ def test_stable_squared_ratio_and_gradient_under_rescaling(scale):
 def test_norm_ratio_handles_overflow_and_underflow_of_intermediate_scale_ratio():
     # Norms rescue both cases although the individual scale ratio would
     # overflow or round to zero before being combined with the shape ratio.
-    error = fp64([[1.7e308, 0., 0., 0.], [1.5e-323, 1.5e-323, 1.5e-323, 1.5e-323]])
+    error = fp64([[1.7e308, 0., 0., 0.], [1.5e-323, 1.5e-323, 1.5e-323, 1.5e-323]], requires_grad=True)
     reference = fp64([[.75, .75, .75, .75], [8., 0., 0., 0.]])
     got = relative_norm(error, reference).ratio
     assert got.tolist() == pytest.approx([1.7e308 / 1.5, 5e-324], rel=2e-15, abs=0.)
+    got.sum().backward()
+    torch.testing.assert_close(error.grad, fp64([[2. / 3., 0., 0., 0.], [.0625] * 4]))
+
+
+def test_relative_norm_first_derivative_matches_finite_differences():
+    reference = fp64([[1., 5.], [3., 4.]])
+    error = fp64([[1., 2.], [4., 1.]], requires_grad=True)
+    assert torch.autograd.gradcheck(lambda e: relative_norm(e, reference).ratio, (error,))
 
 
 def test_invalid_references_error_and_only_explicitly_disabled_rows_are_zero():
