@@ -6,12 +6,11 @@ import os
 from pathlib import Path
 
 from scripts.amhf_p12 import hp_r2_gradient_calibration as calibration
-from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
+from scripts.amhf_p12.hp_gradient_route import ROUTE, check_route_identity, production_gradient_route
 from scripts.amhf_p12.hp_r2_four_vjp_probe import ROUTE_REV, _candidate_code
 
 
 SCHEMA = "amhf.cold-r2.full-fp64-parameter-vjp-calibration/1"
-ROUTE = "linear-layernorm"
 WORKSPACE = ":4096:8"
 
 
@@ -40,6 +39,7 @@ def _verify_four_proof(path, pin, hashes, *, plan_sha256, group_index_sha256,
     }
     if any(proof.get(key) != value for key, value in expected.items()):
         raise ValueError("The four-group evidence does not bind this exact route and cold inputs")
+    check_route_identity(proof.get("route_identity"), role="four-group evidence")
     if ROUTE not in proof.get("passed_bounded_routes", ()):
         raise ValueError("The selected full-calibration route has no four-group PASS")
     return proof
@@ -61,13 +61,11 @@ def run_full_vjp(model, batches, bound_plan, bound_monitor, optimizer, *,
             monitor_sha256=bound_monitor.document.monitor_sha256,
             initialization_tensor_sha256=kwargs["initialization_tensor_sha256"],
         )
-        with fixed_graph_evaluation() as action:
-            if action.maximum_plans != 8:
-                raise ValueError("Full VJP calibration requires the bounded eight-plan graph cache")
-            with implementation._route(model, ROUTE, implementation.DEFAULT_BLOCK_ROWS) as (selected, calls):
-                result = calibration.run_r2_gradient_calibration(
-                    model, batches, bound_plan, bound_monitor, optimizer, **kwargs)
-            cached_plans = action.summary()
+        with production_gradient_route(model, implementation=implementation) as route:
+            selected, calls, identity = route["selected"], route["calls"], route["identity"]
+            result = calibration.run_r2_gradient_calibration(
+                model, batches, bound_plan, bound_monitor, optimizer, **kwargs)
+            cached_plans = route["action"].summary()
     if not cached_plans and result["status"] != "PARTIAL_INTERRUPTED":
         raise ValueError("Fixed graph action was never observed in full calibration")
     passed = result["status"] == "PASS_R2_GRADIENT_CALIBRATION" and result["diagnostic_groups_completed"] == 64
@@ -78,6 +76,7 @@ def run_full_vjp(model, batches, bound_plan, bound_monitor, optimizer, *,
         route=ROUTE,
         route_revision=ROUTE_REV,
         route_sources_sha256=hashes,
+        route_identity=identity,
         selected_module_count=len(selected),
         routed_modules=calls,
         four_group_evidence_sha256=four_proof_sha256,

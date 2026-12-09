@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,14 @@ def bound_probe(monkeypatch):
     torch.set_num_threads(1)
     for name in benchmark.THREAD_VARIABLES:
         monkeypatch.setenv(name, "1")
+
+    @contextmanager
+    def route(routed):
+        # The toy model has no LayerNorm; the real route is covered by the CUDA proof.
+        assert routed is model
+        yield dict(identity={"route": "linear-layernorm-fp64head"}, action=None, selected={}, calls={})
+
+    monkeypatch.setattr(benchmark, "production_gradient_route", route)
     model = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False, dtype=torch.float32))
     with torch.no_grad():
         model[0].weight.fill_(.25)
@@ -58,6 +67,7 @@ def test_paired_probe_preserves_intact_groups_weights_and_mode(bound_probe, monk
     monkeypatch.setattr(torch.autograd, "grad", forbidden)
     report = benchmark.run_r2_runtime_benchmark(model, batches, plan, monitor, **kwargs)
     assert report["status"] == "PASS_RUNTIME_PROBE"
+    assert report["gradient_route"] == {"route": "linear-layernorm-fp64head"}
     assert report["optimizer_updates"] == report["term_vjp_calls"] == report["developmental_presentations"] == 0
     assert report["declared_group_indices"] == list(benchmark.FIT_GROUPS)
     assert len(report["measurement_sequence_sha256"]) == 64

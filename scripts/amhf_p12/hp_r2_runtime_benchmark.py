@@ -7,6 +7,7 @@ from time import perf_counter
 
 import torch
 
+from scripts.amhf_p12.hp_gradient_route import production_gradient_route
 from scripts.amhf_p12.hp_objective import C1_REVISION
 from scripts.amhf_p12.hp_r2_gradient_calibration import (
     _digest_object, _fit_rows, _norm, _ratios, _require_sha,
@@ -148,25 +149,28 @@ def run_r2_runtime_benchmark(model, batches, bound_plan, bound_monitor, *,
         raise ValueError("The runtime model differs from its pinned cold initialization")
 
     rows = []
+    identity = None
     module_modes = tuple((module, module.training) for module in model.modules())
     start_memory = _memory(device)
     try:
         model.eval()  # Match read-only C1 gradient calibration.
-        for index, micros, operator, closure in selected:
-            if stop():
-                break
-            first = _observe_group(model, batches, parameters, micros, device, stop)
-            if first is None or stop():
-                break
-            repeated = _observe_group(model, batches, parameters, micros, device, stop)
-            if repeated is None:
-                break
-            record = dict(plan_group_index=index, operator_id=operator,
-                          max_certified_stage_closure_relative=closure,
-                          operator_first_touch=first, immediate_repeat=repeated)
-            rows.append(record)
-            if on_group is not None:
-                on_group(record)
+        with production_gradient_route(model) as route:
+            identity = route["identity"]
+            for index, micros, operator, closure in selected:
+                if stop():
+                    break
+                first = _observe_group(model, batches, parameters, micros, device, stop)
+                if first is None or stop():
+                    break
+                repeated = _observe_group(model, batches, parameters, micros, device, stop)
+                if repeated is None:
+                    break
+                record = dict(plan_group_index=index, operator_id=operator,
+                              max_certified_stage_closure_relative=closure,
+                              operator_first_touch=first, immediate_repeat=repeated)
+                rows.append(record)
+                if on_group is not None:
+                    on_group(record)
     finally:
         for module, training in module_modes:
             module.training = training
@@ -186,7 +190,9 @@ def run_r2_runtime_benchmark(model, batches, bound_plan, bound_monitor, *,
         thread_environment=threads, torch_threads=torch.get_num_threads(), torch_version=str(torch.__version__),
         objective=C1_REVISION, cold_definition="first touch per distinct operator with prior process cache state",
         warm_definition="immediate replay without an optimizer update",
-        timing_scope="group wall including workset, data preparation, ingress and ordinary forward/backward",
+        gradient_route=identity,
+        timing_scope=("group wall including workset, data preparation, ingress, forward and the qualified "
+                      "production gradient route backward"),
         extra_phase_timing={"cuda_stream_interval": "event interval can include idle enqueue gaps",
                             "exclusive_host_load_h2d_compute": "NOT_RUN"},
         memory_before=start_memory, memory_after=_memory(device),

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib import import_module
 from itertools import combinations
@@ -11,6 +13,8 @@ from math import log, log1p
 import numpy as np
 import torch
 from torch import nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 from scipy import sparse
 
 from .p03_neural import _torch_sparse
@@ -255,6 +259,65 @@ def _graph_spmm(matrix, rhs):
     """Keep signed graph actions at their declared precision under dense autocast."""
     with torch.autocast(device_type=rhs.device.type, enabled=False):
         return torch.sparse.mm(matrix, rhs.to(dtype=matrix.dtype))
+
+
+_FP64_HEAD_GRADIENT = ContextVar("amhf_fp64_head_gradient", default=False)
+FP64_HEAD_GRADIENT_REVISION = "amhf-v4-fp64-head-gradient/1"
+
+
+@contextmanager
+def fp64_head_gradient(enabled=True):
+    """Differentiate the antisymmetrized mechanical head in FP64 without changing forward bits.
+
+    The forward values remain the native FP32 results. Only the gradient path
+    from the FP64 modal boundary through the odd projection, the coefficient
+    gather and the mechanical decoder uses FP64; the cotangent is rounded to
+    FP32 once, at the graph network output. Parameters are unchanged.
+    """
+    if type(enabled) is not bool:
+        raise ValueError("The FP64 head-gradient switch must be Boolean")
+    token = _FP64_HEAD_GRADIENT.set(enabled)
+    try:
+        yield
+    finally:
+        _FP64_HEAD_GRADIENT.reset(token)
+
+
+class _ExactValue(torch.autograd.Function):
+    """Expose given value bits while differentiating an independent path of the same dtype."""
+
+    @staticmethod
+    def forward(ctx, value, path):
+        if value.shape != path.shape or value.dtype != path.dtype:
+            raise ValueError("Exact value and gradient path must have one shape and dtype")
+        return value.view_as(value)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, cotangent):
+        return None, cotangent
+
+
+def _fp64_head_active(model, values):
+    return (_FP64_HEAD_GRADIENT.get() and torch.is_grad_enabled() and not model.odd_gated
+            and values.dtype == torch.float32 and not torch.is_autocast_enabled(values.device.type))
+
+
+def _fp64_mlp(layers, values):
+    first, activation, last = layers
+    if type(first) is not nn.Linear or type(activation) is not nn.SiLU or type(last) is not nn.Linear:
+        raise ValueError("The FP64 head gradient supports only the Linear-SiLU-Linear decoder")
+    hidden = F.linear(values, first.weight.double(), first.bias.double())
+    return F.linear(F.silu(hidden), last.weight.double(), last.bias.double())
+
+
+def _odd_mode(mode):
+    pos, neg = mode.chunk(2)
+    if mode.dtype != torch.float64 or not _FP64_HEAD_GRADIENT.get():
+        return (pos - neg) * .5
+    # Native FP32 arithmetic on the exact FP32 values reproduces the original bits.
+    value = ((pos.detach().float() - neg.detach().float()) * .5).double()
+    return _ExactValue.apply(value, (pos - neg) * .5)
 
 
 def _mechanical_head(layers, values):
@@ -746,8 +809,7 @@ class UnifiedPhysicsPSE(nn.Module):
             if self.full_domain:
                 modes = []
                 for mode in both:
-                    pos, neg = mode.chunk(2)
-                    odd = (pos - neg) * .5
+                    odd = _odd_mode(mode)
                     modes.append((odd.double() * carrier.inverse_stiffness_root) * prepared.residual_amplitude[:, None])
                 return tuple(modes) if separate_overlap else modes[0] + modes[1]
             pos, neg = both.chunk(2)
@@ -854,6 +916,16 @@ class UnifiedPhysicsPSE(nn.Module):
         u = signed_context(channels["local_U"][:, :, (0, 1, 3)])
         inputs = torch.cat((coord_latent, effort_context[:, :, None], action_context[:, :, None],
                             carrier.slots[None].expand(batch, -1, -1), u, *physical_port), dim=2)
+        if separate_overlap and _fp64_head_active(self, inputs):
+            # Native FP32 value bits; FP64 gather/decoder gradient path rounded once at the network output.
+            context = inputs[..., coord_latent.shape[-1]:]
+            latent64 = message.double().reshape(batch, nodes, -1)[:, carrier.coefficient_owner]
+            path = _fp64_mlp(self.decode, torch.cat((latent64, context.double()), dim=2)).squeeze(-1)
+            with torch.no_grad():
+                native = _mechanical_head(self.decode, inputs).squeeze(-1)
+            correction = _ExactValue.apply(native.double(), path)
+            coarse = torch.zeros_like(native) if coarse_correction is None else coarse_correction
+            return correction, coarse.double()
         correction = _mechanical_head(self.decode, inputs)
         if self.odd_gated:
             signed_basis = torch.stack((effort, signed_block_action, partition), dim=-1)

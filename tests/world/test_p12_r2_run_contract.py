@@ -68,10 +68,15 @@ def test_r2_contract_requires_qualified_calibration_and_one_wall_clock(tmp_path,
     prepared = _pin(tmp_path / "fit.json", {})
     monitor = _pin(tmp_path / "monitor.json", {})
     monkeypatch.setattr(contract, "matches_selected_checkpoint", lambda value: value == incumbent["sha256"])
-    calibration = _pin(tmp_path / "calibration.json", dict(status="PASS_R2_GRADIENT_CALIBRATION",
+    from scripts.amhf_p12.hp_gradient_route import route_identity
+
+    route = route_identity()
+    calibration_document = dict(status="PASS_R2_GRADIENT_CALIBRATION",
         optimizer_updates=0, diagnostic_groups_completed=64, optimizer_state_empty=True,
         clip_candidate={"q90": 2.5}, training_initialization_sha256=init["sha256"],
-        prepared_training_plan_sha256=prepared["sha256"]))
+        prepared_training_plan_sha256=prepared["sha256"], qualification_status="PASS_FULL_PARAMETER_VJP",
+        full_calibration=True, route_identity=route)
+    calibration = _pin(tmp_path / "calibration.json", calibration_document)
     monitor_repeat = _pin(tmp_path / "monitor_repeat.json", dict(status="R2_MONITOR_REPEAT_PASS",
         optimizer_updates=0, device="cuda", initialization_sha256=init["sha256"],
         prepared_training_plan_sha256=prepared["sha256"], numerical_monitor_sha256=monitor["sha256"]))
@@ -81,12 +86,15 @@ def test_r2_contract_requires_qualified_calibration_and_one_wall_clock(tmp_path,
         training_initialization=init, numerical_monitor=monitor, prepared_training_plan=prepared,
         model_seed=261211, sampler_seed=261212, monitor_every_presentations=2048, b08_every_presentations=4096,
         max_optimizer_updates=1536, max_wall_time_s=3600, run_directory=str(model_path), gradient_calibration=calibration,
-        evaluation_sparse_action="FP32_CANONICAL_ROW_PAIRWISE", numerical_monitor_qualification=monitor_repeat)
+        evaluation_sparse_action="FP32_CANONICAL_ROW_PAIRWISE", numerical_monitor_qualification=monitor_repeat,
+        gradient_route=route)
     ref = _pin(tmp_path / "run.json", candidate)
     assert contract.load_run_contract(ref["path"], ref["sha256"], data_only=True)["status"] == "DATA_ONLY_CANDIDATE"
     with pytest.raises(ValueError, match="separate qualification"):
         contract.load_run_contract(ref["path"], ref["sha256"], data_only=False)
     ref = _pin(tmp_path / "run.json", {**candidate, "status": contract.QUALIFIED})
+    assert contract.load_run_contract(ref["path"], ref["sha256"], data_only=False)["clip_norm"] == 2.5
+    _reject_inconsistent_route(tmp_path, candidate, calibration_document, route)
     ready = {"launch": {"r2_contract": ref["path"], "r2_contract_sha256": ref["sha256"]}}
     args = SimpleNamespace(command=["train", "plan.json", str(model_path)], ready=Path(ref["path"]),
                            grant=tmp_path / "grant-1.json")
@@ -99,3 +107,28 @@ def test_r2_contract_requires_qualified_calibration_and_one_wall_clock(tmp_path,
     assert gpu_session.authorize_r2_wall_time(args, ready, start + timedelta(seconds=900), "public")["wall_s"] == 2700
     with pytest.raises(ValueError, match="exhausted"):
         gpu_session.authorize_r2_wall_time(args, ready, start + timedelta(hours=1), "public")
+
+
+def _reject_inconsistent_route(tmp_path, candidate, calibration_document, route):
+    qualified = {**candidate, "status": contract.QUALIFIED}
+
+    def load(document, calibration=None):
+        if calibration is not None:
+            document = {**document, "gradient_calibration": _pin(tmp_path / "calibration-negative.json", calibration)}
+        ref = _pin(tmp_path / "run-negative.json", document)
+        return contract.load_run_contract(ref["path"], ref["sha256"], data_only=False)
+
+    other_revision = dict(route, route_revision="0" * 64)
+    other_sources = dict(route, sources_sha256=dict(route["sources_sha256"],
+                                                    **{"scripts/amhf_p12/hp_parameter_vjp.py": "f" * 64}))
+    for pin in (None, other_revision, other_sources, dict(route, route="linear-layernorm")):
+        with pytest.raises(ValueError, match="R2 contract gradient route"):
+            load({**qualified, "gradient_route": pin})
+    with pytest.raises(ValueError, match="gradient calibration"):
+        load(qualified, {**calibration_document, "route_identity": other_sources})
+    with pytest.raises(ValueError, match="full-route parameter VJP"):
+        load(qualified, {**calibration_document, "qualification_status": "HOLD_FULL_PARAMETER_VJP"})
+    with pytest.raises(ValueError, match="full-route parameter VJP"):
+        load(qualified, {key: value for key, value in calibration_document.items() if key != "full_calibration"})
+    with pytest.raises(ValueError, match="clipping threshold differs"):
+        load({**qualified, "clip_norm": 1.0})

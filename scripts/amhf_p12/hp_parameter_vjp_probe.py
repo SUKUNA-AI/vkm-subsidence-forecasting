@@ -32,6 +32,10 @@ from scripts.amhf_p12.hp_parameter_vjp import (
 )
 
 
+# Linear/LayerNorm FP64 parameter contractions plus the FP64 antisymmetrized head path.
+FP64_HEAD_ROUTE = "linear-layernorm-fp64head"
+
+
 def _digest(rows):
     result = sha256()
     for row in rows:
@@ -59,6 +63,9 @@ def _native_layer_norm(module):
 
 @contextmanager
 def _route(model, scope, block_rows):
+    fp64_head = scope == FP64_HEAD_ROUTE
+    if fp64_head:
+        scope = "linear-layernorm"
     selected = {
         name: module for name, module in model.named_modules()
         if type(module) is torch.nn.Linear
@@ -102,7 +109,13 @@ def _route(model, scope, block_rows):
         for name, module in selected.items():
             replaced.append((module, "forward" in vars(module), module.forward))
             module.forward = wrapper(name, module)
-        yield selected, calls
+        if fp64_head:
+            from vkm_world.representations.world0.structured_pse import fp64_head_gradient
+
+            with fp64_head_gradient():
+                yield selected, calls
+        else:
+            yield selected, calls
     finally:
         for module, has_override, forward in replaced:
             if has_override:
@@ -178,7 +191,8 @@ def _run(bank_path, plan_path, checkpoint_path, threads, block_rows, scopes):
                         for name, values in objective.terms.items()
                         if bool(objective.enabled[name].any()) and values.requires_grad
                     }
-                    signature = _digest((*modal, *neural, *terms.values()))
+                    # FP64-head outputs carry exact FP32 values; compare those bits.
+                    signature = _digest((*modal, *(value.float() for value in neural), *terms.values()))
                     native = receipts["native"][len(cases)] if scope != "native" else None
                     if native and signature != native["forward_sha256"]:
                         raise ValueError(f"FP32/FP64 forward bits changed in {scope}, recipe {index}")
@@ -243,7 +257,8 @@ def main(argv=None):
         parser.add_argument(name, type=Path)
     parser.add_argument("--threads", choices=(1, 2), type=int, default=2)
     parser.add_argument("--block-rows", type=int, default=DEFAULT_BLOCK_ROWS)
-    parser.add_argument("--scope", choices=("decoder", "all-linear", "linear-layernorm", "both"), default="both")
+    parser.add_argument("--scope", choices=("decoder", "all-linear", "linear-layernorm", FP64_HEAD_ROUTE, "both"),
+                        default="both")
     args = parser.parse_args(argv)
     if args.block_rows < 1:
         parser.error("--block-rows must be positive")

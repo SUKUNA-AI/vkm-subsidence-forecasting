@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from scripts.amhf_p12.hp_checkpoint import matches_selected_checkpoint
+from scripts.amhf_p12.hp_gradient_route import check_route_identity
 
 
 SCHEMA = "vkm.amhf.hp-v4-r2-single-run/1"
@@ -91,5 +92,12 @@ def load_run_contract(path, expected_sha256, *, data_only):
                 or proof.get("training_initialization_sha256") != initialization["sha256"]
                 or proof.get("prepared_training_plan_sha256") != document["prepared_training_plan"]["sha256"]):
             raise ValueError("R2 requires a qualified clipping threshold from the exact 64 TRAIN groups")
+        # The threshold is valid only for the gradient route that produced it, which is also the training route.
+        if proof.get("qualification_status") != "PASS_FULL_PARAMETER_VJP" or proof.get("full_calibration") is not True:
+            raise ValueError("R2 requires the full-route parameter VJP calibration, not a diagnostic subset")
+        check_route_identity(document.get("gradient_route"), role="R2 contract gradient route")
+        check_route_identity(proof.get("route_identity"), role="gradient calibration")
+        if "clip_norm" in document and document["clip_norm"] != float(clip):
+            raise ValueError("The R2 contract clipping threshold differs from the calibrated Q90")
         document["clip_norm"] = float(clip)
     return document

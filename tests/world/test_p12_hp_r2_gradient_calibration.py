@@ -189,9 +189,10 @@ def test_interrupted_and_nonfinite_runs_never_publish_clip_candidate(bound_calib
     assert all(p.grad is None for p in fixture.model.parameters())
 
 
-def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDED_ROUTE_PASS"):
+def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDED_ROUTE_PASS", identity=None):
     from contextlib import contextmanager
-    from scripts.amhf_p12 import hp_r2_full_vjp as full
+    from scripts.amhf_p12 import hp_fixed_graph_action, hp_r2_full_vjp as full
+    from scripts.amhf_p12.hp_gradient_route import route_identity
 
     hashes = {"hp_parameter_vjp": "route-hash"}
     monkeypatch.setenv("P12_CUDA_LEASE", "ACTIVE")
@@ -203,7 +204,7 @@ def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDE
 
     @contextmanager
     def route(model, scope, block_rows):
-        assert scope == "linear-layernorm" and block_rows == 8192
+        assert scope == full.ROUTE == "linear-layernorm-fp64head" and block_rows == 8192
         yield {"0": model[0]}, {"0": {"count": 128, "eligible": 128}}
 
     @contextmanager
@@ -211,7 +212,7 @@ def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDE
         yield SimpleNamespace(maximum_plans=8, summary=lambda: ("bounded-plan",))
 
     monkeypatch.setattr(full, "_candidate_code", candidate)
-    monkeypatch.setattr(full, "fixed_graph_evaluation", graph)
+    monkeypatch.setattr(hp_fixed_graph_action, "fixed_graph_evaluation", graph)
     tensor_sha = _digest_model(fixture.model)
     proof = dict(schema="amhf.cold-r2.fixed-graph-four-vjp-probe/1", status=proof_status,
                  route_revision=full.ROUTE_REV, route_sources_sha256=hashes,
@@ -219,7 +220,8 @@ def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDE
                  monitor_sha256=fixture.monitor.document.monitor_sha256,
                  model_before_sha256=tensor_sha, model_after_sha256=tensor_sha,
                  optimizer_updates=0, native_repeat_stable=True,
-                 passed_bounded_routes=["linear-layernorm"])
+                 passed_bounded_routes=[full.ROUTE],
+                 route_identity=route_identity() if identity is None else identity)
     path = tmp_path / "four.json"
     path.write_text(json.dumps(proof), encoding="utf-8")
 
@@ -234,6 +236,8 @@ def _full_vjp_invocation(fixture, monkeypatch, tmp_path, *, proof_status="BOUNDE
 
 
 def test_full_vjp_calibration_is_gated_and_read_only(bound_calibration, monkeypatch, tmp_path):
+    from scripts.amhf_p12.hp_gradient_route import route_identity
+
     fixture = bound_calibration
     report = _full_vjp_invocation(fixture, monkeypatch, tmp_path)()
     assert report["status"] == "PASS_R2_GRADIENT_CALIBRATION"
@@ -242,9 +246,23 @@ def test_full_vjp_calibration_is_gated_and_read_only(bound_calibration, monkeypa
     assert report["diagnostic_groups_completed"] == 64
     assert report["clip_candidate"]["sample_count"] == 64
     assert report["fixed_graph_cache_final"] == ("bounded-plan",)
+    assert report["route"] == "linear-layernorm-fp64head"
+    assert report["route_identity"]["route_revision"] == route_identity()["route_revision"]
     assert report["optimizer_updates"] == 0 and not fixture.optimizer.state
     assert _digest_model(fixture.model) == report["model_after_sha256"]
     assert len(fixture.calls) == 128
+
+
+def test_full_vjp_rejects_four_proof_of_another_route(bound_calibration, monkeypatch, tmp_path):
+    from scripts.amhf_p12.hp_gradient_route import route_identity
+
+    fixture = bound_calibration
+    other = route_identity()
+    other["sources_sha256"] = dict(other["sources_sha256"], **{"src/vkm_world/representations/world0/structured_pse.py": "0" * 64})
+    invoke = _full_vjp_invocation(fixture, monkeypatch, tmp_path, identity=other)
+    with pytest.raises(ValueError, match="live R2 gradient route"):
+        invoke()
+    assert not fixture.calls and not fixture.optimizer.state
 
 
 def test_full_vjp_rejects_unpassed_four_proof_before_forward(bound_calibration, monkeypatch, tmp_path):

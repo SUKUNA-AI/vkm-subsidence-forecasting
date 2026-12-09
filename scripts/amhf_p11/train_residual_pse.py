@@ -1593,6 +1593,7 @@ def train(args, plan, model, device):
         from scripts.amhf_p12.sparse_train import NativeBatchPipeline
         pipeline = NativeBatchPipeline(device)
     pending = None
+    gradient_route = ExitStack()
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
@@ -1674,6 +1675,12 @@ def train(args, plan, model, device):
         if stagnation is not None:
             finish("STOP_STAGNATION", stagnation=stagnation)
             return
+        if r2 is not None:
+            # Train with exactly the route that the four-group proof and 64-group calibration qualified.
+            from scripts.amhf_p12.hp_gradient_route import production_gradient_route
+
+            route = gradient_route.enter_context(production_gradient_route(model))
+            report["gradient_route"] = route["identity"]
         while completed_epoch < args.epochs:
             model.train()
             order = cursor["sampler_order"]
@@ -1878,6 +1885,7 @@ def train(args, plan, model, device):
     except (torch.OutOfMemoryError, MemoryError) as error:
         finish("STOP_RESOURCE", committed_only=True, failure=str(error))
     finally:
+        gradient_route.close()
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
         if pipeline is not None:

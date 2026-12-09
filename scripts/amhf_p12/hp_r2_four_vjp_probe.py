@@ -16,6 +16,7 @@ import torch
 from scripts.amhf_p12 import hp_r2_gradient_calibration as calibration
 from scripts.amhf_p12.hp_gradient_preflight import PARAMETER_LIMIT, TERM_IDENTITY_LIMIT
 from scripts.amhf_p12.hp_objective import C1_REVISION, _mean_nonnegative, c1_weights
+from scripts.amhf_p12.hp_gradient_route import ROUTE as PRODUCTION_ROUTE, route_identity
 from scripts.amhf_p12.hp_residuals import _digest_model
 
 
@@ -42,6 +43,11 @@ def _candidate_code():
             module = ModuleType(name)
             sys.modules[name] = module
             exec(compile(source, f"{ROUTE_REV}:{path}", "exec"), module.__dict__)
+        # The production route also imports the live files; they must be the pinned blobs.
+        root = Path(__file__).resolve().parents[2]
+        for basename, digest in hashes.items():
+            if sha256((root / f"scripts/amhf_p12/{basename}.py").read_bytes()).hexdigest() != digest:
+                raise ValueError(f"Live {basename} differs from the pinned route revision")
         yield module, hashes
     finally:
         for name, previous in original.items():
@@ -270,7 +276,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
             for index, micros in groups.items():
                 results = {}
                 native = None
-                routes = ["native", "decoder", "linear-layernorm"]
+                routes = ["native", "decoder", "linear-layernorm", PRODUCTION_ROUTE]
                 if index == 1451:
                     routes.insert(1, "native-repeat")
                 for route in routes:
@@ -314,7 +320,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
     after = _digest_model(model)
     if model_digest != after or optimizer.state or _settings(device) != config:
         raise ValueError("Frozen probe changed weights, initialized optimizer state, or changed precision policy")
-    candidates = ("decoder", "linear-layernorm")
+    candidates = ("decoder", "linear-layernorm", PRODUCTION_ROUTE)
     witness = next((row["routes"].get("native-repeat") for row in rows
                     if row["plan_group_index"] == 1451), None)
     repeat_stable = (witness is not None and witness["forward_bitwise_equal"]
@@ -327,6 +333,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                 full_calibration=False, plan_sha256=PLAN, group_index_sha256=INDEX, monitor_sha256=MONITOR,
                 model_before_sha256=model_digest, model_after_sha256=after, optimizer_updates=0,
                 objective_revision=C1_REVISION, route_revision=ROUTE_REV, route_sources_sha256=hashes,
+                route_identity=route_identity(),
                 helper_sha256=sha256(Path(__file__).read_bytes()).hexdigest(), settings=config,
                 elapsed_s=perf_counter() - started, native_repeat_stable=repeat_stable,
                 passed_bounded_routes=passed, groups=rows)
