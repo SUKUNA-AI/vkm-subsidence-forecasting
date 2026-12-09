@@ -12,7 +12,7 @@ def run_fixed_vjp(*args, **kwargs):
         raise ValueError("Set AMHF_R2_FIXED_VJP_PROBE to the pinned local diagnostic")
     path = Path(configured).resolve()
     source = path.read_bytes()
-    if sha256(source).hexdigest() != "d592cc0688f6184179aa8050c9ed8e4822316f7bbb33545323763fe7b486adfd":
+    if sha256(source).hexdigest() != "a94efd5061e61cb4c8739548f4f1ebc92a1099f79790a720a57d3617e55fd6ff":
         raise ValueError("Pinned fixed graph probe bytes differ")
     module = ModuleType("r2_pinned_fixed_four_vjp")
     module.__file__ = str(path)
