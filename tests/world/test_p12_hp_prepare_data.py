@@ -55,3 +55,40 @@ def test_prepare_writes_one_pinned_plan_and_refuses_overwrite(inputs, tmp_path, 
     assert result == bank.read(args.output/'PREPARED.json')
     with pytest.raises(FileExistsError):
         prep.prepare(args)
+
+
+def test_prepare_resumes_interrupted_bundle_and_audits_all_window_sizes(inputs, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts.amhf_p12 import hp_prepare_data as prep
+    from scripts.amhf_p12 import native_bank as bank
+    manifest, checkpoint, _ = inputs
+    monkeypatch.setattr(prep, 'matches_selected_checkpoint', lambda digest: True)
+    args = SimpleNamespace(bank=manifest, checkpoint=checkpoint, output=tmp_path/'resumed',
+                           bank_sha256=bank.pin(manifest)['sha256'], goal_index=None,
+                           goal_index_sha256=None, with_goal=False, goal_per_lane=16,
+                           focus_recipes=24, parent_cap=2, window_updates=3, batch_size=2,
+                           accumulation=1, seed=7, coverage_ledger=None, coverage_ledger_sha256=None)
+    original = prep.build_window
+    calls = 0
+    def interrupted(*a, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError('synthetic interruption')
+        return original(*a, **kw)
+    monkeypatch.setattr(prep, 'build_window', interrupted)
+    with pytest.raises(RuntimeError, match='synthetic interruption'):
+        prep.prepare(args)
+    assert (args.output/'PROGRAM.json').exists()
+    assert not (args.output/'PREPARED.json').exists()
+    result = prep.prepare(args)
+    assert result['status'] == 'PLAN_READY_NOT_TRAINING_READY'
+    assert result['actual_presentations_committed'] == 0
+    assert result['coverage_ledger']['sha256']
+    audit = json.loads((args.output/'WINDOW_AUDIT.json').read_text())
+    assert set(audit['alternative_window_audits']) == {'64', '256', '512'}
+    ledger = json.loads((args.output/'COVERAGE_LEDGER.json').read_text())
+    assert ledger['committed']['presentations'] == 0
+    with pytest.raises(FileExistsError):
+        prep.prepare(args)

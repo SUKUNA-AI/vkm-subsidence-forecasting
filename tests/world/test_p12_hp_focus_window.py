@@ -100,3 +100,26 @@ def test_goal_index_is_bound_to_resume_and_focus_not_double_weighted(inputs, tmp
         build(inputs, focus_recipes=24, goal_replay=one, goal_replay_sha256=sha1, replay_percent=10)
     replay = build(inputs, goal_replay=one, goal_replay_sha256=sha1, replay_percent=10)
     assert replay["coverage"]["base_population"] == 90
+
+
+def test_committed_coverage_drives_next_cycle_without_plan_side_effects(inputs, tmp_path):
+    import hashlib
+    from scripts.amhf_p12 import hp_coverage as coverage
+    first = build(inputs, focus_recipes=24)
+    ledger, _ = coverage.commit_completed(coverage.new_ledger(first), first, update_start=0,
+                                          update_end=len(first["window"]), commit_id="cycle-0")
+    path = tmp_path/"ledger.json"
+    coverage.save_atomic(path, ledger)
+    before = path.read_bytes()
+    second = build(inputs, focus_recipes=24, cycle=1, coverage_ledger=path,
+                   coverage_ledger_sha256=hashlib.sha256(before).hexdigest())
+    first_ids = {row["recipe_id"] for update in first["window"] for batch in update for row in batch["recipes"]}
+    second_ids = {row["recipe_id"] for update in second["window"] for batch in update for row in batch["recipes"]}
+    assert first_ids.isdisjoint(second_ids)
+    assert second["focus"]["cross_cycle"]["selected_previously_seen_recipes"] == 0
+    assert second["focus"]["cross_cycle"]["selected_new_recipes"] == 24
+    assert path.read_bytes() == before
+    carried = coverage.new_ledger(second, previous=ledger)
+    assert carried["committed"] == ledger["committed"]
+    assert carried["planned"]["unique_recipes"] == 24
+    assert carried["progress"]["update_offset"] == 0
