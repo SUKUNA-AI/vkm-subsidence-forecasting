@@ -157,8 +157,40 @@ def test_physicsnemo_full_candidate_uses_the_learned_overlap_and_protects_work(c
                                            model=model.state_dict()))
 
 
+def test_protected_decoder_split_matches_same_combined_coefficients(case):
+    matrix, scale, carrier = case
+    decoder = carrier.binding.decoder
+    rhs = np.random.default_rng(42).standard_normal(matrix.shape[0])
+    coordinate_scale = scale[carrier.permuted_rows]
+    phase = np.arange(len(scale))
+    fine = 1e-5 * coordinate_scale * np.sin(phase)
+    coarse = 1e-5 * coordinate_scale * np.cos(phase)
+    split = decoder.components(rhs, (fine, coarse), separate_overlap=True)
+    combined = decoder.components(rhs, fine + coarse)
+    tolerance = 64 * np.finfo(np.float64).eps * sum(np.linalg.norm(mode) for mode in split.learned_modes)
+    assert np.linalg.norm(combined.learned_complement - split.learned_complement) < tolerance
+    for mode in split.learned_modes:
+        np.testing.assert_allclose(decoder.protected.T @ (matrix @ mode), 0., atol=1e-12)
+
+
+@pytest.fixture
+def deterministic_cuda_neural_graph():
+    import torch
+
+    device = torch.device(os.environ.get("AMHF_P12_TEST_DEVICE", "cpu"))
+    if device.type == "cuda" and torch.are_deterministic_algorithms_enabled():
+        from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
+
+        # The protected decoder comparison uses two graph forwards. Strict
+        # PyTorch mode alone leaves sparse CUDA action order uncontrolled.
+        with fixed_graph_evaluation():
+            yield
+    else:
+        yield
+
+
 @pytest.mark.amhf_model_runtime
-def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case):
+def test_full_domain_decodes_two_odd_protected_modes_in_one_bistride_pass(case, deterministic_cuda_neural_graph):
     import torch
 
     device = os.environ.get("AMHF_P12_TEST_DEVICE", "cpu")
