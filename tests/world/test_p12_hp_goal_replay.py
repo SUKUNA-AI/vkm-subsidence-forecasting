@@ -27,6 +27,7 @@ def test_lane_selection_parent_cap_and_learned_coverage():
             row("e", "p4", "learned", 0., 0.)]
     selected = select_lanes(rows, 1, 1)
     assert {row["recipe_id"] for row in selected} == {"a", "c", "d"}
+    assert select_lanes(list(reversed(rows)), 1, 1) == selected
 
 
 def test_scarce_learned_stage_not_displaced_by_same_parent():
@@ -65,8 +66,14 @@ class Family:
 def test_scan_and_bind_only_cached_admitted_stages():
     family = Family()
     result = scan_family(family, 2)
-    assert result["counts"] == {"eligible": 3, "materialized": 2, "unmaterialized": 1}
-    assert result["selected"] == 2
+    assert {key: result["counts"][key] for key in ("eligible", "materialized", "unmaterialized")} == {
+        "eligible": 3, "materialized": 2, "unmaterialized": 1}
+    assert result["counts"]["materialized_classical"] == 1
+    assert result["counts"]["materialized_learned"] == 1
+    assert result["counts"]["unmaterialized_classical"] == 1
+    assert result["selected"] == result["selected_parent_count"] == 2
+    assert result["materialized_score_distributions"]["absolute_response"][0]["count"] == 2
+    assert result["materialized_score_distributions"]["absolute_response"][0]["maximum"] == 1.0
     doc = dict(schema=SCHEMA, status="FOCUS_INDEX_ONLY", bank={"sha256": "a"},
                operators=[result], total_selected=2)
     assert bind_replay(doc, "a", [family]) == [{2, 3}]

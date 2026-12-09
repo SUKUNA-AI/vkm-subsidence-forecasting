@@ -106,6 +106,28 @@ def _identity(family, index):
                                        "carrier", "operator_sha256", "dt_s", "origin")}
 
 
+def _score_distributions(rows, goal_count):
+    """Bounded per-operator summaries over every materialized admitted stage."""
+    result = {}
+    for metric in ("absolute_response", "scaled_alignment"):
+        values = np.asarray([row[metric] for row in rows], dtype=np.float64).reshape(len(rows), goal_count)
+        metrics = []
+        for goal in range(goal_count):
+            column = values[:, goal]
+            if len(column):
+                quantiles = np.quantile(column, [0., .25, .5, .75, 1.])
+                summary = dict(count=len(column), nonzero=int(np.count_nonzero(column)),
+                               minimum=float(quantiles[0]), p25=float(quantiles[1]),
+                               median=float(quantiles[2]), p75=float(quantiles[3]),
+                               maximum=float(quantiles[4]), mean=float(np.mean(column)))
+            else:
+                summary = dict(count=0, nonzero=0, minimum=None, p25=None, median=None,
+                               p75=None, maximum=None, mean=None)
+            metrics.append(dict(goal_index=goal, **summary))
+        result[metric] = metrics
+    return result
+
+
 def scan_family(family, per_lane):
     if (family.hp_data is None or family.record["split"] != "train"
             or family.record["family"] in PROTECTED):
@@ -120,17 +142,20 @@ def scan_family(family, per_lane):
     teacher = None
     for index in family.supervised_indices():
         identity = _identity(family, index)
+        kind = "learned" if str(identity["stage"]).startswith("model_") else "classical"
         counts["eligible"] += 1
+        counts[f"eligible_{kind}"] += 1
         iterate = family.sample_cached_iterate(index)
         if iterate is None:
             counts["unmaterialized"] += 1
+            counts[f"unmaterialized_{kind}"] += 1
             continue
         counts["materialized"] += 1
+        counts[f"materialized_{kind}"] += 1
         if identity["parent_id"] != previous_parent:
             _, teacher = family.sample(index)
             previous_parent = identity["parent_id"]
         response, alignment = scorer(teacher - iterate)
-        kind = "learned" if str(identity["stage"]).startswith("model_") else "classical"
         rows.append(dict(identity, recipe_index=index, kind=kind,
                          absolute_response=response.tolist(), scaled_alignment=alignment.tolist()))
     selected = select_lanes(rows, len(goals), per_lane)
@@ -149,8 +174,10 @@ def scan_family(family, per_lane):
         row["original_closure_stage_relative"] = relative
     return dict(operator_id=family.record["operator_id"], counts=dict(counts),
                 goal_count=len(goals), nonzero_goal_count=int(np.count_nonzero(np.any(goals, axis=1))),
-                selected=len(selected), selected_rows=selected,
-                selected_by_kind=dict(Counter(row["kind"] for row in selected)))
+                selected=len(selected), selected_parent_count=len({row["parent_id"] for row in selected}),
+                selected_rows=selected, selected_by_kind=dict(Counter(row["kind"] for row in selected)),
+                materialized_score_distributions=_score_distributions(rows, len(goals)),
+                score_distribution_scope="all materialized admitted stages in this operator; operator-local goal indices")
 
 
 def build_index(manifest, expected_sha, per_lane=16):
