@@ -87,6 +87,9 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         for index in eligible:
             row = family.sample_metadata(index)
             compact[index] = {key: row[key] for key in RECIPE_FIELDS}
+            compact[index].update({key: row[key] for key in ("origin", "complexity", "direction", "lineage",
+                                                               "state_sha256") if key in row})
+            compact[index]["operator_id"] = family.record["operator_id"]
             if focus:
                 focus_rows.append(recipe_from_metadata(group_index, index, row, index in selected))
         metadata.append(compact)
@@ -115,8 +118,15 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         focus_report["window_quota_assigned"] = dict(Counter(assignments[key] for key in window_keys))
         focus_report["window_tag_counts"] = dict(Counter(tag for key in window_keys for tag in tags[key]))
         focus_report["window_operator_counts"] = dict(sorted(Counter(key[0] for key in window_keys).items()))
+    def planned_recipe(group, index):
+        key = (active[group], index)
+        row = dict(metadata[key[0]][index])
+        if focus:
+            row.update(focus_assignment=assignments[key], focus_tags=list(tags[key]))
+        return row
+
     runs = [[dict(loader_group=loader_groups[active[group]], indices=indices,
-                  recipes=[metadata[active[group]][index] for index in indices])
+                  recipes=[planned_recipe(group, index) for index in indices])
              for group, indices in update] for update in order]
     if bank.pin(manifest) != source or bank.pin(checkpoint) != weights:
         raise ValueError("Bank or frozen weights changed during planning")

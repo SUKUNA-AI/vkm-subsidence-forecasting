@@ -1,0 +1,57 @@
+from copy import deepcopy
+import pytest
+from scripts.amhf_p12.hp_prepare_data import audit_plan
+from test_p12_hp_focus_window import inputs, build
+
+
+def test_audit_full_plan_windows_and_effective_parents(inputs):
+    plan = build(inputs, focus_recipes=24)
+    audit = audit_plan(plan, 3)
+    assert audit['unique_recipes'] == 24
+    assert sum(w['planned_presentations'] for w in audit['windows']) == 24
+    assert audit['windows'][-1]['cumulative_unique_recipes'] == 24
+    assert audit['max_recipes_per_parent'] <= 2
+    assert audit['effective_parent_count'] <= audit['unique_parents']
+    assert audit['full_bank_recipes'] == 90
+    assert audit['optimizer_updates'] == 0
+
+
+def test_audit_rejects_partial_and_tampered_plans(inputs):
+    partial = build(inputs, focus_recipes=24, updates=1)
+    with pytest.raises(ValueError):
+        audit_plan(partial, 3)
+    plan = build(inputs, focus_recipes=24)
+    changed = deepcopy(plan)
+    changed['window'][0][0]['recipes'][0]['carrier'] = 'B08'
+    with pytest.raises(ValueError):
+        audit_plan(changed, 3)
+    changed = deepcopy(plan)
+    changed['window'][0][0]['recipes'][0]['focus_assignment'] = 'foreign'
+    with pytest.raises(ValueError):
+        audit_plan(changed, 3)
+
+
+def test_prepare_writes_one_pinned_plan_and_refuses_overwrite(inputs, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts.amhf_p12 import hp_prepare_data as prep
+    manifest, checkpoint, _ = inputs
+    monkeypatch.setattr(prep, 'matches_selected_checkpoint', lambda digest: True)
+    from scripts.amhf_p12 import native_bank as bank
+    def put(path, data):
+        with path.open('x') as out:
+            json.dump(data, out, allow_nan=False)
+    monkeypatch.setattr(bank, 'put', put, raising=False)
+    args = SimpleNamespace(bank=manifest, checkpoint=checkpoint, output=tmp_path/'prepared',
+                           bank_sha256=bank.pin(manifest)['sha256'], goal_index=None,
+                           goal_index_sha256=None, with_goal=False, goal_per_lane=16,
+                           focus_recipes=24, parent_cap=2, window_updates=3, batch_size=2,
+                           accumulation=1, seed=7)
+    result = prep.prepare(args)
+    assert result['status'] == 'PLAN_READY_NOT_TRAINING_READY'
+    assert result['selected_recipes'] == 24
+    assert result['model_difficulty'] == 'NOT_MEASURED_BY_PREPARATION'
+    assert result['training_plan'] == bank.pin(args.output/'TRAINING_PLAN.json')
+    assert result == bank.read(args.output/'PREPARED.json')
+    with pytest.raises(FileExistsError):
+        prep.prepare(args)
