@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import torch
 
-from scripts.amhf_p12 import hp_r2_gradient_calibration as calibration, sparse_train
+from scripts.amhf_p12 import hp_r2_gradient_calibration as calibration
 from scripts.amhf_p12.hp_gradient_preflight import PARAMETER_LIMIT, TERM_IDENTITY_LIMIT
 from scripts.amhf_p12.hp_objective import C1_REVISION, _mean_nonnegative, c1_weights
 from scripts.amhf_p12.hp_residuals import _digest_model
@@ -116,32 +116,40 @@ def _projection(vector, intervals):
 
 
 def _micro(model, batch, indices, parameters, fraction, implementation):
-    modes, guards, observations = [], [], []
-    decode, solve = batch._decoded_modes, sparse_train._scales_from_images
+    actions, observations = [], []
+    runtime = sys.modules[batch.loss.__module__]
+    if vars(runtime) is not batch.loss.__func__.__globals__:
+        raise ValueError("The live native loss module does not own its imported runtime globals")
+    objective_type = runtime.SparseObjective
+    protect, solve = objective_type.protected_pair, runtime._scales_from_images
 
-    def capture_modes(*args, **kwargs):
-        values = decode(*args, **kwargs)
-        modes.extend(values)
-        return values
+    def capture_action(physics, fine, coarse, *args, **kwargs):
+        guards = []
 
-    def capture_guard(rhs, images):
-        coefficients = solve(rhs, images)
-        guards.append(coefficients.detach())
-        return coefficients
+        def capture_guard(rhs, images):
+            coefficients = solve(rhs, images)
+            guards.append(coefficients.detach())
+            return coefficients
 
-    with patch.object(batch, "_decoded_modes", capture_modes), patch.object(
-        sparse_train, "_scales_from_images", capture_guard
-    ):
+        with patch.object(runtime, "_scales_from_images", capture_guard):
+            objective, guarded = protect(physics, fine, coarse, *args, **kwargs)
+        actions.append(((fine, coarse), guards, objective, guarded.detach()))
+        return objective, guarded
+
+    with patch.object(objective_type, "protected_pair", capture_action):
         loss = batch.loss(model, indices, epoch=1, reuse_actions=True, hp_config=C1_REVISION,
                           hp_observer=lambda step, obj: observations.append((step, obj)))
-    if len(modes) != 2 or len(guards) != 1 or len(observations) != 1:
-        raise ValueError("The fixed C1 forward must emit two modes and exactly one guarded action")
+    if len(actions) != 1 or len(observations) != 1:
+        raise ValueError(f"{runtime.__name__}: expected one C1 action and observation, "
+                         f"captured {len(actions)} and {len(observations)}")
+    modes, guards, action_objective, guarded = actions[0]
     step, objective = observations[0]
-    if step != 0 or objective.revision != C1_REVISION or loss is not objective.loss:
+    if (len(guards) != 1 or step != 0 or objective is not action_objective
+            or objective.revision != C1_REVISION or loss is not objective.loss):
         raise ValueError("The probe requires the unchanged C1 one-action loss")
     if loss.dtype != torch.float64 or any(mode.dtype != torch.float64 for mode in modes):
         raise ValueError("The probe requires authoritative FP64 mechanics and modal gradients")
-    signature = implementation._digest((loss, *modes, *guards, *objective.terms.values(),
+    signature = implementation._digest((loss, *modes, *guards, guarded, *objective.terms.values(),
                                         *objective.enabled.values(), objective.raw_stage.ratio,
                                         objective.guarded_stage.ratio, objective.raw_parent.ratio,
                                         objective.guarded_parent.ratio, objective.raw_absolute,
@@ -164,7 +172,7 @@ def _micro(model, batch, indices, parameters, fraction, implementation):
     modal = {name: _closure(_vector((direct[i],), (modes[i],)),
                             tuple(_vector((values[i],), (modes[i],)) for values in rows.values()))
              for i, name in enumerate(("fine", "coarse"))}
-    return dict(forward_sha256=signature, identity=identity, modal_closure=modal,
+    return dict(forward_sha256=signature, identity=identity, modal_closure=modal, runtime_module=runtime.__name__,
                 guarded_coefficients=guards[0].tolist()), _vector(direct[2:], parameters), term_vectors
 
 
