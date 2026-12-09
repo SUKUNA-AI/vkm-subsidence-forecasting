@@ -780,9 +780,12 @@ def train(args, plan, model, device):
     r2_sha = getattr(args, "r2_contract_sha256", None)
     calibration_index = getattr(args, "r2_calibration_groups", None)
     calibration_index_sha = getattr(args, "r2_calibration_groups_sha256", None)
+    monitor_repeat = getattr(args, "r2_monitor_repeat", False)
     if (bool(calibration_index) != bool(calibration_index_sha)
             or calibration_index and (not r2_path or not hp_data_only)):
         raise ValueError("R2 gradient calibration requires a pinned group index and data-only execution")
+    if monitor_repeat and (not r2_path or not hp_data_only or calibration_index):
+        raise ValueError("R2 monitor repetition is a separate data-only check")
     r2 = None
     reuse_actions = getattr(args, "reuse_actions", False)
     unroll_steps = getattr(args, "unroll_steps", 0)
@@ -892,10 +895,10 @@ def train(args, plan, model, device):
     elif not out.is_dir():
         raise ValueError("Resume must use the existing checkpoint's run directory")
     build_start = monotonic()
-    roles = ("train",) if calibration_index else ("train", "dev")
+    roles = ("train",) if calibration_index or monitor_repeat else ("train", "dev")
     data = build_groups(plan, model, device, roles, native_sources, args=args)
     group_build_s = monotonic() - build_start
-    if full_dev and not calibration_index and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
+    if full_dev and "dev" in roles and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
         raise ValueError("P12 selection must use the exact B08 development family")
     hp_plan = None
     if hp_prepared:
@@ -959,6 +962,38 @@ def train(args, plan, model, device):
                      prepared_training_plan_sha256=hp_plan.prepared_sha256,
                      r2_contract_sha256=r2_sha, device=str(device))
         put(out / "GRADIENT_CALIBRATION.json", proof)
+        return
+    if monitor_repeat:
+        from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
+        from scripts.amhf_p12.hp_r2_monitor import ANCHOR_TOLERANCE, METRIC_KEYS, evaluate_monitor, score_monitor
+
+        runs = []
+        with fixed_graph_evaluation():
+            for _ in range(2):
+                if stop_requested():
+                    break
+                start = monotonic()
+                snapshot = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+                runs.append(dict(snapshot=snapshot, seconds=monotonic() - start))
+        deltas = {}
+        stable = len(runs) == 2
+        if stable:
+            left, right = (run["snapshot"] for run in runs)
+            score_monitor(right, left)
+            pairs = list(zip(left["rows"], right["rows"], strict=True))
+            for key in METRIC_KEYS:
+                if key == "resolved_gain":
+                    deltas[key] = sum(a[key] != b[key] for a, b in pairs)
+                    stable &= deltas[key] == 0
+                else:
+                    deltas[key] = max(abs(a[key] - b[key]) for a, b in pairs)
+                    stable &= all(abs(a[key] - b[key]) <= ANCHOR_TOLERANCE * max(abs(a[key]), abs(b[key]))
+                                  for a, b in pairs)
+        out.mkdir(parents=True, exist_ok=False)
+        put(out / "MONITOR_REPEAT.json", dict(status="R2_MONITOR_REPEAT_PASS" if stable else "R2_MONITOR_REPEAT_OPEN",
+            optimizer_updates=0, maximum_deltas=deltas, runs=runs, initialization_sha256=initial_sha,
+            prepared_training_plan_sha256=hp_plan.prepared_sha256,
+            numerical_monitor_sha256=r2["numerical_monitor"]["sha256"], r2_contract_sha256=r2_sha, device=str(device)))
         return
     if hp_data_only:
         verify_started = monotonic()
@@ -1078,6 +1113,7 @@ def train(args, plan, model, device):
                           bank_producer_checkpoint_sha256=r2["bank_producer_checkpoint_sha256"],
                           evaluation_incumbent_sha256=r2["evaluation_incumbent"]["sha256"],
                           numerical_monitor_sha256=r2["numerical_monitor"]["sha256"],
+                          evaluation_sparse_action=r2["evaluation_sparse_action"],
                           objective_revision=hp_config, scheduler=asdict(schedule_config),
                           scheduler_revision=scheduler.state_dict()["revision"],
                           accumulation_revision="sample_mean_v1")
@@ -1416,6 +1452,7 @@ def train(args, plan, model, device):
         nonlocal best
         details = {}
         if r2 is not None:
+            from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
             from scripts.amhf_p12.hp_r2_monitor import evaluate_monitor, score_monitor
             from scripts.amhf_p12.hp_schedule import CommittedCoverage
 
@@ -1425,7 +1462,8 @@ def train(args, plan, model, device):
             coverage = hp_plan.coverage_at(offset)
             operators = len({group for update in hp_plan.order[:offset] for group, _ in update})
             observed = CommittedCoverage(offset, coverage["presentations"], coverage["unique_parents"], operators)
-            dev_metrics = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+            with fixed_graph_evaluation():
+                dev_metrics = evaluate_monitor(monitor, model, batch_size=args.batch_size)
             decision = score_monitor(dev_metrics, report["initial_monitor"],
                                      best_score=best if np.isfinite(best) else None)
             quality = decision["score"]
@@ -1473,17 +1511,20 @@ def train(args, plan, model, device):
         report["selected_optimizer_step"] = cursor["completed_steps"]
 
     def r2_b08_control():
+        from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
+
         frozen = report["incumbent"]
-        if frozen["development"] is None:
-            rng = capture_rng(device)
-            try:
-                reference = deepcopy(model)
-                original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
-                reference.load_state_dict(original["model"], strict=True)
-                frozen["development"] = evaluate_full_development(data["dev"], reference, args.batch_size)
-            finally:
-                restore_rng(rng, device)
-        metrics = evaluate_full_development(data["dev"], model, args.batch_size)
+        with fixed_graph_evaluation():
+            if frozen["development"] is None:
+                rng = capture_rng(device)
+                try:
+                    reference = deepcopy(model)
+                    original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
+                    reference.load_state_dict(original["model"], strict=True)
+                    frozen["development"] = evaluate_full_development(data["dev"], reference, args.batch_size)
+                finally:
+                    restore_rng(rng, device)
+            metrics = evaluate_full_development(data["dev"], model, args.batch_size)
         study = adjudicate(metrics, frozen["development"], float("inf"))
         report["b08_controls"] = [*report.get("b08_controls", []),
                                   dict(optimizer_updates=cursor["completed_steps"],
@@ -1515,9 +1556,11 @@ def train(args, plan, model, device):
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
             if r2 is not None:
+                from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
                 from scripts.amhf_p12.hp_r2_monitor import evaluate_monitor
 
-                report["initial_monitor"] = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+                with fixed_graph_evaluation():
+                    report["initial_monitor"] = evaluate_monitor(monitor, model, batch_size=args.batch_size)
                 report["initial"] = report["initial_monitor"]
             elif full_dev:
                 if "architecture_migration" in report:
@@ -1902,6 +1945,7 @@ def cli():
     commands.choices["train"].add_argument("--r2-contract-sha256")
     commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
     commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
+    commands.choices["train"].add_argument("--r2-monitor-repeat", action="store_true")
     commands.choices["train"].add_argument("--plateau-schedule", action="store_true",
         help="Use the single HP warmup/plateau schedule and development stop rules")
     commands.choices["train"].add_argument("--warmup-steps", type=int, default=0)

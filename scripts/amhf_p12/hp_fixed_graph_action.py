@@ -1,5 +1,8 @@
 """Profile-only sparse neural action with a fixed FP32 reduction tree."""
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
 import numpy as np
 import torch
 
@@ -76,3 +79,19 @@ class FixedGraphAction:
                  row_degree_groups=len(groups), max_row_degree=groups[-1][0] if groups else 0)
             for _, matrix, groups in self.plans.values()
         ]
+
+
+@contextmanager
+def fixed_graph_evaluation():
+    """Keep the verified summation order for a frozen assessment scope."""
+    from vkm_world.representations.world0 import structured_pse
+
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    action = FixedGraphAction()
+    try:
+        torch.use_deterministic_algorithms(True)
+        with patch.object(structured_pse, "_graph_spmm", new=action):
+            yield action
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)

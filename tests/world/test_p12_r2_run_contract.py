@@ -72,12 +72,16 @@ def test_r2_contract_requires_qualified_calibration_and_one_wall_clock(tmp_path,
         optimizer_updates=0, diagnostic_groups_completed=64, optimizer_state_empty=True,
         clip_candidate={"q90": 2.5}, training_initialization_sha256=init["sha256"],
         prepared_training_plan_sha256=prepared["sha256"]))
+    monitor_repeat = _pin(tmp_path / "monitor_repeat.json", dict(status="R2_MONITOR_REPEAT_PASS",
+        optimizer_updates=0, device="cuda", initialization_sha256=init["sha256"],
+        prepared_training_plan_sha256=prepared["sha256"], numerical_monitor_sha256=monitor["sha256"]))
     model_path = tmp_path / "model"
     candidate = dict(schema=contract.SCHEMA, run_kind=contract.RUN_KIND, status="DATA_ONLY_CANDIDATE",
         bank_producer_checkpoint_sha256=incumbent["sha256"], evaluation_incumbent=incumbent,
         training_initialization=init, numerical_monitor=monitor, prepared_training_plan=prepared,
         model_seed=261211, sampler_seed=261212, monitor_every_presentations=2048, b08_every_presentations=4096,
-        max_optimizer_updates=1536, max_wall_time_s=3600, run_directory=str(model_path), gradient_calibration=calibration)
+        max_optimizer_updates=1536, max_wall_time_s=3600, run_directory=str(model_path), gradient_calibration=calibration,
+        evaluation_sparse_action="FP32_CANONICAL_ROW_PAIRWISE", numerical_monitor_qualification=monitor_repeat)
     ref = _pin(tmp_path / "run.json", candidate)
     assert contract.load_run_contract(ref["path"], ref["sha256"], data_only=True)["status"] == "DATA_ONLY_CANDIDATE"
     with pytest.raises(ValueError, match="separate qualification"):
