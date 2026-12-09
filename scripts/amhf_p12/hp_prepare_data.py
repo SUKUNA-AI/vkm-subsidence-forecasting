@@ -13,7 +13,7 @@ from scripts.amhf_p12.hp_checkpoint import matches_selected_checkpoint
 from scripts.amhf_p12.hp_coverage import load as load_coverage, new_ledger, plan_identity, save_atomic
 from scripts.amhf_p12.hp_focus import QUOTA_CONFIG
 from scripts.amhf_p12.hp_goal_replay import SCHEMA as GOAL_SCHEMA, build_index
-from scripts.amhf_p12.hp_training_window import build_window
+from scripts.amhf_p12.hp_training_window import build_window, read_monitor
 
 SCHEMA = "vkm.amhf.hp-data-preparation/1"
 AUDIT_WINDOWS = (64, 128, 256, 512)
@@ -27,6 +27,16 @@ def audit_plan(plan, window_updates):
     focus = plan["focus"]
     coverage = plan["coverage"]
     runs = plan["window"]
+    monitor = plan.get("monitor")
+    excluded = {}
+    if monitor:
+        _, monitor_data, excluded = read_monitor(monitor["path"], monitor["sha256"], plan["bank"]["sha256"], plan["seed"])
+        want = dict(parents=monitor_data["fit_parent_count"], recipes=monitor_data["fit_eligible_stage_count"],
+                    operator_links=monitor_data["fit_operator_links"])
+        if (plan.get("fit_eligibility") != want or focus.get("fit_eligibility") != want
+                or plan.get("model_seed") != monitor_data["model_seed"]
+                or plan.get("monitor_seed") != monitor_data["monitor_seed"]):
+            raise ValueError("Training plan changed the monitor seeds or fit population")
     if (coverage["population_scope"] != "FOCUSED_SUBSET" or not coverage["cycle_complete"]
             or plan["optimizer_updates"] != 0 or coverage["offset"] != 0
             or coverage["window_replay_presentations"] != 0 or len(runs) != plan["scheduled_updates"]):
@@ -35,6 +45,7 @@ def audit_plan(plan, window_updates):
     loader_to_operator, operator_to_loader = {}, {}
     parents = Counter()
     total_assignments, total_tags = Counter(), Counter()
+    prefix_parents, prefix_operators = set(), set()
     windows = []
     full_update_size = plan["batch_size"] * plan["accumulation"]
     for start in range(0, len(runs), window_updates):
@@ -57,6 +68,16 @@ def audit_plan(plan, window_updates):
                     if (rid in seen or key in keys or row["carrier"] in {"B08", "B20", "B23"}
                             or row["stage"] is None or row["stage_id"] is None):
                         raise ValueError("Duplicate or protected planned recipe")
+                    if monitor:
+                        if row["parent_id"] in excluded.get(op, ()):
+                            raise ValueError("Planned presentation entered the monitor exclusion closure")
+                        qualified = row.get("goal_qualified")
+                        if (type(qualified) is not bool or qualified != ("goal" in row["focus_tags"])
+                                or qualified and plan.get("goal_replay") is None):
+                            raise ValueError("Planned goal input lacks an exact qualification")
+                        if len(seen) < 4096:
+                            prefix_parents.add((op, row["parent_id"]))
+                            prefix_operators.add(op)
                     seen.add(rid)
                     keys.add(key)
                     parents[row["parent_id"]] += 1
@@ -89,7 +110,7 @@ def audit_plan(plan, window_updates):
             or total_tags != Counter({k:v for k,v in focus["tag_counts"].items() if v})):
         raise ValueError("Actual planned inventory does not match the focus contract")
     effective_parents = len(seen)**2 / sum(n*n for n in parents.values()) if parents else 0.
-    return dict(status="EMPTY_SELECTION" if plan.get("status") == "EMPTY_SELECTION" else "PLANNED_ONLY",
+    result = dict(status="EMPTY_SELECTION" if plan.get("status") == "EMPTY_SELECTION" else "PLANNED_ONLY",
                 selection_reason=plan.get("selection_reason"), window_updates=window_updates, windows=windows,
                 unique_recipes=len(seen), unique_parents=len(parents),
                 effective_parent_count=effective_parents, max_recipes_per_parent=max(parents.values(), default=0),
@@ -99,6 +120,12 @@ def audit_plan(plan, window_updates):
                 quota_config=QUOTA_CONFIG, quota_requested=focus["quota_requested"],
                 quota_assigned=focus["quota_assigned"], quota_deficits=focus["quota_deficits"],
                 tag_counts=focus["tag_counts"], shortfall=focus["shortfall"], optimizer_updates=0)
+    if monitor:
+        result.update(monitor=monitor, fit_eligibility=plan["fit_eligibility"],
+                      first_4096=dict(presentations=min(len(seen), 4096), operator_links=len(prefix_operators),
+                                      unique_parents=len(prefix_parents),
+                                      passes=len(seen) >= 4096 and len(prefix_operators) >= 24 and len(prefix_parents) >= 1000))
+    return result
 
 
 def _publish(path, document):
@@ -107,10 +134,11 @@ def _publish(path, document):
     save_atomic(path, document)
 
 
-def _validate_resumed_plan(plan, source, checkpoint, goal_pin, ledger_pin, args):
+def _validate_resumed_plan(plan, source, checkpoint, goal_pin, ledger_pin, args, monitor_pin=None):
     if (plan["bank"] != source or plan["frozen_checkpoint"] != checkpoint
             or plan["focus_request"]["recipes"] != args.focus_recipes
             or plan["focus_request"]["parent_cap"] != args.parent_cap
+            or plan.get("monitor") != monitor_pin
             or (plan.get("goal_replay") or {}).get("sha256") != (goal_pin or {}).get("sha256")
             or (plan.get("previous_coverage_ledger") or {}).get("sha256") != (ledger_pin or {}).get("sha256")):
         raise ValueError("Resumed training plan differs from the requested preparation contract")
@@ -129,6 +157,11 @@ def prepare(args):
         raise ValueError("Preparation requires the frozen selected checkpoint")
     prior_path = getattr(args, "coverage_ledger", None)
     prior_sha = getattr(args, "coverage_ledger_sha256", None)
+    monitor_path = getattr(args, "monitor", None)
+    monitor_sha = getattr(args, "monitor_sha256", None)
+    monitor_pin, _, _ = read_monitor(monitor_path, monitor_sha, source["sha256"], args.seed)
+    if monitor_pin and args.with_goal:
+        raise ValueError("A monitored fit plan can only use an existing pinned goal index")
     if (bool(args.goal_index) != bool(args.goal_index_sha256) or args.with_goal and args.goal_index
             or bool(prior_path) != bool(prior_sha)
             or min(args.focus_recipes, args.parent_cap, args.window_updates, args.batch_size, args.accumulation) < 1
@@ -155,6 +188,8 @@ def prepare(args):
                             goal_per_lane=args.goal_per_lane, external_goal_index=goal_pin,
                             previous_coverage_ledger=prior_pin, optimizer_updates=0,
                             actual_commit="NOT_PERFORMED_BY_PREPARATION")
+    if monitor_pin:
+        program_document["monitor"] = monitor_pin
     if program.exists():
         if bank.read(program) != program_document:
             raise ValueError("Resume configuration differs from PROGRAM.json")
@@ -173,20 +208,22 @@ def prepare(args):
     plan_path, audit_path = args.output/"TRAINING_PLAN.json", args.output/"WINDOW_AUDIT.json"
     if plan_path.exists():
         plan = bank.read(plan_path)
-        _validate_resumed_plan(plan, source, checkpoint, goal_pin, prior_pin, args)
+        _validate_resumed_plan(plan, source, checkpoint, goal_pin, prior_pin, args, monitor_pin)
     else:
         plan = build_window(args.bank, args.checkpoint, updates=args.focus_recipes, seed=args.seed,
                             batch_size=args.batch_size, accumulation=args.accumulation,
                             goal_replay=goal_path, goal_replay_sha256=goal_pin["sha256"] if goal_pin else None,
                             focus_recipes=args.focus_recipes, focus_parent_cap=args.parent_cap,
-                            coverage_ledger=prior_path, coverage_ledger_sha256=prior_sha)
+                            coverage_ledger=prior_path, coverage_ledger_sha256=prior_sha,
+                            monitor=monitor_path, monitor_sha256=monitor_sha)
         _publish(plan_path, plan)
     audit = audit_plan(plan, args.window_updates)
     audit["alternative_window_audits"] = {str(size): audit_plan(plan, size)
                                            for size in AUDIT_WINDOWS if size != args.window_updates}
     if (bank.pin(args.bank) != source or bank.pin(args.checkpoint) != checkpoint
             or goal_pin is not None and bank.pin(goal_path) != goal_pin
-            or prior_pin is not None and bank.pin(prior_path) != prior_pin):
+            or prior_pin is not None and bank.pin(prior_path) != prior_pin
+            or monitor_pin is not None and bank.pin(monitor_path) != monitor_pin):
         raise ValueError("Preparation inputs changed")
     if audit_path.exists():
         if bank.read(audit_path) != audit:
@@ -211,6 +248,8 @@ def prepare(args):
                   selected_recipes=audit["unique_recipes"], selected_parents=audit["unique_parents"],
                   quota_deficits=audit["quota_deficits"], optimizer_updates=0, actual_presentations_committed=0,
                   model_difficulty="NOT_MEASURED_BY_PREPARATION", independent_holdout="NOT_CREATED")
+    if monitor_pin:
+        result.update(monitor=monitor_pin, fit_eligibility=audit["fit_eligibility"], first_4096=audit["first_4096"])
     _publish(prepared_path, result)
     return result
 
@@ -233,6 +272,8 @@ def main():
     parser.add_argument("--goal-index-sha256")
     parser.add_argument("--coverage-ledger", type=Path)
     parser.add_argument("--coverage-ledger-sha256")
+    parser.add_argument("--monitor", type=Path)
+    parser.add_argument("--monitor-sha256")
     args = parser.parse_args()
     result = prepare(args)
     print(result["status"], result["selected_recipes"], result["selected_parents"], flush=True)
