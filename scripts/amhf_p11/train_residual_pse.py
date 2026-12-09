@@ -40,7 +40,7 @@ from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, S
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.hp_objective import HPObjectiveConfig
-from scripts.amhf_p12.hp_plan_binding import load_hp_plan
+from scripts.amhf_p12.hp_plan_binding import HPCheckpointCoverage, load_hp_plan
 from scripts.amhf_p12.hp_schedule import REVISION as PLATEAU_REVISION, PlateauConfig, WarmupPlateau
 from scripts.amhf_p12.optimizer import build_optimizer
 from scripts.amhf_p12.sampling import (
@@ -882,6 +882,7 @@ def train(args, plan, model, device):
             verified_updates=len(hp_plan.order), verified_presentations=sum(row["stages"] for row in inspected.values()),
             group_build_s=group_build_s, plan_prepare_s=monotonic() - verify_started))
         return
+    coverage_projection = HPCheckpointCoverage.from_plan(hp_plan, out)
     fused = optimized and device.type == "cuda"
     if optimizer_route:
         optimizer, optimizer_manifest = build_optimizer(model, optimizer_route, lr=args.learning_rate,
@@ -957,6 +958,8 @@ def train(args, plan, model, device):
                           reconstruction_revision="R1_CLASSICAL_SINGLE_BLAS_THREAD",
                           objective_revision="HP_FP64_PSEUDO_HUBER_V1",
                           hp_objective=asdict(hp_config))
+    if coverage_projection is not None:
+        run_config.update(coverage_projection.configuration())
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -1033,7 +1036,10 @@ def train(args, plan, model, device):
     if args.resume:
         if args.resume.resolve() != last_path.resolve():
             raise ValueError("Continue from last.pt in its existing run directory")
+        resume_sha = digest(args.resume) if coverage_projection is not None else None
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if resume_sha is not None and digest(args.resume) != resume_sha:
+            raise ValueError("The exact last.pt changed while opening its coverage boundary")
         if (checkpoint["signature"] != model.signature or checkpoint["schema"] != model.schema.manifest()
                 or checkpoint["plan_sha256"] != plan_hash or checkpoint.get("native_bank_sha256") != native_sha):
             raise ValueError("Resume checkpoint changed model configuration or data")
@@ -1093,6 +1099,8 @@ def train(args, plan, model, device):
                 or distinct_warm and report.get("warm_development_receipt_sha256") is None
             ):
                 raise ValueError("Optimizer resume has no committed full-bank incumbent")
+        if coverage_projection is not None:
+            coverage_projection.recover(last_path, resume_sha, checkpoint)
     else:
         report = dict(status="RUNNING", plan_sha256=plan_hash, requested_epochs=args.epochs,
                       parameters=sum(p.numel() for p in model.parameters()), device=str(device),
@@ -1111,14 +1119,17 @@ def train(args, plan, model, device):
                 snapshot[key] = snapshot[key].copy()
         return snapshot, len(report["epochs"]), len(report["development_steps"])
 
-    def checkpoint_at(path):
+    def checkpoint_at(path, *, project_coverage=False):
         hp_commit = {}
         if hp_plan is not None:
             hp_commit["hp_plan_cursor"] = hp_plan.cursor(cursor["completed_steps"]).as_dict()
+        if project_coverage and coverage_projection is not None:
+            hp_commit.update(coverage_projection.checkpoint_fields(cursor["completed_steps"]))
         write_checkpoint(path, dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
             optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), epoch=completed_epoch, best=best,
             plan_sha256=plan_hash, native_bank_sha256=native_sha, run_config=run_config, cursor=cursor,
             rng=capture_rng(device), report=report, **hp_commit))
+        return hp_commit
 
     def publish_initial_boundary():
         parent = out.parent
@@ -1221,9 +1232,11 @@ def train(args, plan, model, device):
     def save_boundary():
         nonlocal durable_step, committed_progress
         progress = snapshot_progress()
-        checkpoint_at(last_path)
+        hp_commit = checkpoint_at(last_path, project_coverage=True)
         durable_step = cursor["completed_steps"]
         committed_progress = progress
+        if coverage_projection is not None:
+            coverage_projection.recover(last_path, digest(last_path), hp_commit)
         finish_initial_receipts()
         finish_selection()
         finish_frontier()
@@ -1397,6 +1410,7 @@ def train(args, plan, model, device):
                 host_evictions_before = getattr(active_cache, "host_evictions", 0)
                 losses = []
                 task_kinds = []
+                actual_microbatches = []
                 optimizer.zero_grad(set_to_none=True)
                 for micro, (group, ids) in enumerate(update):
                     phase_start = monotonic()
@@ -1460,6 +1474,9 @@ def train(args, plan, model, device):
                             weighted_loss.backward()
                         phase_s["backward"] += monotonic() - phase_start
                     losses.append(loss.detach())
+                    if coverage_projection is not None:
+                        actual_microbatches.append(coverage_projection.observe_microbatch(
+                            cursor["next_update"], micro, group, sample_ids.tolist(), data["train"][group].family))
                 losses = torch.stack(losses).tolist()
                 if not all(np.isfinite(losses)):
                     raise NonfiniteTraining("Physical loss became nonfinite")
@@ -1471,6 +1488,11 @@ def train(args, plan, model, device):
                     gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.).item()
                     if not np.isfinite(gradient_norm):
                         raise NonfiniteTraining("Physical gradient norm became nonfinite")
+                if coverage_projection is not None and stop_requested():
+                    optimizer.zero_grad(set_to_none=True)
+                    save_boundary()
+                    finish("PARTIAL_TIMEBOX")
+                    return
                 with torch.profiler.record_function("AMHF.optimizer_step"):
                     optimizer.step()
                 scheduler.step()
@@ -1478,6 +1500,8 @@ def train(args, plan, model, device):
                 phase_s["optimizer"] = monotonic() - phase_start
                 cursor["next_update"] += 1
                 cursor["completed_steps"] += 1
+                if coverage_projection is not None:
+                    coverage_projection.completed(cursor["completed_steps"], actual_microbatches)
                 update_loss = sum(value * count for value, count in zip(losses, loss_weights, strict=True))
                 cursor["loss_sum"] += update_loss
                 cursor["loss_count"] += update_weight

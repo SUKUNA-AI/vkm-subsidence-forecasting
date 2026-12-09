@@ -7,13 +7,14 @@ checkpoint can commit that count.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 
-from scripts.amhf_p12 import native_bank as bank
+from scripts.amhf_p12 import hp_coverage as coverage, native_bank as bank
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.hp_goal_replay import replay_entries
 from scripts.amhf_p12.hp_prepare_data import SCHEMA as PREPARED_SCHEMA, audit_plan
@@ -50,6 +51,8 @@ class BoundHPPlan:
     full_bank_recipes: int
     full_bank_parents: int
     _prefix: tuple[tuple[int, int], ...]
+    plan_path: Path | None = None
+    coverage_ref: tuple[Path, str] | None = None
 
     def cursor(self, next_update=0):
         """Describe a completed prefix, including the terminal offset."""
@@ -134,6 +137,7 @@ def _check_stage(family, index, planned, eligible):
         vector_row = family.hp_data.recipe(index)[1].get("vector_row")
         if type(vector_row) is not int or vector_row < 0:
             raise ValueError("A planned model-generated stage has no saved iterate")
+    return expected
 
 
 def _bind_batches(runs, records, *, batch_size, accumulation, resolve_family):
@@ -221,11 +225,6 @@ def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha25
         if plan["goal_replay"] is not None:
             goal = plan["goal_replay"]
             replay_entries(_read_pinned(goal["path"], goal["sha256"], "HP GOAL_INDEX"), bank_sha256)
-        if (_expected_audit(plan, audit["window_updates"]) != audit
-                or prepared["selected_recipes"] != audit["unique_recipes"]
-                or prepared["selected_parents"] != audit["unique_parents"]
-                or prepared["quota_deficits"] != audit["quota_deficits"]):
-            raise ValueError("HP planned coverage does not match the pinned audit")
         records = source["families"]
         full_recipes = sum(row["tasks"] - row["parent_tasks"] for row in records)
         full_parents = sum(row["parent_tasks"] for row in records)
@@ -233,7 +232,163 @@ def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha25
             raise ValueError("HP coverage denominators disagree with the full TRAIN inventory")
         order, prefix = _bind_batches(plan["window"], records, batch_size=batch_size,
                                       accumulation=accumulation, resolve_family=resolve_family)
+        if (_expected_audit(plan, audit["window_updates"]) != audit
+                or prepared["selected_recipes"] != audit["unique_recipes"]
+                or prepared["selected_parents"] != audit["unique_parents"]
+                or prepared["quota_deficits"] != audit["quota_deficits"]):
+            raise ValueError("HP planned coverage does not match the pinned audit")
+        source_coverage = prepared.get("coverage_ledger")
+        coverage_ref = ((Path(source_coverage["path"]), source_coverage["sha256"])
+                        if source_coverage is not None else None)
         return BoundHPPlan(order, plan_pin["sha256"], prepared_sha256, audit_pin["sha256"],
-                           schedule, full_recipes, full_parents, prefix)
+                           schedule, full_recipes, full_parents, prefix, Path(plan_pin["path"]), coverage_ref)
     except (AttributeError, IndexError, KeyError, TypeError) as error:
         raise ValueError("Malformed HP preparation, plan, audit or loader binding") from error
+
+
+class HPCheckpointCoverage:
+    """A fixed TRAIN plan projected locally from its authoritative last.pt."""
+
+    REVISION = "HP_COVERAGE_CHECKPOINT_V1"
+    PROJECTION_NAME = "RUNTIME_COVERAGE_LEDGER.json"
+    PARENT_FIELD = "hp_coverage_projected_checkpoint_sha256"
+
+    @classmethod
+    def from_plan(cls, bound, output):
+        if bound is None or bound.coverage_ref is None:
+            return None
+        return cls(bound, output)
+
+    def __init__(self, bound, output):
+        self.bound = bound
+        self.path = Path(output) / self.PROJECTION_NAME
+        self.plan = _read_pinned(bound.plan_path, bound.plan_sha256, "HP TRAINING_PLAN")
+        source_path, self.seed_sha256 = bound.coverage_ref
+        if self.path.resolve() == source_path.resolve():
+            raise ValueError("HP checkpoint coverage requires a separate run-local ledger")
+        self.seed = _read_pinned(source_path, self.seed_sha256, "HP prepared coverage ledger")
+        if self.seed.get("schema") != coverage.SCHEMA:
+            raise ValueError("HP prepared coverage has an incompatible schema")
+        if self.seed["committed"]["presentations"] != 0 or self.seed["commits"]:
+            raise ValueError("The fixed HP checkpoint projection currently requires an empty coverage seed")
+        if "identity_revision" not in self.seed:
+            self.seed = coverage.rebind_empty_ledger(self.seed, self.plan)
+        expected = coverage.new_ledger(self.plan)
+        for key in ("identity_revision", "bank", "policy", "plan_identity", "planned", "progress", "committed"):
+            if self.seed.get(key) != expected[key]:
+                raise ValueError("HP prepared coverage does not match the exact zero-actual plan")
+        self.identity = expected["plan_identity"]
+        self.projected_update = 0
+        self.pending = []
+        self.retained = {}
+
+    def configuration(self):
+        return dict(hp_coverage_revision=self.REVISION, hp_coverage_plan_identity=self.identity,
+                    hp_coverage_seed_sha256=self.seed_sha256)
+
+    def observe_microbatch(self, offset, micro, group, indices, family):
+        """Read identity from the executed operator and actual input indices."""
+        planned = self.plan["window"][offset][micro]
+        if (type(group) is not int or group != planned["loader_group"] or indices != planned["indices"]
+                or any(type(index) is not int for index in indices)):
+            raise ValueError("Observed HP microbatch does not match the fixed plan")
+        eligible = family.supervised_indices()
+        actual = []
+        for index, recipe in zip(indices, planned["recipes"], strict=True):
+            metadata = _check_stage(family, index, recipe, eligible)
+            actual.append({**recipe, **metadata})
+        return dict(loader_group=group, indices=list(indices), recipes=actual)
+
+    def completed(self, next_update, actual):
+        """Called only after both optimizer and scheduler complete."""
+        if (next_update != self.projected_update + len(self.pending) + 1
+                or actual != self.plan["window"][next_update - 1]):
+            raise ValueError("Completed HP update is not the next exact observed update")
+        self.pending.append(actual)
+
+    def checkpoint_fields(self, next_update):
+        if next_update != self.projected_update + len(self.pending):
+            raise ValueError("HP checkpoint cursor disagrees with observed completed updates")
+        ledger = self._read_projection()
+        if ledger["progress"]["update_offset"] != self.projected_update:
+            raise ValueError("Run-local HP coverage advanced or disappeared before checkpoint")
+        if self.projected_update:
+            self._matching_receipt(ledger, self.retained["hp_coverage_boundary"],
+                                   self.retained[self.PARENT_FIELD])
+        if not self.pending:
+            return self.retained
+        commit_id = f"{self.bound.plan_sha256}:{self.projected_update}:{next_update}"
+        actual = deepcopy(self.pending)
+        return dict(hp_coverage_boundary=coverage.actual_boundary(self.plan, update_start=self.projected_update,
+                                                                  actual_updates=actual, commit_id=commit_id),
+                    hp_coverage_actual_updates=actual)
+
+    def _read_projection(self):
+        ledger = coverage.load(self.path) if self.path.exists() else self.seed
+        if (ledger.get("identity_revision") != coverage.IDENTITY_REVISION
+                or ledger.get("plan_identity") != self.identity
+                or ledger.get("bank") != self.seed["bank"] or ledger.get("policy") != self.seed["policy"]):
+            raise ValueError("Run-local HP coverage belongs to a different plan or bank")
+        projected = ledger["progress"]["update_offset"]
+        expected = self.bound.cursor(projected)
+        progress = ledger["progress"]["cursor"]
+        committed = ledger["committed"]
+        if (type(progress["update_offset"]) is not int or progress["update_offset"] != projected
+                or progress["schedule_sha256"] != self.bound.schedule_sha256
+                or progress["revision"] != self.plan["coverage"]["revision"]
+                or committed["presentations"] != expected.presentations
+                or committed["unique_recipe_count"] != expected.presentations
+                or len(committed["parents"]) != expected.unique_parents):
+            raise ValueError("Run-local HP coverage disagrees with its exact cursor prefix")
+        return ledger
+
+    def _matching_receipt(self, ledger, boundary, *accepted_shas):
+        if not ledger["commits"]:
+            raise ValueError("Run-local HP coverage lacks a durable receipt")
+        receipt = ledger["commits"][-1]
+        if (any(receipt[key] != boundary[key]
+                for key in ("commit_id", "plan_identity", "payload_sha256", "update_start", "update_end"))
+                or receipt["checkpoint_sha256"] not in accepted_shas
+                or receipt["checkpoint_plan_sha256"] != self.bound.plan_sha256):
+            raise ValueError("Run-local HP coverage receipt differs from the durable checkpoint")
+        return receipt
+
+    def recover(self, checkpoint_path, checkpoint_sha, checkpoint):
+        """Verify and catch up the projection before advancing last.pt again."""
+        cursor = self.bound.restore_cursor(checkpoint["hp_plan_cursor"])
+        ledger = self._read_projection()
+        projected = ledger["progress"]["update_offset"]
+        if projected > cursor.next_update:
+            raise ValueError("Run-local HP coverage is ahead of the checkpoint cursor")
+        boundary = checkpoint.get("hp_coverage_boundary")
+        actual = checkpoint.get("hp_coverage_actual_updates")
+        carried_sha = checkpoint.get(self.PARENT_FIELD)
+        if cursor.next_update == 0:
+            if boundary is not None or actual is not None or carried_sha is not None or ledger["commits"]:
+                raise ValueError("A zero-step HP checkpoint cannot attest committed coverage")
+            return ledger
+
+        if (not isinstance(boundary, dict) or type(actual) is not list
+                or boundary.get("update_end") != cursor.next_update
+                or boundary != coverage.actual_boundary(self.plan, update_start=boundary["update_start"],
+                                                         actual_updates=actual, commit_id=boundary["commit_id"])):
+            raise ValueError("HP checkpoint lacks the exact observed coverage boundary")
+        if carried_sha is not None and (
+                type(carried_sha) is not str or re.fullmatch(r"[a-f0-9]{64}", carried_sha) is None):
+            raise ValueError("HP checkpoint has an invalid projected predecessor SHA")
+        if projected < cursor.next_update:
+            if projected != boundary["update_start"]:
+                raise ValueError("Run-local HP coverage is behind the checkpoint's recoverable range")
+            if not self.path.exists():
+                coverage.save_atomic(self.path, self.seed)
+            ledger, receipt = coverage.commit_completed_atomic(
+                self.path, self.plan, plan_path=self.bound.plan_path, update_start=projected,
+                update_end=cursor.next_update, actual_updates=actual, commit_id=boundary["commit_id"],
+                checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_sha)
+        else:
+            receipt = self._matching_receipt(ledger, boundary, checkpoint_sha, carried_sha)
+        self.projected_update = cursor.next_update
+        self.pending.clear()
+        self.retained = dict(hp_coverage_boundary=deepcopy(boundary), hp_coverage_actual_updates=deepcopy(actual))
+        self.retained[self.PARENT_FIELD] = receipt["checkpoint_sha256"]
+        return ledger
