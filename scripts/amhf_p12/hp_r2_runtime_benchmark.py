@@ -141,7 +141,8 @@ def run_r2_runtime_benchmark(model, batches, bound_plan, bound_monitor, *,
     device = parameters[0].device
     if device.type not in ("cpu", "cuda") or any(p.device != device for p in parameters):
         raise ValueError("The runtime probe requires one CPU or CUDA device")
-    if any(batches[g].device != device for _, micros, _, _ in selected for g, _, _ in micros):
+    device_alias = torch.device("cuda") if device.type == "cuda" and device.index == torch.cuda.current_device() else device
+    if any(batches[g].device not in (device, device_alias) for _, micros, _, _ in selected for g, _, _ in micros):
         raise ValueError("The model and native FIT batches must use the same device")
     if _digest_model(model) != initialization_tensor_sha256:
         raise ValueError("The runtime model differs from its pinned cold initialization")
