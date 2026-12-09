@@ -15,6 +15,12 @@ extern "C" {
 #endif
 
 typedef struct amhf_csr_plan amhf_csr_plan;
+typedef struct amhf_fp64_gather_plan amhf_fp64_gather_plan;
+
+typedef struct amhf_fp64_row {
+    const double *data;
+    uint64_t count;
+} amhf_fp64_row;
 
 enum amhf_status {
     AMHF_OK = 0,
@@ -51,6 +57,16 @@ AMHF_NATIVE_API int32_t amhf_abi_version(void);
 AMHF_NATIVE_API const char *amhf_last_error(void);
 AMHF_NATIVE_API int32_t amhf_query_runtime(int32_t backend, int32_t device, amhf_runtime_info *info);
 AMHF_NATIVE_API int32_t amhf_cuda_probe(int32_t device, int32_t *binary_version, double *value);
+
+/* Copy one ordered batch of verified, immutable FP64 rows into a contiguous
+ * host buffer. The pool persists; the caller thread participates. A plan
+ * accepts one in-flight batch. The caller serializes calls and destruction,
+ * and owns and retains all nonoverlapping buffers through the call. */
+AMHF_NATIVE_API int32_t amhf_fp64_gather_create(int32_t workers, amhf_fp64_gather_plan **output);
+AMHF_NATIVE_API int32_t amhf_fp64_gather_copy(
+    amhf_fp64_gather_plan *plan, const amhf_fp64_row *rows, uint64_t row_count,
+    uint64_t columns, double *output, uint64_t output_count);
+AMHF_NATIVE_API void amhf_fp64_gather_destroy(amhf_fp64_gather_plan *plan);
 
 AMHF_NATIVE_API int32_t amhf_csr_create(
     int32_t rows, int32_t columns, int32_t nonzeros,

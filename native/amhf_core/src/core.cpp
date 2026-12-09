@@ -1,4 +1,5 @@
 #include "core_internal.hpp"
+#include "fp64_gather.hpp"
 #include "trial_cuda.hpp"
 
 #include <algorithm>
@@ -176,6 +177,53 @@ int32_t amhf_cuda_probe(int32_t device, int32_t *binary_version, double *value) 
 #endif
     });
 }
+
+int32_t amhf_fp64_gather_create(int32_t workers, amhf_fp64_gather_plan **output) {
+    return checked([&] {
+        require(output != nullptr, "a gather plan requires an output handle");
+        *output = nullptr;
+        require(workers >= 1 && workers <= 8, "the gather plan accepts one to eight CPU workers");
+        *output = new amhf_fp64_gather_plan(static_cast<std::size_t>(workers));
+    });
+}
+
+int32_t amhf_fp64_gather_copy(
+    amhf_fp64_gather_plan *plan, const amhf_fp64_row *rows, uint64_t row_count,
+    uint64_t columns, double *output, uint64_t output_count) {
+    return checked([&] {
+        constexpr auto max_bytes = std::numeric_limits<std::size_t>::max();
+        require(plan != nullptr && columns > 0 && columns <= max_bytes / sizeof(double),
+                "the gather plan and FP64 row width must be valid");
+        const auto row_bytes = static_cast<std::size_t>(columns) * sizeof(double);
+        require(row_count <= max_bytes / row_bytes && row_count <= max_bytes / sizeof(amhf_fp64_row)
+                && output_count == row_count * columns, "the gather output extent does not match the batch");
+        if (row_count == 0) {
+            return;
+        }
+        require(rows != nullptr && output != nullptr, "a nonempty gather requires input and output buffers");
+        const auto out_start = reinterpret_cast<std::uintptr_t>(output);
+        const auto out_bytes = static_cast<std::size_t>(row_count) * row_bytes;
+        constexpr auto max_address = std::numeric_limits<std::uintptr_t>::max();
+        require(out_start % alignof(double) == 0 && out_bytes <= max_address - out_start,
+                "the gather output address is invalid");
+        const auto out_end = out_start + out_bytes;
+        const auto disjoint = [=](const void *input, std::size_t bytes, std::size_t alignment) {
+            const auto start = reinterpret_cast<std::uintptr_t>(input);
+            return start % alignment == 0 && bytes <= max_address - start
+                && (start + bytes <= out_start || start >= out_end);
+        };
+        const auto input_rows = static_cast<std::size_t>(row_count);
+        require(disjoint(rows, input_rows * sizeof(amhf_fp64_row), alignof(amhf_fp64_row)),
+                "gather row descriptors must not overlap the output");
+        for (const auto &row : std::span(rows, input_rows)) {
+            require(row.data != nullptr && row.count == columns && disjoint(row.data, row_bytes, alignof(double)),
+                    "each input row must be contiguous FP64 and disjoint from the output");
+        }
+        plan->copy(std::span(rows, input_rows), static_cast<std::size_t>(columns), output);
+    });
+}
+
+void amhf_fp64_gather_destroy(amhf_fp64_gather_plan *plan) { delete plan; }
 
 int32_t amhf_csr_create(
     int32_t rows, int32_t columns, int32_t nonzeros,

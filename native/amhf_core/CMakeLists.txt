@@ -4,6 +4,8 @@ project(amhf_native_core LANGUAGES CXX)
 option(AMHF_NATIVE_CUDA "Build the cuSPARSE backend and the CUDA capability probe" OFF)
 
 add_library(amhf_native_core SHARED src/core.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(amhf_native_core PRIVATE Threads::Threads)
 target_compile_features(amhf_native_core PRIVATE cxx_std_20)
 set_target_properties(amhf_native_core PROPERTIES CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN YES)
