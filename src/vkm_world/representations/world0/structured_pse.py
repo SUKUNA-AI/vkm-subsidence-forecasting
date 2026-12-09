@@ -476,7 +476,9 @@ class ResidentPSECarrier:
                     tuple(OwnerSegments.from_owner(owner, self.level_sizes[0], device=self.device)
                           for owner in self._host_owners) if owner_pool_available(self.device) else ()
                 )
-            if self._owner_segments:
+            if self._owner_segments and values.dtype != torch.float64:
+                # The native owner kernel pools FP32/BF16/FP16 only; the full FP64
+                # reference falls back to the exact deterministic index_add mean.
                 return self._owner_segments[field].mean(values, active.contiguous())
         return pooled_rows(values, self._owners[field], active, self.level_sizes[0])
 
