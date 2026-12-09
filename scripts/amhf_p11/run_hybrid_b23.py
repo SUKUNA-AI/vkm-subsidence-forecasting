@@ -68,8 +68,10 @@ class EquilibratedPcg:
             if (partition_mechanics.two_level is None or
                     partition_mechanics.decoder.operator_sha256 != capability.matrix_sha256):
                 raise ValueError("Fixed partition inverses must share the exact qualified SPD carrier")
+            # Capturing the solver here would keep every evicted workset alive until cyclic GC.
+            scale = self.scale
             self.preconditioner = LinearOperator(self.matrix.shape, dtype=self.matrix.dtype,
-                matvec=lambda value: self.scale * partition_mechanics.local_precondition(self.scale * value))
+                matvec=lambda value: scale * partition_mechanics.local_precondition(scale * value))
         self.maxiter = maxiter
         self.diagnostic_interval = diagnostic_interval
         self.last_run = None

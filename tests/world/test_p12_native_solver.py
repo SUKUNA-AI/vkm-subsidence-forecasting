@@ -55,3 +55,43 @@ def test_original_residual_safeguard_uses_both_compatible_modes_and_falls_back_o
     fallback, report = best_residual_modes(a, r, base, [fine, -fine])
     np.testing.assert_allclose(fallback, [.3, 0., 0.])
     assert report["coarse_weight"] == 0.
+
+
+
+def test_evicted_partition_pcg_releases_mechanics_without_cyclic_gc():
+    import gc
+    import weakref
+
+    pytest.importorskip("torch")
+    from scripts.amhf_p12.sparse_train import ResidentCache
+    from vkm_world.representations.world0.pse_full_domain import build_full_domain
+
+    n = 21
+    matrix = sparse.diags([np.ones(n - 1) * -.5, np.arange(2, n + 2), np.ones(n - 1) * -.5],
+                          offsets=[-1, 0, 1], format="csr")
+    protected = sparse.csr_matrix((np.ones(1), ([0], [0])), shape=(n, 1))
+    capability = classify(matrix)
+    cache = ResidentCache(1)
+
+    def build():
+        domain = build_full_domain(matrix, np.arange(n), protected=protected, partition_size=6)
+        pcg = EquilibratedPcg(matrix, capability, 64, partition_mechanics=domain.mechanics)
+        return domain, pcg
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        entry = cache.get_host("first", 1, build)
+        old_pcg = weakref.ref(entry[1])
+        old_mechanics = weakref.ref(entry[0].mechanics)
+        del entry
+        next_entry = cache.get_host("second", 1, build)
+        assert cache.host_evictions == 1
+        assert old_pcg() is None
+        assert old_mechanics() is None
+        rhs = np.linspace(-1., 2., n)
+        answer = next_entry[1](rhs, np.zeros_like(rhs))
+        np.testing.assert_allclose(matrix @ answer, rhs, rtol=2e-11, atol=1e-11)
+    finally:
+        if was_enabled:
+            gc.enable()
