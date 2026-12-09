@@ -97,8 +97,10 @@ def test_host_solver_stages_and_prefetched_training_agree_with_original_system(m
                              coordinate_scale=1. / np.sqrt(matrix.diagonal()),
                              xyz=np.column_stack((dofs, u, u)), protected=np.ones((n, 1)), U=u, Q=None,
                              sample=sample, sample_solver_stage=lambda index: None if index == 0 else stages[index - 1])
-    model = UnifiedPhysicsPSE(width=8, levels=2, processor_size=2, residual_conditioned=True,
-                              full_domain=True).eval()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(8)
+        model = UnifiedPhysicsPSE(width=8, levels=2, processor_size=2, residual_conditioned=True,
+                                  full_domain=True).eval()
     batch = NativeSparseBatch(family, model, torch.device("cpu"), {"loss": {"residual": 1.}},
                               ResidentCache(1024**2), partition_size=6, goal_floor_m=1e-8,
                               native_curriculum=NATIVE_CURRICULUM, execution_policy="resident-fp32")
@@ -136,21 +138,66 @@ def test_host_solver_stages_and_prefetched_training_agree_with_original_system(m
         assert not domain.binding.graph._tensor_cache and not domain.binding._port_tensors
 
         model.zero_grad(set_to_none=True)
+        batch.execution_policy = "resident-bf16-static-hp"
+        carrier, _, physics, *_ = batch.workset(model)
         seen = []
+        packed_residuals, guarded_steps, guarded_residuals = [], [], []
         original_forward = model.forward
+        original_pack = carrier.pack_device
+        original_decode = batch._decoded_modes
+        original_loss = physics.paired_loss
+        original_errors = physics._errors_from_forces
 
         def watch_graph(carrier, prepared, *, fast_graph, **kwargs):
             assert fast_graph and kwargs["neural_precision"] == "bf16-static"
             seen.append(prepared.residual_amplitude.detach().clone())
             return original_forward(carrier, prepared, **kwargs)
 
+        def watch_pack(frames, residual, **kwargs):
+            assert not residual.requires_grad
+            packed_residuals.append(residual.detach().clone())
+            return original_pack(frames, residual, **kwargs)
+
+        def controlled_modes(model, carrier, prepared, physics):
+            fine, coarse = original_decode(model, carrier, prepared, physics)
+            direction = physics.complement(packed_residuals[-1])
+            if len(packed_residuals) == 2:
+                direction = -direction
+            # Forward values control the guard; the graph still reaches the real decoder.
+            return direction + (fine - fine.detach()), coarse - coarse.detach()
+
+        def watch_loss(raw, guarded, rhs, target):
+            guarded_steps.append(guarded.detach().clone())
+            return original_loss(raw, guarded, rhs, target)
+
+        def watch_errors(error, rhs, target, residual, error_force, energy_ref, *, training):
+            guarded_residuals.append(-residual.detach().chunk(2)[1].clone())
+            return original_errors(error, rhs, target, residual, error_force, energy_ref, training=training)
+
         monkeypatch.setattr(model, "forward", watch_graph)
-        batch.execution_policy = "resident-bf16-static-hp"
+        monkeypatch.setattr(carrier, "pack_device", watch_pack)
+        monkeypatch.setattr(batch, "_decoded_modes", controlled_modes)
+        monkeypatch.setattr(physics, "paired_loss", watch_loss)
+        monkeypatch.setattr(physics, "_errors_from_forces", watch_errors)
         with pipe.consume(pipe.submit(batch, selected, epoch=1)) as device_rows:
             rolled = batch.loss(model, selected, epoch=1, device_rows=device_rows, unroll_steps=2)
             assert torch.isfinite(rolled)
             rolled.backward()
-        assert len(seen) == 3 and not torch.equal(seen[0], seen[1])
+        assert len(seen) == len(packed_residuals) == len(guarded_steps) == len(guarded_residuals) == 3
+        assert not torch.equal(seen[0], seen[1])
+        torch.testing.assert_close(seen[1], seen[2], atol=0., rtol=0.)
+        state = bases[selected].copy()
+        for action, (before, update, after) in enumerate(zip(
+                packed_residuals, guarded_steps, guarded_residuals, strict=True)):
+            reference = rhs[selected] - (matrix @ state.T).T
+            np.testing.assert_allclose(before.numpy(), reference, rtol=2e-13, atol=4e-15)
+            state += update.numpy()
+            reference_after = rhs[selected] - (matrix @ state.T).T
+            np.testing.assert_allclose(after.numpy(), reference_after, rtol=2e-13, atol=4e-15)
+            if action == 1:
+                assert torch.count_nonzero(update) == 0
+            else:
+                assert np.all(np.linalg.norm(reference_after, axis=1) < np.linalg.norm(reference, axis=1))
         assert torch.isfinite(model.decode[-1].weight.grad).all()
         assert torch.count_nonzero(model.decode[-1].weight.grad)
     finally:
