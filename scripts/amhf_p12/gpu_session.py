@@ -162,10 +162,17 @@ def check_warm_development(ready, initial, frozen, record):
 def check_long_training(command, ready):
     """Bind the owner-approved run to the full-bank selection and exact learner settings."""
     launch = ready["launch"]
-    reuse_actions = launch.get("reuse_actions", False)
-    if type(reuse_actions) is not bool or command.count("--reuse-actions") != int(reuse_actions):
-        raise ValueError("The FP64 sparse action policy differs from readiness")
-    command = [arg for arg in command if arg != "--reuse-actions"]
+    hp = launch.get("hp_prepared") is not None
+    boolean_options = {"--reuse-actions": launch.get("reuse_actions", False),
+                       "--plateau-schedule": launch.get("plateau_schedule", False),
+                       "--hp-objective": launch.get("hp_objective", False),
+                       "--hp-real-updates-go": hp}
+    if any(type(value) is not bool or command.count(flag) != int(value)
+           for flag, value in boolean_options.items()):
+        raise ValueError("The sparse action policy or HP optimization flags differ from readiness")
+    if not hp and (boolean_options["--plateau-schedule"] or boolean_options["--hp-objective"]):
+        raise ValueError("The HP optimization flags require a bound R1 plan")
+    command = [arg for arg in command if arg not in boolean_options]
     if (len(command) < 3 or command[0] != "train" or (len(command) - 3) % 2
             or launch["selection_policy"] != "p12-full-dev"):
         raise ValueError("The corrected P12 launch requires the full-development training entry")
@@ -175,11 +182,23 @@ def check_long_training(command, ready):
     keys, values = command[3::2], command[4::2]
     supplied = dict(zip(keys, values, strict=True))
     expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()
-                if key != "reuse_actions"}
+                if "--" + key.replace("_", "-") not in boolean_options}
     expected.update({"--bank": ready["bank"]["path"], "--bank-sha256": ready["bank"]["sha256"], "--device": "cuda"})
     initial = ready["warm_initialization"]
     incumbent = ready["incumbent_receipt"]
     frozen = ready.get("immutable_incumbent")
+    if hp:
+        from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
+        if (frozen is not None or not matches_selected_checkpoint(initial["sha256"])
+                or ready.get("source_optimizer_step") != CHECKPOINT_STEP
+                or launch.get("execution_policy") != "resident-fp32-hp"
+                or launch.get("epochs") != 1
+                or any(not boolean_options[flag] for flag in
+                       ("--reuse-actions", "--plateau-schedule", "--hp-objective"))):
+            raise ValueError("HP launch must bind one R1 window and its exact immutable selected incumbent")
+        for key in ("hp_prepared", "hp_development_bank"):
+            if sha(Path(launch[key])) != launch.get(key + "_sha256"):
+                raise ValueError(f"The HP launch input changed: {key}")
     if frozen is not None and (not ready.get("resume_config") or "max_steps" in launch
                                or not 0. < float(launch.get("min_lr_ratio", 0.)) < 1.):
         raise ValueError("The time-limited P12 launch must bind resume settings and a positive scheduler floor")
@@ -195,7 +214,8 @@ def check_long_training(command, ready):
             or record.get("source_optimizer_step") != source_step
             or record.get("plan_sha256") != ready["plan"]["sha256"]
             or record.get("bank_sha256") != ready["bank"]["sha256"]
-            or record.get("development", {}).get("task_count") != 32):
+            or record.get("development", {}).get("task_count") != 32
+            or hp and record.get("development_bank_sha256") != launch.get("hp_development_bank_sha256")):
         raise ValueError("The full B08 evaluation does not bind the exact P12 incumbent")
     if frozen is not None:
         if initial["sha256"] != incumbent_sha:
@@ -216,7 +236,7 @@ def check_long_training(command, ready):
     if admission is not None and sha(Path(admission)) != launch.get("teacher_admission_sha256"):
         raise ValueError("The exact teacher admission changed after readiness")
     for key in ("--bank", "--resume", "--initial-checkpoint", "--incumbent-checkpoint",
-                "--native-library", "--teacher-admission"):
+                "--native-library", "--teacher-admission", "--hp-prepared", "--hp-development-bank"):
         if key in supplied and key in expected:
             supplied[key], expected[key] = (str(Path(path).resolve()) for path in (supplied[key], expected[key]))
     if len(keys) != len(supplied) or supplied != expected:
@@ -227,7 +247,7 @@ def check_long_training(command, ready):
                              warm_source_step=initial.get("source_optimizer_step"))
     return [command[0], str(plan_path), str(model_path),
             *(arg for key in keys for arg in (key, supplied[key])),
-            *(["--reuse-actions"] if reuse_actions else [])]
+            *(flag for flag, enabled in boolean_options.items() if enabled)]
 
 
 def child(manifest_file):

@@ -6,7 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
 from math import cos, pi
 import json
@@ -30,6 +30,10 @@ from pse_elastic_fixture import DT_S, make_elastic_case
 from selection import POLICY as FULL_DEV_POLICY, CURRICULUM, adjudicate, frontier_scores, summarize_development
 from sparse_train import (NativeSparseBatch, NonfiniteTraining, ResidentCache, SparseObjective,
                           capture_rng, clip_fp64_gradients, epoch_schedule, restore_rng, write_checkpoint)
+from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
+from scripts.amhf_p12.hp_objective import HPObjectiveConfig
+from scripts.amhf_p12.hp_plan_binding import load_hp_plan
+from scripts.amhf_p12.hp_schedule import REVISION as PLATEAU_REVISION, PlateauConfig, WarmupPlateau
 from scripts.amhf_p12.optimizer import build_optimizer
 from scripts.amhf_p12.sampling import (
     PROTECTED_TRAIN_CARRIERS, REVISION as STRATIFIED_POLICY, STAGE_REVISION,
@@ -591,12 +595,12 @@ def _manufactured_family(source, plan):
         sample_class=lambda _: "manufactured")
 
 
-def _native_families(path, split):
+def _native_families(path, split, *, operator_keys=None):
     if path is None:
         return []
     from native_bank import load_family
 
-    families = load_family(path, split)
+    families = load_family(path, split, operator_keys=operator_keys)
     if families is None:
         return []
     return [families] if hasattr(families, "matrix") else list(families)
@@ -611,7 +615,13 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
         cache = ResidentCache(args.cache_bytes)
         groups = {}
         for name in roles:
-            exact = _native_families(args.bank, name)
+            development_bank = getattr(args, "hp_development_bank", None)
+            if name == "dev" and development_bank is not None:
+                exact = _native_families(development_bank, "dev", operator_keys={("B08", 1972350)})
+                if len(exact) != 1 or exact[0].task_count != 32:
+                    raise ValueError("The fixed HP regression set requires all 32 B08 DEVELOPMENT tasks")
+            else:
+                exact = _native_families(args.bank, name)
             if name == "train" and any(family.record["family"] in PROTECTED_TRAIN_CARRIERS for family in exact):
                 raise ValueError("Protected B08, B20 and B23 native carriers are excluded from training")
             if args.bank and name != "dev" and not exact:
@@ -751,12 +761,39 @@ def train(args, plan, model, device):
     warmup_steps = getattr(args, "warmup_steps", 0)
     min_lr_ratio = getattr(args, "min_lr_ratio", 0.)
     stale_validation_limit = getattr(args, "stale_validation_limit", 0)
+    plateau_schedule = getattr(args, "plateau_schedule", False)
+    hp_prepared = getattr(args, "hp_prepared", None)
+    hp_prepared_sha = getattr(args, "hp_prepared_sha256", None)
+    hp_dev = getattr(args, "hp_development_bank", None)
+    hp_dev_sha = getattr(args, "hp_development_bank_sha256", None)
+    hp_data_only = getattr(args, "hp_data_only", False)
+    hp_config = HPObjectiveConfig() if getattr(args, "hp_objective", False) else None
     reuse_actions = getattr(args, "reuse_actions", False)
     unroll_steps = getattr(args, "unroll_steps", 0)
     mechanical_prefetch = getattr(args, "prefetch_policy", None) == "mechanical"
     odd_gated = getattr(model, "odd_gated", False)
     hp = execution_policy.endswith("-hp")
     optimized = execution_policy != "reference"
+    if plateau_schedule and (not full_dev or execution_policy != "resident-fp32-hp"
+                             or optimizer_route not in ("adamw-tuned", "soap-adamw")
+                             or stale_validation_limit):
+        raise ValueError("The plateau schedule requires an FP32 HP optimizer route and a single stop policy")
+    if getattr(args, "bank", None) is not None:
+        from scripts.amhf_p12.native_bank import HP_SCHEMA
+        if json.loads(args.bank.read_bytes()).get("schema") == HP_SCHEMA and not hp_prepared:
+            raise ValueError("An HP v4 TRAIN bank requires its exact prepared plan; legacy sampling is disabled")
+    if any((hp_prepared, hp_prepared_sha, hp_dev, hp_dev_sha, hp_data_only, hp_config)):
+        if (not hp_prepared or not hp_prepared_sha or not hp_dev or not hp_dev_sha or not bank_sha
+                or not full_dev or execution_policy != "resident-fp32-hp" or args.epochs != 1
+                or sampler_policy or teacher_admission or manufactured or native_sources):
+            raise ValueError("The HP plan requires an exact bank and B08 pin, one fixed TRAIN window, and no legacy sampler")
+        if digest(hp_dev) != hp_dev_sha:
+            raise ValueError("The exact B08 DEVELOPMENT bank changed")
+        if hp_data_only and args.resume:
+            raise ValueError("HP data-only validation does not resume a training checkpoint")
+        if not hp_data_only and (not plateau_schedule or hp_config is None or not reuse_actions
+                                 or not getattr(args, "hp_real_updates_go", False)):
+            raise ValueError("HP optimizer updates require the qualified objective, schedule and separate owner GO")
     if optimized and not full_dev:
         raise ValueError("Resident precision policies require the whole-domain native curriculum")
     if (sampler_policy or warmup_steps or optimizer_route or unroll_steps or mechanical_prefetch or odd_gated
@@ -779,6 +816,8 @@ def train(args, plan, model, device):
     initial_sha = digest(args.initial_checkpoint) if args.initial_checkpoint else None
     incumbent_source = getattr(args, "incumbent_checkpoint", None)
     incumbent_pin = getattr(args, "incumbent_checkpoint_sha256", None)
+    if hp_prepared and (incumbent_source or incumbent_pin):
+        raise ValueError("The exact HP selected checkpoint is also the immutable incumbent")
     distinct_warm = incumbent_pin is not None and incumbent_pin != initial_sha
     if bool(incumbent_source) != bool(incumbent_pin) or incumbent_source and not full_dev:
         raise ValueError("A separate frozen incumbent requires its exact SHA and full development selection")
@@ -795,6 +834,12 @@ def train(args, plan, model, device):
             raise ValueError("Resume uses the already pinned and evaluated incumbent")
         if not args.resume and (not initial_sha or initial_sha != args.initial_checkpoint_sha256):
             raise ValueError("Pin the exact existing P12 selected checkpoint before any optimizer step")
+    if hp_prepared and not args.resume:
+        saved = torch.load(args.initial_checkpoint, map_location="cpu", weights_only=True)
+        if (not matches_selected_checkpoint(initial_sha) or
+                saved["cursor"].get("completed_steps") != CHECKPOINT_STEP or saved["plan_sha256"] != plan_hash
+                or saved["signature"] != model.signature or saved["schema"] != model.schema.manifest()):
+            raise ValueError("The HP plan requires the immutable v4 incumbent at step 28160 and its original plan")
     if args.resume is None:
         if out.exists() or out.is_symlink():
             raise FileExistsError(out)
@@ -805,6 +850,26 @@ def train(args, plan, model, device):
     group_build_s = monotonic() - build_start
     if full_dev and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
         raise ValueError("P12 selection must use the exact B08 development family")
+    hp_plan = None
+    if hp_prepared:
+        incumbent_sha = digest(out / "incumbent.pt") if args.resume else initial_sha
+        hp_plan = load_hp_plan(hp_prepared, hp_prepared_sha, bank_sha256=bank_sha,
+                               incumbent_sha256=incumbent_sha, bank_path=args.bank,
+                               batch_size=args.batch_size, accumulation=args.accumulation,
+                               resolve_family=lambda group: data["train"][group].family)
+    if hp_data_only:
+        verify_started = monotonic()
+        inspected = []
+        for group, ids in hp_plan.order[0]:
+            batch = data["train"][group]
+            _, _, baselines = batch.prepare_host(ids, epoch=1)
+            inspected.append(dict(group=group, stages=len(baselines), bytes=baselines.nbytes))
+        out.mkdir(parents=True, exist_ok=False)
+        put(out / "TRAINING.json", dict(status="HP_DATA_ONLY_VERIFIED", optimizer_updates=0,
+            bank_sha256=bank_sha, development_sha256=hp_dev_sha, prepared_sha256=hp_prepared_sha,
+            schedule_sha256=hp_plan.schedule_sha256, inspected=inspected, coverage=hp_plan.coverage_at(0),
+            group_build_s=group_build_s, first_update_prepare_s=monotonic() - verify_started))
+        return
     fused = optimized and device.type == "cuda"
     if optimizer_route:
         optimizer, optimizer_manifest = build_optimizer(model, optimizer_route, lr=args.learning_rate,
@@ -813,7 +878,10 @@ def train(args, plan, model, device):
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4,
                                       **({"fused": True} if fused else {}))
         optimizer_manifest = None
-    if full_dev:
+    if plateau_schedule:
+        schedule_config = PlateauConfig(warmup_steps, min_lr_ratio or .125)
+        scheduler = WarmupPlateau(optimizer, schedule_config)
+    elif full_dev:
         def fixed_cosine(step):
             if warmup_steps and step < warmup_steps:
                 return (step + 1) / warmup_steps
@@ -858,6 +926,9 @@ def train(args, plan, model, device):
         run_config.update(min_lr_ratio=min_lr_ratio, scheduler_revision="linear_warmup_cosine_positive_floor")
     if stale_validation_limit:
         run_config["stale_validation_limit"] = stale_validation_limit
+    if plateau_schedule:
+        run_config.update(scheduler_revision=PLATEAU_REVISION, scheduler=asdict(schedule_config),
+                          accumulation_revision="sample_mean_v1")
     if reuse_actions:
         run_config["reuse_actions"] = True
     if optimizer_manifest is not None:
@@ -867,6 +938,12 @@ def train(args, plan, model, device):
     if unroll_steps:
         run_config.update(unroll_steps=unroll_steps,
                           objective_revision="GUARDED_TRUE_RESIDUAL_DETACHED_UNROLL")
+    if hp_plan is not None:
+        run_config.update(hp_prepared_sha256=hp_plan.prepared_sha256, hp_plan_sha256=hp_plan.plan_sha256,
+                          hp_audit_sha256=hp_plan.audit_sha256, hp_schedule_sha256=hp_plan.schedule_sha256,
+                          development_bank_sha256=hp_dev_sha, sampler_revision="fixed_hp_plan_v1",
+                          objective_revision="HP_FP64_PSEUDO_HUBER_V1",
+                          hp_objective=asdict(hp_config))
     result_path = out / "TRAINING.json"
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
@@ -924,7 +1001,10 @@ def train(args, plan, model, device):
             native_strata.append((original, n_predictor) if original < batch.n else None)
 
     def cursor_at(epoch, steps):
-        if task_classes is None:
+        if hp_plan is not None:
+            order = hp_plan.order if epoch == 1 else ()
+            sampler = dict(revision="fixed_hp_plan_v1", schedule_sha256=hp_plan.schedule_sha256)
+        elif task_classes is None:
             order, sampler = epoch_schedule(sizes, plan["seed"], epoch, args.batch_size, args.accumulation,
                                             native_strata=native_strata)
         else:
@@ -977,6 +1057,13 @@ def train(args, plan, model, device):
                 raise ValueError("The checkpoint sampler does not match the operator task population")
             if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
                 raise ValueError("Checkpoint optimizer cursor is outside the sampler")
+            if plateau_schedule and scheduler.updates != cursor["completed_steps"]:
+                raise ValueError("The checkpoint optimizer and schedule updates disagree")
+            if hp_plan is not None:
+                bound_cursor = hp_plan.restore_cursor(checkpoint.get("hp_plan_cursor"))
+                offset = cursor["next_update"] if cursor["epoch"] == 1 else len(hp_plan.order)
+                if bound_cursor.next_update != offset or offset != cursor["completed_steps"]:
+                    raise ValueError("The optimizer and exact HP committed prefix disagree")
             report = checkpoint["report"]
             if selection_migration is not None:
                 report.update(run_config=run_config, selection_migration=selection_migration)
@@ -1012,10 +1099,13 @@ def train(args, plan, model, device):
         return snapshot, len(report["epochs"]), len(report["development_steps"])
 
     def checkpoint_at(path):
+        hp_commit = {}
+        if hp_plan is not None:
+            hp_commit["hp_plan_cursor"] = hp_plan.cursor(cursor["completed_steps"]).as_dict()
         write_checkpoint(path, dict(schema=model.schema.manifest(), signature=model.signature, model=model.state_dict(),
             optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), epoch=completed_epoch, best=best,
             plan_sha256=plan_hash, native_bank_sha256=native_sha, run_config=run_config, cursor=cursor,
-            rng=capture_rng(device), report=report))
+            rng=capture_rng(device), report=report, **hp_commit))
 
     def publish_initial_boundary():
         parent = out.parent
@@ -1146,6 +1236,9 @@ def train(args, plan, model, device):
             decision = adjudicate(dev_metrics, report["incumbent"]["development"], best)
             quality, improved = decision["score"], decision["improved"]
             details["selection"] = decision
+            if plateau_schedule:
+                scheduler.observe(improved=improved, vetoed=bool(decision["vetoes"]))
+                details["scheduler"] = scheduler.state_dict()
         else:
             dev_metrics, _, _ = evaluate(data["dev"], model, args.batch_size, per_operator=args.eval_per_operator)
             quality = dev_metrics["learned_raw"][selection_metric]["p50"]
@@ -1229,7 +1322,9 @@ def train(args, plan, model, device):
                     best = decision["score"]
                 report["incumbent"]["development"] = incumbent_dev
                 put(staged_incumbent_receipt, dict(status="FROZEN_P12_INCUMBENT", policy=FULL_DEV_POLICY,
-                    bank_sha256=bank_sha, plan_sha256=plan_hash, **report["incumbent"]))
+                    bank_sha256=bank_sha, plan_sha256=plan_hash,
+                    **({"development_bank_sha256": hp_dev_sha} if hp_plan is not None else {}),
+                    **report["incumbent"]))
                 report["incumbent"]["receipt_sha256"] = digest(staged_incumbent_receipt)
                 if distinct_warm:
                     warm = torch.load(warm_path, map_location="cpu", weights_only=True)
@@ -1261,6 +1356,9 @@ def train(args, plan, model, device):
             save_boundary()
             if full_dev:
                 put(result_path, report)
+        if plateau_schedule and scheduler.stop_reason is not None:
+            finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
+            return
         stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
         if stagnation is not None:
             finish("STOP_STAGNATION", stagnation=stagnation)
@@ -1276,6 +1374,8 @@ def train(args, plan, model, device):
                     finish(status)
                     return
                 update = order[cursor["next_update"]]
+                loss_weights = [len(ids) for _, ids in update] if plateau_schedule else [1] * len(update)
+                update_weight = sum(loss_weights)
                 update_start = monotonic()
                 phase_s = dict(prepare=0., forward_objective=0., backward=0., optimizer=0.,
                                development=0., checkpoint=0.)
@@ -1330,6 +1430,8 @@ def train(args, plan, model, device):
                             batch_options["unroll_steps"] = unroll_steps
                         if reuse_actions:
                             batch_options["reuse_actions"] = True
+                        if hp_config is not None:
+                            batch_options["hp_config"] = hp_config
                         if pipeline is not None:
                             batch_options["device_rows"] = batch_resources.enter_context(pipeline.consume(current))
                         elif optimized:
@@ -1341,7 +1443,8 @@ def train(args, plan, model, device):
                         phase_s["forward_objective"] += monotonic() - phase_start
                         phase_start = monotonic()
                         with torch.profiler.record_function("AMHF.backward"):
-                            (loss / len(update)).backward()
+                            weighted_loss = loss * (loss_weights[micro] / update_weight) if plateau_schedule else loss / len(update)
+                            weighted_loss.backward()
                         phase_s["backward"] += monotonic() - phase_start
                     losses.append(loss.detach())
                 losses = torch.stack(losses).tolist()
@@ -1362,10 +1465,12 @@ def train(args, plan, model, device):
                 phase_s["optimizer"] = monotonic() - phase_start
                 cursor["next_update"] += 1
                 cursor["completed_steps"] += 1
-                cursor["loss_sum"] += sum(losses)
-                cursor["loss_count"] += len(losses)
+                update_loss = sum(value * count for value, count in zip(losses, loss_weights, strict=True))
+                cursor["loss_sum"] += update_loss
+                cursor["loss_count"] += update_weight
                 validated = (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
-                             and cursor["next_update"] < len(order) and not stop_requested())
+                             and cursor["next_update"] < len(order)
+                             and (plateau_schedule or not stop_requested()))
                 selected = False
                 if validated:
                     phase_start = monotonic()
@@ -1382,7 +1487,7 @@ def train(args, plan, model, device):
                 if full_dev and validated:
                     put(result_path, report)
                 print(json.dumps({"epoch": cursor["epoch"], "step": cursor["completed_steps"],
-                                  "loss": sum(losses) / len(losses), "unclipped_gradient_l2": gradient_norm,
+                                  "loss": update_loss / update_weight, "unclipped_gradient_l2": gradient_norm,
                                   "learning_rate": scheduler.get_last_lr()[0],
                                   **({"prefetch": {"transfer_bytes": pipeline.transferred_bytes,
                                                     "device_slot_reuses": pipeline.reused_device_slots}}
@@ -1393,6 +1498,9 @@ def train(args, plan, model, device):
                                       "host_evictions": getattr(active_cache, "host_evictions", 0) - host_evictions_before}
                                      if full_dev else {})}),
                       flush=True)
+                if validated and plateau_schedule and scheduler.stop_reason is not None:
+                    finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
+                    return
                 if validated:
                     stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
                     if stagnation is not None:
@@ -1419,12 +1527,15 @@ def train(args, plan, model, device):
                 put(result_path, report)
             print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
                               "raw_dev_selection_score": quality, "improved": improved, **control}), flush=True)
+            if plateau_schedule and scheduler.stop_reason is not None:
+                finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
+                return
             stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
             if stagnation is not None:
                 finish("STOP_STAGNATION", stagnation=stagnation)
                 return
         finish("TRAINED")
-    except NonfiniteTraining as error:
+    except (NonfiniteTraining, FloatingPointError) as error:
         finish("STOP_NONFINITE", committed_only=True, failure=str(error))
     except ResidentPrecisionError as error:
         finish("STOP_PRECISION", committed_only=True, failure=str(error))
@@ -1527,6 +1638,16 @@ def cli():
     commands.choices["train"].add_argument("--max-steps", type=int)
     commands.choices["train"].add_argument("--checkpoint-every", type=int, default=1)
     commands.choices["train"].add_argument("--schedule-steps", type=int, help="Fixed cosine schedule horizon")
+    commands.choices["train"].add_argument("--hp-prepared", type=Path)
+    commands.choices["train"].add_argument("--hp-prepared-sha256")
+    commands.choices["train"].add_argument("--hp-development-bank", type=Path)
+    commands.choices["train"].add_argument("--hp-development-bank-sha256")
+    commands.choices["train"].add_argument("--hp-data-only", action="store_true")
+    commands.choices["train"].add_argument("--hp-objective", action="store_true")
+    commands.choices["train"].add_argument("--hp-real-updates-go", action="store_true",
+        help="Separate owner GO for actual parameter updates after HP integration qualification")
+    commands.choices["train"].add_argument("--plateau-schedule", action="store_true",
+        help="Use the single HP warmup/plateau schedule and development stop rules")
     commands.choices["train"].add_argument("--warmup-steps", type=int, default=0)
     commands.choices["train"].add_argument("--min-lr-ratio", type=float, default=0.)
     commands.choices["train"].add_argument("--optimizer-route",

@@ -372,3 +372,42 @@ def test_resident_precision_stop_reports_only_committed_checkpoint(tmp_path, tra
     assert not terminal["development_steps"]
     assert training.digest(output / "last.pt") == terminal["last_checkpoint_sha256"]
     assert training.digest(output / "selected.pt") == terminal["selected_checkpoint_sha256"]
+
+def test_plateau_stop_commits_scheduled_development_before_resume(tmp_path, training_case, monkeypatch):
+    make_args, plan_data, cpu, _ = training_case
+    interrupted, continuous = tmp_path / "plateau-interrupted", tmp_path / "plateau-continuous"
+    settings = dict(execution_policy="resident-fp32-hp", optimizer_route="adamw-tuned",
+                    plateau_schedule=True, warmup_steps=1, min_lr_ratio=.125)
+    real_build = training.build_optimizer
+    stop = False
+
+    def build_armed_optimizer(*args, **kwargs):
+        optimizer, receipt = real_build(*args, **kwargs)
+        step = optimizer.step
+
+        def update_then_request_stop():
+            nonlocal stop
+            step()
+            stop = True
+
+        optimizer.step = update_then_request_stop
+        return optimizer, receipt
+
+    torch.manual_seed(42)
+    with monkeypatch.context() as armed:
+        armed.setattr(training, "build_optimizer", build_armed_optimizer)
+        armed.setattr(training, "stop_requested", lambda: stop)
+        training.train(make_args(interrupted, None, **settings), plan_data, ToyModel(), cpu)
+    first = torch.load(interrupted / "last.pt", weights_only=True)
+    assert first["cursor"]["completed_steps"] == 1
+    assert first["scheduler"]["last_observed_update"] == 1
+    assert first["report"]["development_steps"][-1]["step"] == 1
+
+    training.train(make_args(interrupted, None, resume=True, **settings), plan_data, ToyModel(), cpu)
+    torch.manual_seed(42)
+    training.train(make_args(continuous, None, **settings), plan_data, ToyModel(), cpu)
+    resumed = torch.load(interrupted / "last.pt", weights_only=True)
+    reference = torch.load(continuous / "last.pt", weights_only=True)
+    assert resumed["scheduler"] == reference["scheduler"]
+    assert resumed["cursor"] == reference["cursor"]
+    assert torch.equal(resumed["model"]["weight"], reference["model"]["weight"])

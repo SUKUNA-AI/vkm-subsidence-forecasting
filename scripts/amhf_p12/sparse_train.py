@@ -185,8 +185,8 @@ class SparseObjective:
         errors["residual"] = torch.cat((raw_residual.log1p(), guarded_residual))
         return sum(weight * errors[name] for name, weight in self.weights.items()).mean()
 
-    def protected_pair(self, fine, coarse, rhs, target):
-        """Share fixed RHS and the differentiable error action across the two losses."""
+    def protected_pair(self, fine, coarse, rhs, target, *, hp_config=None, parent_rhs=None):
+        """Keep the original guard and reuse its FP64 actions for the requested objective."""
         with torch.no_grad():
             fine_force, coarse_force, target_force = self.operator(torch.cat((fine, coarse, target))).chunk(3)
             images = torch.stack((fine_force, coarse_force), dim=1)
@@ -211,6 +211,23 @@ class SparseObjective:
         # Around the strict residual scale, keep the direct original-force evaluation.
         if bool(sensitive.any()):
             residual = torch.where(sensitive[:, None], self.operator(values) - paired_rhs, residual)
+        if hp_config is not None:
+            from scripts.amhf_p12.hp_objective import hp_objective, relative_energy, relative_norm
+
+            raw_residual, guarded_residual = (-residual).chunk(2)
+            # The detached coefficients minimize the original residual on
+            # their active set, not energy, motion or preweighted residual.
+            raw_error = error.chunk(2)[0]
+            raw_error_force = error_force.chunk(2)[0]
+            eligible = torch.ones_like(energy_ref, dtype=torch.bool)
+            weighted = relative_norm(raw_residual * self.root_invdiag, rhs * self.root_invdiag)
+            energy = relative_energy((raw_error * raw_error_force).sum(1), energy_ref,
+                                     eligible=eligible)
+            motion = relative_norm(raw_error, target)
+            objective = hp_objective(raw_residual, guarded_residual, rhs, parent_rhs,
+                                     weighted=weighted, energy=energy, motion=motion, goal=None,
+                                     eligible=eligible, config=hp_config)
+            return objective, guarded
         errors = self._errors_from_forces(error, paired_rhs, paired_target, residual, error_force,
                                          energy_ref.repeat(2), training=True)
         return self._paired_weighted_loss(errors), guarded
@@ -688,14 +705,47 @@ class NativeSparseBatch:
             rhs, teacher = self.host_rows(selected) if host_rows is None else host_rows
         arrays = (rhs, teacher)
         if self.native_curriculum:
-            cached = getattr(self.family, "sample_cached_iterate", None) if epoch is not None else None
-            baselines = [cached(index) for index in selected] if cached else [None] * len(selected)
-            if any(baseline is None for baseline in baselines):
-                _, _, (seed, pcg) = self._host_workset()
-                baselines = [self._trial_state(load, index, epoch, seed, pcg) if base is None else base
-                             for base, index, load in zip(baselines, selected, rhs, strict=True)]
+            if getattr(self.family, "hp_data", None) is not None:
+                baselines = self._hp_stage_iterates(selected, rhs, teacher, epoch)
+            else:
+                cached = getattr(self.family, "sample_cached_iterate", None) if epoch is not None else None
+                baselines = [cached(index) for index in selected] if cached else [None] * len(selected)
+                if any(baseline is None for baseline in baselines):
+                    _, _, (seed, pcg) = self._host_workset()
+                    baselines = [self._trial_state(load, index, epoch, seed, pcg) if base is None else base
+                                 for base, index, load in zip(baselines, selected, rhs, strict=True)]
             arrays += (np.stack(baselines),)
         return arrays
+
+    def _hp_stage_iterates(self, selected, rhs, teacher, epoch):
+        from scripts.amhf_p12.hp_storage import MODEL_STAGES, _stage_certificate, _vector_sha
+
+        if epoch is None:
+            raise ValueError("An exact HP recipe requires an explicit epoch")
+        eligible = self.family.supervised_indices()
+        baselines = []
+        workset = None
+        for index, load, solution in zip(selected, rhs, teacher, strict=True):
+            if index not in eligible:
+                raise ValueError("A physical parent is not an HP supervised recipe")
+            _, stage, _ = self.family.hp_data.recipe(index)
+            if stage is None or stage["certificate"]["resolved"] is not True:
+                raise ValueError("An HP recipe lacks a resolved stage certificate")
+            state = self.family.sample_cached_iterate(index)
+            reconstructed = state is None
+            if reconstructed:
+                if stage["stage"] in MODEL_STAGES:
+                    raise ValueError("An HP model-generated recipe must have a materialized iterate")
+                if workset is None:
+                    _, _, workset = self._host_workset()
+                state = self._trial_state(load, index, epoch, *workset)
+            if (state.shape != load.shape or state.dtype != np.float64
+                    or not np.isfinite(state).all() or _vector_sha(state) != stage["iterate_sha256"]):
+                raise ValueError("The exact HP iterate differs from its stage certificate")
+            if reconstructed and not _stage_certificate(self.family.matrix, load, solution, state)["resolved"]:
+                raise ValueError("The reconstructed HP iterate failed original CSR closure")
+            baselines.append(state)
+        return baselines
 
     def prepare(self, model, indices, *, epoch=None, host_rows=None, device_rows=None, retain_staged_frames=False):
         carrier, frame, physics, curriculum, domain, resident_frames = self.workset(model)
@@ -763,7 +813,9 @@ class NativeSparseBatch:
         return tuple(physics.correction(mode.double()) for mode in modes)
 
     def loss(self, model, indices, *, epoch=0, host_rows=None, device_rows=None, unroll_steps=0,
-             reuse_actions=False):
+             reuse_actions=False, hp_config=None, hp_observer=None):
+        if hp_config is not None and (not reuse_actions or self.execution_policy != "resident-fp32-hp"):
+            raise ValueError("The robust objective requires the FP32 HP sparse-action path")
         if type(unroll_steps) is not int or unroll_steps not in (0, 1, 2):
             raise ValueError("Native rollout permits zero, one or two additional corrector steps")
         if unroll_steps and (self.execution_policy not in HP_POLICIES or not self.native_curriculum):
@@ -780,7 +832,14 @@ class NativeSparseBatch:
             fine, coarse = self._decoded_modes(model, carrier, prepared, physics)
             correction_target = target - base
             if reuse_actions:
-                loss, trial = physics.protected_pair(fine, coarse, residual, correction_target)
+                if hp_config is None:
+                    loss, trial = physics.protected_pair(fine, coarse, residual, correction_target)
+                else:
+                    objective, trial = physics.protected_pair(
+                        fine, coarse, residual, correction_target, hp_config=hp_config, parent_rhs=rhs)
+                    if hp_observer is not None:
+                        hp_observer(step, objective)
+                    loss = objective.loss
                 losses.append(loss)
             else:
                 scales = _mode_scales(physics, residual, fine, coarse, packed=self.resident_hot_path)

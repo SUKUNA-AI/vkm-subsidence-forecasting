@@ -41,6 +41,16 @@ if ($ready.launch.execution_policy) {
 if ($ready.launch.reuse_actions -eq $true) {
     $trainingArguments += '--reuse-actions'
 }
+if ($ready.launch.hp_prepared) {
+    if ($ready.launch.plateau_schedule -ne $true -or $ready.launch.hp_objective -ne $true) {
+        throw 'Для DATA-R1 необходимы подтверждённые objective и расписание.'
+    }
+    $trainingArguments += @('--hp-prepared', $ready.launch.hp_prepared,
+        '--hp-prepared-sha256', $ready.launch.hp_prepared_sha256,
+        '--hp-development-bank', $ready.launch.hp_development_bank,
+        '--hp-development-bank-sha256', $ready.launch.hp_development_bank_sha256,
+        '--plateau-schedule', '--hp-objective', '--hp-real-updates-go')
+}
 foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'warmup_steps', 'unroll_steps',
         'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps', 'min_lr_ratio',
         'stale_validation_limit')) {
