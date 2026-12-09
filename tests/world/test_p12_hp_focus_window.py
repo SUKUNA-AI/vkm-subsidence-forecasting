@@ -105,11 +105,12 @@ def test_goal_index_is_bound_to_resume_and_focus_not_double_weighted(inputs, tmp
 def test_committed_coverage_drives_next_cycle_without_plan_side_effects(inputs, tmp_path):
     import hashlib
     from scripts.amhf_p12 import hp_coverage as coverage
+    from test_p12_hp_coverage import _checkpoint_fixture
     first = build(inputs, focus_recipes=24)
-    ledger, _ = coverage.commit_completed(coverage.new_ledger(first), first, update_start=0,
-                                          update_end=len(first["window"]), commit_id="cycle-0")
+    boundary = _checkpoint_fixture(tmp_path, first, update_start=0,
+                                   update_end=len(first["window"]), commit_id="cycle-0")
     path = tmp_path/"ledger.json"
-    coverage.save_atomic(path, ledger)
+    ledger, _ = coverage.commit_completed_atomic(path, first, **boundary)
     before = path.read_bytes()
     second = build(inputs, focus_recipes=24, cycle=1, coverage_ledger=path,
                    coverage_ledger_sha256=hashlib.sha256(before).hexdigest())

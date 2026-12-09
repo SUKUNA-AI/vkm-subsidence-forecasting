@@ -1,21 +1,26 @@
-"""Committed cross-cycle HP coverage; planning alone never changes actual state.
+"""Committed cross-cycle HP coverage with checkpoint-authoritative publication.
 
-The trainer-owned commit boundary is a contiguous range of completed plan
-updates. A commit is validated against the pinned plan and atomically published
-by ``commit_completed_atomic``. No model, optimizer, or numerical shard is used.
+Only exact observed batches in a durable trainer checkpoint can be published
+by ``commit_completed_atomic``. Planning and offline simulation never publish
+actual coverage.
 """
 from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 
 SCHEMA = "vkm.amhf.hp-coverage-ledger/1"
 REVISION = "hp-cross-cycle-coverage/1"
+IDENTITY_REVISION = 2
+BOUNDARY_SCHEMA = "vkm.amhf.hp-coverage-boundary/1"
+CURSOR_SCHEMA = "vkm.amhf.hp-plan-cursor/1"
 DEFICIT_POLICY = "FILL_FROM_UNSEEN_BASE_THEN_REPORT_SHORTFALL"
 PROTECTED = {"B08", "B20", "B23"}
 RARE_TAGS = ("predictor", "small_parent", "small_stage", "hard", "goal", "interface_krylov")
@@ -38,8 +43,8 @@ def _identity_row(update):
             for batch in update]
 
 
-def plan_identity(plan):
-    """Bind semantic order and identities, not host-local artifact paths."""
+def _legacy_plan_identity(plan):
+    """Read compatibility for an empty pre-checkpoint ledger only."""
     if plan.get("schema") != "vkm.amhf.hp-representative-window/1":
         raise ValueError("Coverage requires a registered HP representative window")
     coverage = plan["coverage"]
@@ -54,15 +59,50 @@ def plan_identity(plan):
     return _digest(identity)
 
 
-def _presentation(batch, row):
+def _without_reference_paths(value):
+    if isinstance(value, dict):
+        return {key: _without_reference_paths(item) for key, item in value.items()
+                if not (key == "path" and "sha256" in value)}
+    if isinstance(value, list):
+        return [_without_reference_paths(item) for item in value]
+    return value
+
+
+def _cursor_at(plan, local_offset):
+    coverage = plan["coverage"]
+    return dict(revision=coverage["revision"], schedule_sha256=coverage["schedule_sha256"],
+                update_offset=coverage["offset"] + local_offset)
+
+
+def plan_identity(plan):
+    """Bind the whole verified semantic plan with type-preserving JSON."""
+    if plan.get("schema") != "vkm.amhf.hp-representative-window/1":
+        raise ValueError("Coverage requires a registered HP representative window")
+    window, coverage = plan["window"], plan["coverage"]
+    offset = coverage["offset"]
+    if (type(window) is not list or type(offset) is not int or offset < 0
+            or type(plan["scheduled_updates"]) is not int
+            or plan["scheduled_updates"] != len(window)
+            or type(plan["scheduled_presentations"]) is not int
+            or type(plan["optimizer_updates"]) is not int or plan["optimizer_updates"] != 0
+            or coverage["revision"] != plan["sampler_revision"]):
+        raise ValueError("Invalid planned update counts, revision or offset")
+    incoming = plan.get("incoming_cursor")
+    if (incoming is None and offset != 0
+            or incoming is not None and _encode(incoming) != _encode(_cursor_at(plan, 0))
+            or _encode(coverage["next_cursor"]) != _encode(_cursor_at(plan, len(window)))):
+        raise ValueError("Invalid planned incoming or terminal cursor")
+    if sum(len(_update_rows(update)) for update in window) != plan["scheduled_presentations"]:
+        raise ValueError("Planned presentation count differs from the exact window")
+    return _digest(dict(identity_revision=IDENTITY_REVISION, plan=_without_reference_paths(plan)))
+
+
+def _presentation(row):
     required = ("recipe_id", "parent_id", "operator_id", "origin", "stage", "stage_id", "carrier")
     if any(key not in row for key in required):
         raise ValueError("A coverage presentation is missing required recipe metadata")
-    if (not isinstance(row["recipe_id"], str) or not row["recipe_id"]
-            or not isinstance(row["parent_id"], str) or not row["parent_id"]
-            or not isinstance(row["operator_id"], str) or not row["operator_id"]
-            or not isinstance(row["origin"], str) or not row["origin"]
-            or not row["stage_id"] or row["stage"] is None
+    if (any(type(row[key]) is not str or not row[key] for key in required if key != "stage")
+            or type(row["stage"]) not in (int, str) or row["stage"] == ""
             or row["carrier"] in PROTECTED):
         raise ValueError("Invalid or protected coverage presentation")
     tags = row.get("focus_tags", [])
@@ -75,11 +115,19 @@ def _presentation(batch, row):
 
 
 def _update_rows(update):
+    if type(update) is not list or not update:
+        raise ValueError("A coverage update requires nonempty physical microbatches")
     rows = []
+    group = update[0]["loader_group"]
     for batch in update:
-        if len(batch["indices"]) != len(batch["recipes"]):
-            raise ValueError("Planned indices and recipe metadata differ")
-        rows.extend(_presentation(batch, row) for row in batch["recipes"])
+        indices, recipes = batch["indices"], batch["recipes"]
+        if (type(batch["loader_group"]) is not int or batch["loader_group"] != group or group < 0
+                or type(indices) is not list or type(recipes) is not list or not indices
+                or len(indices) != len(recipes) or any(type(index) is not int or index < 0 for index in indices)):
+            raise ValueError("Invalid loader group or indices for planned coverage")
+        rows.extend(_presentation(row) for row in recipes)
+    if len({row["operator_id"] for row in rows}) != 1:
+        raise ValueError("A coverage update crosses a physical operator binding")
     return rows
 
 
@@ -137,6 +185,7 @@ def new_ledger(plan, *, previous=None, policy_revision=REVISION):
     policy = dict(revision=policy_revision, sampler_revision=plan["sampler_revision"],
                   focus_revision=(plan.get("focus_request") or {}).get("revision"))
     if previous is not None:
+        _check_publishable(previous)
         if (previous.get("schema") != SCHEMA or previous["bank"]["sha256"] != bank_sha
                 or previous["policy"] != policy):
             raise ValueError("Cannot carry coverage across a changed bank or policy")
@@ -149,7 +198,7 @@ def new_ledger(plan, *, previous=None, policy_revision=REVISION):
     if any(row["identity"] == identity for row in plans):
         raise ValueError("This plan is already bound to the coverage ledger")
     plans.append(summary)
-    return dict(schema=SCHEMA, bank=dict(sha256=bank_sha), policy=policy,
+    return dict(schema=SCHEMA, identity_revision=IDENTITY_REVISION, bank=dict(sha256=bank_sha), policy=policy,
                 plan_identity=identity, plans=plans, planned=summary,
                 progress=dict(update_offset=0, cursor=_initial_cursor(plan)),
                 committed=committed, commits=commits,
@@ -158,10 +207,32 @@ def new_ledger(plan, *, previous=None, policy_revision=REVISION):
                 deficit_policy=DEFICIT_POLICY)
 
 
+def rebind_empty_ledger(legacy, plan):
+    """Rebind an exact legacy planned snapshot in memory, never its on-disk bytes."""
+    if (legacy.get("schema") != SCHEMA or "identity_revision" in legacy
+            or legacy["committed"] != _empty_committed() or legacy["commits"]):
+        raise ValueError("Only a legacy empty coverage ledger can be rebound")
+    old_identity = _legacy_plan_identity(plan)
+    summary = dict(identity=old_identity, **_planned_summary(plan))
+    if (legacy["plan_identity"] != old_identity or legacy["planned"] != summary
+            or not legacy["plans"] or legacy["plans"][-1] != summary
+            or legacy["bank"]["sha256"] != plan["bank"]["sha256"]
+            or legacy["progress"] != dict(update_offset=0, cursor=_initial_cursor(plan))):
+        raise ValueError("Legacy empty ledger does not match the explicitly supplied plan")
+    result = deepcopy(legacy)
+    identity = plan_identity(plan)
+    result["identity_revision"] = IDENTITY_REVISION
+    result["plan_identity"] = identity
+    result["planned"]["identity"] = identity
+    result["plans"][-1]["identity"] = identity
+    return result
+
+
 def preferences(ledger):
     """Read-only planning view; it never mutates the committed ledger."""
     if ledger.get("schema") != SCHEMA:
         raise ValueError("Unknown coverage ledger")
+    _check_publishable(ledger)
     return dict(recipe_ids=frozenset(ledger["committed"]["unique_recipes"]),
                 parent_counts=dict(ledger["committed"]["parents"]),
                 max_recipe_repeats=0, parent_presentation_cap=None,
@@ -197,44 +268,64 @@ def _apply(committed, rows):
     return result, new_recipes, repeats
 
 
-def commit_actual(ledger, plan, *, update_start, actual_updates, commit_id):
-    """Commit actual presentations after their updates have completed.
-
-    Returns ``(new_ledger, receipt)``. Retrying the same commit ID and exact
-    payload returns the original ledger and an IDEMPOTENT_RETRY receipt.
-    """
-    if ledger.get("schema") != SCHEMA or ledger["plan_identity"] != plan_identity(plan):
-        raise ValueError("Coverage ledger and current plan identity differ")
-    if (not isinstance(commit_id, str) or not commit_id.strip()
+def _bound_actual(plan, update_start, actual_updates, commit_id):
+    if (type(commit_id) is not str or not commit_id.strip()
             or type(update_start) is not int or update_start < 0
-            or not isinstance(actual_updates, list) or not actual_updates):
+            or type(actual_updates) is not list or not actual_updates):
         raise ValueError("A commit needs an ID and a nonempty actual update range")
     update_end = update_start + len(actual_updates)
     if update_end > len(plan["window"]):
         raise ValueError("Actual updates exceed the pinned plan")
-    expected = [_update_rows(update) for update in plan["window"][update_start:update_end]]
-    actual = [_update_rows(update) for update in actual_updates]
-    if actual != expected:
-        raise ValueError("Actual presentations differ from the pinned plan order or metadata")
-    rows = [row for update in actual for row in update]
-    payload_sha256 = _digest(dict(plan_identity=ledger["plan_identity"], update_start=update_start,
-                                  update_end=update_end, presentations=rows))
+    try:
+        # Match batches, indices and all recipe metadata. JSON bytes preserve
+        # distinctions such as 0 vs false and 48 vs "48".
+        rows = [row for update in actual_updates for row in _update_rows(update)]
+        if _encode(actual_updates) != _encode(plan["window"][update_start:update_end]):
+            raise ValueError("Actual presentations differ from the pinned plan order or metadata")
+    except (KeyError, TypeError) as error:
+        raise ValueError("Malformed actual coverage microbatch") from error
+    identity = plan_identity(plan)
+    boundary = dict(schema=BOUNDARY_SCHEMA, commit_id=commit_id, plan_identity=identity,
+                    update_start=update_start, update_end=update_end)
+    boundary["payload_sha256"] = _digest(dict(boundary=boundary, actual_updates=actual_updates))
+    return boundary, rows
+
+
+def actual_boundary(plan, *, update_start, actual_updates, commit_id):
+    """Build the trainer's evidence to write alongside actual batches in last.pt."""
+    boundary, _ = _bound_actual(plan, update_start, actual_updates, commit_id)
+    return boundary
+
+
+def _commit(ledger, plan, boundary, rows, proof=None):
+    if (ledger.get("schema") != SCHEMA or ledger.get("identity_revision") != IDENTITY_REVISION
+            or ledger["plan_identity"] != boundary["plan_identity"]):
+        raise ValueError("Coverage ledger and current plan identity differ")
+    commit_id = boundary["commit_id"]
+    update_start, update_end = boundary["update_start"], boundary["update_end"]
+    payload_sha256 = boundary["payload_sha256"]
+    proof = {} if proof is None else proof
     for old in ledger["commits"]:
         if old["commit_id"] == commit_id:
-            if old["payload_sha256"] != payload_sha256:
-                raise ValueError("Commit ID was already used for a different payload")
+            if (old["payload_sha256"] != payload_sha256
+                    or any(old.get(key) != value for key, value in proof.items())
+                    or (not proof and "checkpoint_sha256" in old)):
+                raise ValueError("Commit ID was already used for a different payload or checkpoint")
             return ledger, dict(old, status="IDEMPOTENT_RETRY")
+        if proof and old.get("checkpoint_sha256") == proof["checkpoint_sha256"]:
+            raise ValueError("Checkpoint is already bound to another coverage commit")
     progress = ledger["progress"]
-    if progress["update_offset"] != update_start:
-        raise ValueError("Commit must resume at the exact uncommitted update offset")
+    start = dict(update_offset=update_start, cursor=_cursor_at(plan, update_start))
+    if _encode(progress) != _encode(start):
+        raise ValueError("Commit must resume at the exact uncommitted update offset and sampler cursor")
     committed, new_recipes, repeats = _apply(ledger["committed"], rows)
-    coverage = plan["coverage"]
-    cursor = dict(revision=coverage["revision"], schedule_sha256=coverage["schedule_sha256"],
-                  update_offset=coverage["offset"] + update_end)
+    cursor = _cursor_at(plan, update_end)
+    if not proof:
+        committed["status"] = "SIMULATED_COVERAGE"
     receipt = dict(commit_id=commit_id, plan_identity=ledger["plan_identity"],
                    update_start=update_start, update_end=update_end, payload_sha256=payload_sha256,
                    presentations=len(rows), new_recipes=new_recipes, repeats=repeats,
-                   cursor=cursor, status="COMMITTED")
+                   cursor=cursor, status="COMMITTED" if proof else "SIMULATED_ACTUAL", **proof)
     result = deepcopy(ledger)
     result["committed"] = committed
     result["commits"] = [*ledger["commits"], receipt]
@@ -242,16 +333,32 @@ def commit_actual(ledger, plan, *, update_start, actual_updates, commit_id):
     return result, receipt
 
 
-def commit_completed(ledger, plan, *, update_start, update_end, commit_id):
-    """Trainer assertion that this exact planned update range has completed."""
-    if type(update_end) is not int or not 0 <= update_start < update_end <= len(plan["window"]):
-        raise ValueError("Invalid completed update range")
-    return commit_actual(ledger, plan, update_start=update_start,
-                         actual_updates=plan["window"][update_start:update_end], commit_id=commit_id)
+def commit_actual(ledger, plan, *, update_start, actual_updates, commit_id):
+    """Simulate a coverage projection from explicit exact batches in memory."""
+    boundary, rows = _bound_actual(plan, update_start, actual_updates, commit_id)
+    return _commit(ledger, plan, boundary, rows)
+
+
+def _check_publishable(document):
+    if document.get("schema") != SCHEMA:
+        return
+    committed, receipts = document["committed"], document["commits"]
+    if committed == _empty_committed() and not receipts:
+        return
+    if (document.get("identity_revision") != IDENTITY_REVISION or not receipts
+            or committed["status"] != "COMMITTED_COVERAGE"
+            or any(row["status"] != "COMMITTED" or not _is_sha(row.get("checkpoint_sha256"))
+                   or not _is_sha(row.get("checkpoint_plan_sha256")) for row in receipts)):
+        raise ValueError("Publishing actual coverage requires a durable checkpoint for every commit")
+
+
+def _is_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
 def save_atomic(path, ledger):
     """Publish a complete JSON snapshot; an old snapshot survives failures."""
+    _check_publishable(ledger)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -274,6 +381,7 @@ def load(path):
         document = json.load(stream)
     if document.get("schema") != SCHEMA:
         raise ValueError("Unknown coverage ledger schema")
+    _check_publishable(document)
     return document
 
 
@@ -307,14 +415,56 @@ class _exclusive:
         self.handle.close()
 
 
-def commit_completed_atomic(path, plan, *, update_start, update_end, commit_id):
-    """Serialize writers, reload, commit once, and atomically replace the ledger."""
-    path = Path(path)
+def _checkpoint_proof(checkpoint_path, checkpoint_sha256, plan_path, plan, boundary, actual_updates):
+    import torch
+
+    checkpoint_path = Path(checkpoint_path)
+    if checkpoint_path.name != "last.pt" or not _is_sha(checkpoint_sha256):
+        raise ValueError("Coverage requires an exact SHA-256 of the durable trainer last.pt")
+    raw_checkpoint = checkpoint_path.read_bytes()
+    if sha256(raw_checkpoint).hexdigest() != checkpoint_sha256:
+        raise ValueError("Coverage checkpoint SHA-256 differs")
+    plan_bytes = Path(plan_path).read_bytes()
+    if _encode(json.loads(plan_bytes)) != _encode(plan):
+        raise ValueError("Coverage plan bytes contain a different semantic plan")
+    plan_sha = sha256(plan_bytes).hexdigest()
+    checkpoint = torch.load(BytesIO(raw_checkpoint), map_location="cpu", weights_only=True)
+    end = boundary["update_end"]
+    prefix = [row for update in plan["window"][:end] for row in _update_rows(update)]
+    expected_cursor = dict(schema=CURSOR_SCHEMA, plan_sha256=plan_sha, next_update=end,
+                           presentations=len(prefix), unique_parents=len({row["parent_id"] for row in prefix}),
+                           terminal=end == len(plan["window"]))
+    try:
+        run = checkpoint["run_config"]
+        complete_steps = checkpoint["cursor"]["completed_steps"]
+        if (run["hp_plan_sha256"] != plan_sha or run["bank_sha256"] != plan["bank"]["sha256"]
+                or run["hp_schedule_sha256"] != plan["coverage"]["schedule_sha256"]
+                or type(complete_steps) is not int or complete_steps != _cursor_at(plan, end)["update_offset"]
+                or _encode(checkpoint["hp_plan_cursor"]) != _encode(expected_cursor)
+                or _encode(checkpoint["hp_coverage_boundary"]) != _encode(boundary)
+                or _encode(checkpoint["hp_coverage_actual_updates"]) != _encode(actual_updates)
+                or not all(isinstance(checkpoint[key], dict) for key in ("model", "optimizer", "scheduler", "rng"))):
+            raise ValueError("Durable checkpoint does not attest the exact coverage boundary")
+    except (KeyError, TypeError) as error:
+        raise ValueError("Durable checkpoint lacks the exact coverage boundary") from error
+    return dict(checkpoint_sha256=checkpoint_sha256, checkpoint_plan_sha256=plan_sha)
+
+
+def commit_completed_atomic(path, plan, *, update_start, update_end, actual_updates, commit_id,
+                            checkpoint_path, checkpoint_sha256, plan_path):
+    """Project one real checkpoint boundary into a separate atomic ledger."""
+    boundary, rows = _bound_actual(plan, update_start, actual_updates, commit_id)
+    if type(update_end) is not int or boundary["update_end"] != update_end:
+        raise ValueError("Coverage update_end differs from the actual range")
+    path = Path(path).resolve()
+    plan_path = Path(plan_path).resolve()
+    if path in (plan_path, Path(checkpoint_path).resolve(), plan_path.with_name("COVERAGE_LEDGER.json")):
+        raise ValueError("Coverage projection requires a separate runtime output path")
+    proof = _checkpoint_proof(checkpoint_path, checkpoint_sha256, plan_path, plan, boundary, actual_updates)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _exclusive(path):
         current = load(path) if path.exists() else new_ledger(plan)
-        result, receipt = commit_completed(current, plan, update_start=update_start,
-                                           update_end=update_end, commit_id=commit_id)
+        result, receipt = _commit(current, plan, boundary, rows, proof)
         if receipt["status"] == "COMMITTED":
             save_atomic(path, result)
         return result, receipt

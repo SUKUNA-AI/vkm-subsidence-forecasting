@@ -4,7 +4,7 @@
 
 `scripts/amhf_p12/hp_coverage.py` хранит фактически завершённые предъявления HP DATA-R1 независимо от планирования. Создание `TRAINING_PLAN.json`, `WINDOW_AUDIT.json` или нового focused subset не меняет committed coverage и не выполняет optimizer updates.
 
-Схема: `vkm.amhf.hp-coverage-ledger/1`. Политика: `hp-cross-cycle-coverage/1`. Ledger привязан к bank SHA-256, sampler/focus revisions и семантическому `plan_identity`, который включает порядок recipe IDs, но не host-local пути.
+Схема: `vkm.amhf.hp-coverage-ledger/1`. Политика: `hp-cross-cycle-coverage/1`. Ledger привязан к bank SHA-256, sampler/focus revisions и семантическому `plan_identity`, который закрепляет весь состав, порядок, счётчики и курсоры плана. Host-local пути к закреплённым по SHA файлам исключаются из семантического хеша. Поле identity_revision=2 отличает новую привязку.
 
 ## Planned и actual
 
@@ -18,24 +18,30 @@
 
 ## Граница commit для trainer
 
-Trainer остаётся владельцем основного цикла. После фактического завершения непрерывного диапазона updates он вызывает:
+Trainer собирает фактически выполненные микропакеты непрерывного диапазона. Состав микропакета включает loader group, индексы и исходную запись каждого рецепта. Типы индексов, тип метки стадии и весь физический контекст сверяются с той же позицией закреплённого плана.
+
+1. После успешного optimizer/scheduler boundary сформировать hp_coverage_boundary вызовом actual_boundary(plan, update_start=..., actual_updates=..., commit_id=...).
+2. Записать в тот же контрольный снимок last.pt поля hp_coverage_boundary и hp_coverage_actual_updates. Второе хранит ограниченный диапазон фактически предъявленных микропакетов. Снимок сохраняет также штатные optimizer, scheduler, RNG, run_config, cursor и hp_plan_cursor.
+3. После атомарной публикации last.pt вычислить SHA-256 его байтов. В отдельный файл runtime-coverage.json спроецировать диапазон через commit_completed_atomic. Helper прочитает и проверит закреплённые байты контрольного снимка и файла плана.
 
 ```python
 from scripts.amhf_p12.hp_coverage import commit_completed_atomic
 
 ledger, receipt = commit_completed_atomic(
-    ledger_path, plan,
-    update_start=0,
-    update_end=completed_updates,
-    commit_id=stable_window_commit_id,
+    runtime_ledger_path, plan, plan_path=training_plan_path,
+    update_start=first_actual_update, update_end=last_actual_update_exclusive,
+    actual_updates=actual_batches, commit_id=stable_window_commit_id,
+    checkpoint_path=last_checkpoint_path, checkpoint_sha256=durable_checkpoint_sha256,
 )
 ```
 
-`commit_completed` — чистый вариант без файла. `commit_actual` дополнительно принимает фактические `actual_updates` и требует точного совпадения порядка и metadata с планом. Нельзя засчитать пропущенные, переупорядоченные или иностранные recipes.
+Сбой до записи last.pt оставляет прежнюю границу. Сбой после last.pt и до обновления журнала восстанавливается чтением этого checkpoint, извлечением его actual_batches и повторной проекцией с тем же commit ID. Сбой после записи обоих файлов возвращает IDEMPOTENT_RETRY при совпадении checkpoint SHA и полного payload. Чужой checkpoint, иной payload и зазор между offset отклоняются. Проекцию нужно завершить до публикации следующего last.pt, иначе последний checkpoint не содержит пропущенного диапазона.
 
-Commit начинается только с текущего незакрытого offset. Один `commit_id` с тем же payload возвращает `IDEMPOTENT_RETRY` без двойного учёта; тот же ID с другим payload отклоняется. Изменение bank, policy, plan identity или metadata отклоняется.
+Файл журнала перечитывается внутри блокировки и атомарно заменяется после flush/fsync. При ошибке записи прежняя версия сохраняется. commit_actual предназначен для симуляции из явно переданных батчей в памяти. save_atomic и загрузчик журнала отклоняют такую симуляцию как доказательство фактического покрытия.
 
-Файл сериализуется через lock, повторно читается внутри lock и атомарно заменяется после flush/fsync. При ошибке записи прежняя полная версия сохраняется. После прерывания trainer повторяет незакоммиченный диапазон с тем же stable commit ID.
+### Пустые журналы прежней версии
+
+Старое значение schema остаётся читаемым для журналов без предъявлений. Опубликованный COVERAGE_LEDGER.json не перезаписывается. rebind_empty_ledger(legacy, explicitly_pinned_plan) проверяет прежний идентификатор, полный сводный состав и стартовый курсор, затем возвращает новую привязку для отдельного файла. Прежние непустые журналы требуют отдельной реконструкции по фактическим checkpoint и автоматически не мигрируются.
 
 ## Следующий focused цикл
 
