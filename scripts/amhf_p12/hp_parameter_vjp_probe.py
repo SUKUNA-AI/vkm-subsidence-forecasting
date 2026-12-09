@@ -202,11 +202,27 @@ def _run(bank_path, plan_path, checkpoint_path, threads, block_rows, scopes):
                     # FP64-head outputs carry exact FP32 values; compare those bits.
                     signature = _digest((*modal, *(value.float() for value in neural), *terms.values()))
                     native = receipts["native"][len(cases)] if scope != "native" else None
-                    if native and signature != native["forward_sha256"]:
+                    # A higher-precision route must reproduce its own forward, not the FP32 bits.
+                    higher = scope in (FP64_SIGNED_ROUTE, FP64_REFERENCE_ROUTE)
+                    if native and not higher and signature != native["forward_sha256"]:
                         raise ValueError(f"FP32/FP64 forward bits changed in {scope}, recipe {index}")
                     started = perf_counter()
                     audit = audit_vjp(loss, terms, modal, neural, named, roles, decoder_input=hidden[0])
                     backward_s = perf_counter() - started
+                    repeat_equal = None
+                    if higher:
+                        del loss, objective, terms
+                        modal.clear(); neural.clear(); hidden.clear()
+                        observed = []
+                        batch.loss(model, [index], epoch=1, hp_config=config, reuse_actions=True,
+                                   hp_observer=lambda step, result: observed.append(result))
+                        objective, = observed
+                        terms = {name: _mean_nonnegative(values) * config.weights()[name]
+                                 for name, values in objective.terms.items()
+                                 if bool(objective.enabled[name].any()) and values.requires_grad}
+                        repeat = _digest((*modal, *(value.float() for value in neural), *terms.values()))
+                        repeat_equal = repeat == signature
+                        loss = None
                     certificate = family.hp_data.metadata(index)["stage_certificate"]
                     closure = certificate["original_closure_stage_relative"]
                     passed = (
@@ -219,8 +235,11 @@ def _run(bank_path, plan_path, checkpoint_path, threads, block_rows, scopes):
                         and audit["term_identity_relative"] <= TERM_IDENTITY_LIMIT
                         and audit["full_graph_to_head_replay"]["exactly_equal"]
                         and audit["head_replay_repeat"]["exactly_equal"]
+                        and repeat_equal is not False
                     )
                     cases.append(dict(index=index, stage=stage, accepted=passed, forward_sha256=signature,
+                                      forward_repeat_equal=repeat_equal,
+                                      forward_equal_native=None if native is None else signature == native["forward_sha256"],
                                       original_fp64_closure=closure, forward_s=forward_s, audit_backward_s=backward_s,
                                       selected_linear_count=sum(type(x) is torch.nn.Linear for x in selected.values()),
                                       executed_linear_count=sum(row["kind"] == "linear" and row["eligible"] > 0
