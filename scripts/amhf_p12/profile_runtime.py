@@ -190,6 +190,20 @@ def compare_development(args, data, original, report):
                   selected_sha256=rows[int(decision["improved"])]["sha256"])
 
 
+def trace_development_repeat(args, data, original, report):
+    from scripts.amhf_p12.hp_checkpoint import matches_selected_checkpoint
+    from scripts.amhf_p12.trace_b08_repeat import diagnose_repeat
+
+    if not matches_selected_checkpoint(args.checkpoint_sha256):
+        raise ValueError("The B08 repeat diagnostic requires the exact frozen selected checkpoint")
+    model, device = native_profile_model(args, data, original)
+    development = build_groups(data, model, device, ("dev",), args=args)["dev"]
+    if len(development) != 1:
+        raise ValueError("The B08 repeat diagnostic requires one frozen carrier")
+    report.update(mode="B08_FIXED_BATCH_REPEAT_TRACE", status="FINISHED",
+                  diagnostic=diagnose_repeat(development[0], model))
+
+
 def select_matched_rows(selected, allowed, width):
     parent_count, eligible = allowed
     family = selected.family
@@ -396,7 +410,10 @@ def profile(args):
         torch.use_deterministic_algorithms(True)
     if args.capture_fixed_objective and not (args.capture_step and args.matched_reuse):
         raise ValueError("Fixed FP64 objective capture requires matched reuse and an active capture step")
-    if args.compare_development or args.matched_reuse:
+    if args.trace_b08_repeat and (args.trace_b08_plan_sha256 is None or
+                                  sha(args.plan) != args.trace_b08_plan_sha256):
+        raise ValueError("The B08 repeat diagnostic requires the exact development plan SHA-256")
+    if args.compare_development or args.matched_reuse or args.trace_b08_repeat:
         data = json.loads(args.plan.read_bytes())
         original = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
         args.output.mkdir(parents=True, exist_ok=False)
@@ -409,6 +426,8 @@ def profile(args):
         put(output, report)
         if args.compare_development:
             compare_development(args, data, original, report)
+        elif args.trace_b08_repeat:
+            trace_development_repeat(args, data, original, report)
         else:
             profile_matched_reuse(args, data, original, report, output)
         put(output, report)
@@ -585,6 +604,8 @@ if __name__ == "__main__":
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--matched-reuse", action="store_true", help="Compare the original and reused FP64 actions")
     modes.add_argument("--compare-development", type=Path, help="Compare exact candidate weights on all 32 B08 tasks")
+    modes.add_argument("--trace-b08-repeat", action="store_true", help="Trace frozen B08 development rows 24 and 25")
+    cli.add_argument("--trace-b08-plan-sha256")
     cli.add_argument("--compare-checkpoint-sha256")
     cli.add_argument("--development-batch-size", type=int, default=2)
     cli.add_argument("--teacher-admission", type=Path)
