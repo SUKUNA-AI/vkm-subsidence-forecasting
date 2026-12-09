@@ -25,6 +25,7 @@ from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, PROTECTED_TRAIN_CAR
 PLAN_SCHEMA = "vkm.amhf.hp-representative-window/1"
 CURSOR_SCHEMA = "vkm.amhf.hp-plan-cursor/1"
 IDENTITY_FIELDS = (*RECIPE_FIELDS, "origin", "complexity", "direction", "lineage", "state_sha256")
+ALTERNATIVE_AUDIT_WINDOWS = (64, 256, 512)
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,22 @@ def _read_pinned(path, digest, label):
     if not isinstance(result, dict):
         raise ValueError(f"{label} must be a JSON object")
     return result
+
+
+def _expected_audit(plan, window_updates):
+    primary = audit_plan(plan, window_updates)
+    quota_config = plan["focus"].get("quota_config")
+    if quota_config is None:
+        primary.pop("quota_config", None)
+        return primary
+    primary.setdefault("quota_config", quota_config)
+    alternatives = {}
+    for size in ALTERNATIVE_AUDIT_WINDOWS:
+        if size != window_updates:
+            alternative = audit_plan(plan, size)
+            alternative.setdefault("quota_config", quota_config)
+            alternatives[str(size)] = alternative
+    return {**primary, "alternative_window_audits": alternatives}
 
 
 def _check_stage(family, index, planned, eligible):
@@ -204,7 +221,7 @@ def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha25
         if plan["goal_replay"] is not None:
             goal = plan["goal_replay"]
             replay_entries(_read_pinned(goal["path"], goal["sha256"], "HP GOAL_INDEX"), bank_sha256)
-        if (audit_plan(plan, audit["window_updates"]) != audit
+        if (_expected_audit(plan, audit["window_updates"]) != audit
                 or prepared["selected_recipes"] != audit["unique_recipes"]
                 or prepared["selected_parents"] != audit["unique_parents"]
                 or prepared["quota_deficits"] != audit["quota_deficits"]):

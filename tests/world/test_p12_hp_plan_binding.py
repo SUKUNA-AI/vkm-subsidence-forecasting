@@ -156,6 +156,31 @@ def test_reject_resealed_audit_that_disagrees_with_plan(prepared):
         _load(prepared)
 
 
+def test_bind_and_check_alternative_window_audits(prepared):
+    path, receipt, _, _ = prepared
+    plan_path = Path(receipt["training_plan"]["path"])
+    audit_path = Path(receipt["window_audit"]["path"])
+    plan = bank.read(plan_path)
+    config = plan["focus"].setdefault("quota_config", {"revision": "hp-focus-r1-quotas/1"})
+    receipt["training_plan"] = _write(plan_path, plan)
+
+    def at_size(size):
+        summary = hp_prepare_data.audit_plan(plan, size)
+        summary.setdefault("quota_config", config)
+        return summary
+
+    audit = {**at_size(2), "alternative_window_audits": {str(s): at_size(s) for s in (64, 256, 512)}}
+    receipt["window_audit"] = _write(audit_path, audit)
+    _write(path, receipt)
+    assert _load(prepared).coverage_at(0)["planned_presentations"] == 23
+
+    audit["alternative_window_audits"]["256"]["unique_parents"] += 1
+    receipt["window_audit"] = _write(audit_path, audit)
+    _write(path, receipt)
+    with pytest.raises(ValueError, match="pinned audit"):
+        _load(prepared)
+
+
 def test_native_update_rejects_resealed_oversize_microbatch(prepared):
     def edit(plan):
         left, right = next(update for update in plan["window"] if len(update) == 2)
