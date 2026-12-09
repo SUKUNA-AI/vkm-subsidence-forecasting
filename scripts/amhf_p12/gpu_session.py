@@ -94,6 +94,8 @@ def authorize(args):
                 or sha(smoke_path) != lease_provider["sha256"]):
             raise ValueError("The requested shared GPU lease provider differs from readiness")
         args.command = check_long_training(args.command, ready)
+        if ready["launch"].get("r2_contract"):
+            return authorize_r2_wall_time(args, ready, now, git_head)
         grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
                      starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
                      wall_s=36000, reserve_mib=1024, max_reservation_mib=15360,
@@ -163,6 +165,7 @@ def check_long_training(command, ready):
     """Bind the owner-approved run to the full-bank selection and exact learner settings."""
     launch = ready["launch"]
     hp = launch.get("hp_prepared") is not None
+    r2 = launch.get("r2_contract") is not None
     boolean_options = {"--reuse-actions": launch.get("reuse_actions", False),
                        "--plateau-schedule": launch.get("plateau_schedule", False),
                        "--hp-objective": launch.get("hp_objective", False),
@@ -184,6 +187,10 @@ def check_long_training(command, ready):
     expected = {"--" + key.replace("_", "-"): str(value) for key, value in launch.items()
                 if "--" + key.replace("_", "-") not in boolean_options}
     expected.update({"--bank": ready["bank"]["path"], "--bank-sha256": ready["bank"]["sha256"], "--device": "cuda"})
+    if r2:
+        if not hp or not boolean_options["--reuse-actions"] or boolean_options["--hp-objective"] or boolean_options["--plateau-schedule"]:
+            raise ValueError("R2 requires its fixed C1 and coverage scheduler without legacy switches")
+        return check_r2_training(command, ready, plan_path, model_path, keys, supplied, expected, boolean_options)
     initial = ready["warm_initialization"]
     incumbent = ready["incumbent_receipt"]
     frozen = ready.get("immutable_incumbent")
@@ -248,6 +255,82 @@ def check_long_training(command, ready):
     return [command[0], str(plan_path), str(model_path),
             *(arg for key in keys for arg in (key, supplied[key])),
             *(flag for flag, enabled in boolean_options.items() if enabled)]
+
+
+def check_r2_training(command, ready, plan_path, model_path, keys, supplied, expected, switches):
+    from scripts.amhf_p12.hp_r2_contract import checked_file, load_run_contract
+
+    launch = ready["launch"]
+    contract = load_run_contract(launch["r2_contract"], launch["r2_contract_sha256"], data_only=False)
+    if (model_path != Path(contract["run_directory"]).resolve()
+            or contract["max_optimizer_updates"] != launch.get("max_steps")
+            or launch.get("optimizer_route") != "adamw-tuned"
+            or launch.get("execution_policy") != "resident-fp32-hp" or launch.get("epochs") != 1):
+        raise ValueError("The R2 launch differs from the only authorized single-run contract")
+    for role in ("hp_prepared", "hp_development_bank", "native_library"):
+        checked_file({"path": launch[role], "sha256": launch[role + "_sha256"]}, role)
+    if "--resume" in supplied:
+        expected["--resume"] = str(model_path / "last.pt")
+        if not ready.get("resume_config"):
+            raise ValueError("R2 continuation needs its exact signed launch configuration")
+    for key in ("--bank", "--resume", "--native-library", "--hp-prepared", "--hp-development-bank", "--r2-contract"):
+        if key in supplied and key in expected:
+            supplied[key], expected[key] = (str(Path(value).resolve()) for value in (supplied[key], expected[key]))
+    if len(keys) != len(supplied) or supplied != expected:
+        raise ValueError("Requested R2 options differ from qualified readiness")
+    if "--resume" in supplied:
+        import torch
+
+        if (model_path / "R2_TERMINAL_STOP.json").exists():
+            raise ValueError("The single R2 training run has already reached its terminal state")
+        initial = contract["training_initialization"]["sha256"]
+        incumbent = contract["evaluation_incumbent"]["sha256"]
+        last = Path(supplied["--resume"])
+        pin = sha(last)
+        state = torch.load(last, map_location="cpu", weights_only=True)
+        report = state.get("report", {})
+        if (sha(last) != pin or sha(model_path / "INITIALIZATION.pt") != initial
+                or sha(model_path / "incumbent.pt") != incumbent
+                or state.get("run_config") != ready["resume_config"]
+                or report.get("training_initialization", {}).get("checkpoint_sha256") != initial
+                or report.get("incumbent", {}).get("checkpoint_sha256") != incumbent):
+            raise ValueError("R2 continuation lost its exact checkpoint lineage or initialization")
+    return [command[0], str(plan_path), str(model_path),
+            *(arg for key in keys for arg in (key, supplied[key])),
+            *(flag for flag, enabled in switches.items() if enabled)]
+
+
+def authorize_r2_wall_time(args, ready, now, git_head):
+    """Reserve one start, then permit only a resume inside its fixed wall horizon."""
+    from scripts.amhf_p12.hp_r2_contract import load_run_contract
+
+    launch = ready["launch"]
+    pin = launch["r2_contract_sha256"]
+    contract = load_run_contract(launch["r2_contract"], pin, data_only=False)
+    model_path = Path(args.command[2]).resolve()
+    marker = model_path.parent / "R2_RUN_START.json"
+    if "--resume" in args.command:
+        record = read(marker)
+        if record.get("contract_sha256") != pin:
+            raise ValueError("The existing single-run marker belongs to a different contract")
+        start = datetime.fromisoformat(record["starts_at"])
+        if not start.tzinfo or start > now:
+            raise ValueError("The first R2 start time is invalid")
+    else:
+        if model_path.exists() or model_path.is_symlink():
+            raise ValueError("A second fresh R2 start is not permitted")
+        start = now
+        write_new_grant(marker, dict(contract_sha256=pin, starts_at=start.isoformat()))
+    deadline = start + timedelta(seconds=contract["max_wall_time_s"])
+    remaining = int((deadline - now).total_seconds())
+    if remaining <= 310:
+        raise ValueError("The fixed R2 wall-time budget is exhausted")
+    grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR", starts_at=now.isoformat(),
+                 deadline=deadline.isoformat(), wall_s=remaining, reserve_mib=1024, max_reservation_mib=15360,
+                 authority="Explicit owner invocation for the single pinned R2 run",
+                 public_commit=git_head, ready_sha256=sha(args.ready))
+    write_new_grant(args.grant, grant)
+    return grant
 
 
 def child(manifest_file):

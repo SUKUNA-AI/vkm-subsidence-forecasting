@@ -142,6 +142,7 @@ def test_fully_committed_focus_inventory_returns_explicit_empty_window(inputs, t
     import hashlib
     from scripts.amhf_p12 import hp_coverage as coverage
     from scripts.amhf_p12.hp_prepare_data import audit_plan
+    from test_p12_hp_coverage import _checkpoint_fixture
 
     path = tmp_path/"ledger.json"
     ledger = None
@@ -155,10 +156,13 @@ def test_fully_committed_focus_inventory_returns_explicit_empty_window(inputs, t
         if plan["status"] == "EMPTY_SELECTION":
             empty = plan
             break
-        ledger, _ = coverage.commit_completed(coverage.new_ledger(plan, previous=ledger), plan,
-                                              update_start=0, update_end=len(plan["window"]),
-                                              commit_id=f"cycle-{cycle}")
-        coverage.save_atomic(path, ledger)
+        cycle_dir = tmp_path / f"cycle-{cycle}"
+        cycle_dir.mkdir()
+        path = cycle_dir / "ledger.json"
+        coverage.save_atomic(path, coverage.new_ledger(plan, previous=ledger))
+        boundary = _checkpoint_fixture(cycle_dir, plan, update_start=0, update_end=len(plan["window"]),
+                                       commit_id=f"cycle-{cycle}")
+        ledger, _ = coverage.commit_completed_atomic(path, plan, **boundary)
         completed_cycles += 1
 
     assert completed_cycles > 0

@@ -17,7 +17,7 @@ import re
 from scripts.amhf_p12 import hp_coverage as coverage, native_bank as bank
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.hp_goal_replay import replay_entries
-from scripts.amhf_p12.hp_prepare_data import SCHEMA as PREPARED_SCHEMA, audit_plan
+from scripts.amhf_p12.hp_prepare_data import AUDIT_WINDOWS, SCHEMA as PREPARED_SCHEMA, audit_plan
 from scripts.amhf_p12.hp_storage import MODEL_STAGES, STRICT_LIMIT
 from scripts.amhf_p12.hp_training_window import RECIPE_FIELDS
 from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, PROTECTED_TRAIN_CARRIERS
@@ -98,15 +98,18 @@ def _read_pinned(path, digest, label):
     return result
 
 
-def _expected_audit(plan, window_updates):
+def _expected_audit(plan, window_updates, published=None):
     primary = audit_plan(plan, window_updates)
     quota_config = plan["focus"].get("quota_config")
     if quota_config is None:
         primary.pop("quota_config", None)
         return primary
     primary.setdefault("quota_config", quota_config)
+    # Old R1 receipts predate the added 128-update diagnostic. The R2 monitor
+    # contract always requires all windows of the current preparation revision.
+    formats = AUDIT_WINDOWS if plan.get("monitor") or str(128) in (published or {}) else ALTERNATIVE_AUDIT_WINDOWS
     alternatives = {}
-    for size in ALTERNATIVE_AUDIT_WINDOWS:
+    for size in formats:
         if size != window_updates:
             alternative = audit_plan(plan, size)
             alternative.setdefault("quota_config", quota_config)
@@ -175,7 +178,7 @@ def _bind_batches(runs, records, *, batch_size, accumulation, resolve_family):
 
 
 def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha256,
-                 batch_size, accumulation, resolve_family, bank_path=None):
+                 batch_size, accumulation, resolve_family, bank_path=None, sampler_seed=None):
     """Check one R1 prepared plan against independently pinned trainer inputs.
 
     The resolver must return the actual NativeFamily at the trainer's
@@ -196,6 +199,8 @@ def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha25
             raise ValueError("HP preparation does not bind the exact bank and incumbent")
         plan_pin, audit_pin = prepared["training_plan"], prepared["window_audit"]
         plan = _read_pinned(plan_pin["path"], plan_pin["sha256"], "HP TRAINING_PLAN")
+        if sampler_seed is not None and (type(plan.get("seed")) is not int or plan["seed"] != sampler_seed):
+            raise ValueError("The HP training plan sampler seed differs from the R2 launch contract")
         audit = _read_pinned(audit_pin["path"], audit_pin["sha256"], "HP WINDOW_AUDIT")
         source_path = prepared["bank"]["path"] if bank_path is None else bank_path
         source = _read_pinned(source_path, bank_sha256, "HP TRAIN bank")
@@ -232,7 +237,7 @@ def load_hp_plan(prepared_path, prepared_sha256, *, bank_sha256, incumbent_sha25
             raise ValueError("HP coverage denominators disagree with the full TRAIN inventory")
         order, prefix = _bind_batches(plan["window"], records, batch_size=batch_size,
                                       accumulation=accumulation, resolve_family=resolve_family)
-        if (_expected_audit(plan, audit["window_updates"]) != audit
+        if (_expected_audit(plan, audit["window_updates"], audit.get("alternative_window_audits")) != audit
                 or prepared["selected_recipes"] != audit["unique_recipes"]
                 or prepared["selected_parents"] != audit["unique_parents"]
                 or prepared["quota_deficits"] != audit["quota_deficits"]):

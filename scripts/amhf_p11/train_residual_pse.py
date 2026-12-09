@@ -776,12 +776,41 @@ def train(args, plan, model, device):
     hp_dev_sha = getattr(args, "hp_development_bank_sha256", None)
     hp_data_only = getattr(args, "hp_data_only", False)
     hp_config = HPObjectiveConfig() if getattr(args, "hp_objective", False) else None
+    r2_path = getattr(args, "r2_contract", None)
+    r2_sha = getattr(args, "r2_contract_sha256", None)
+    calibration_index = getattr(args, "r2_calibration_groups", None)
+    calibration_index_sha = getattr(args, "r2_calibration_groups_sha256", None)
+    if (bool(calibration_index) != bool(calibration_index_sha)
+            or calibration_index and (not r2_path or not hp_data_only)):
+        raise ValueError("R2 gradient calibration requires a pinned group index and data-only execution")
+    r2 = None
     reuse_actions = getattr(args, "reuse_actions", False)
     unroll_steps = getattr(args, "unroll_steps", 0)
     mechanical_prefetch = getattr(args, "prefetch_policy", None) == "mechanical"
     odd_gated = getattr(model, "odd_gated", False)
     hp = execution_policy.endswith("-hp")
     optimized = execution_policy != "reference"
+    if r2_path or r2_sha:
+        from scripts.amhf_p12.hp_objective import C1_REVISION
+        from scripts.amhf_p12.hp_r2_contract import load_run_contract
+
+        if (not r2_path or not r2_sha or not hp_prepared or not hp_prepared_sha or hp_config is not None
+                or plateau_schedule or unroll_steps or warmup_steps or min_lr_ratio or stale_validation_limit
+                or args.initial_checkpoint or args.initial_checkpoint_sha256
+                or getattr(args, "incumbent_checkpoint", None) or getattr(args, "incumbent_checkpoint_sha256", None)):
+            raise ValueError("R2 requires the C1 single-action contract and independent checkpoint roles")
+        r2 = load_run_contract(r2_path, r2_sha, data_only=hp_data_only)
+        prepared_pin = r2["prepared_training_plan"]
+        if Path(prepared_pin["path"]).resolve() != hp_prepared.resolve() or prepared_pin["sha256"] != hp_prepared_sha:
+            raise ValueError("R2 prepared TRAIN plan differs from the single-run contract")
+        if (args.batch_size, args.accumulation) != (2, 4):
+            raise ValueError("R2 requires microbatch two and accumulation four")
+        if not hp_data_only and (optimizer_route != "adamw-tuned" or not reuse_actions
+                                 or device.type != "cuda" or os.getenv("P12_CUDA_LEASE") != "ACTIVE"
+                                 or args.output.resolve() != Path(r2["run_directory"]).resolve()
+                                 or args.max_steps != r2["max_optimizer_updates"]):
+            raise ValueError("R2 can advance only the one qualified AdamW run under the shared GPU lease")
+        hp_config = C1_REVISION
     if plateau_schedule and (not full_dev or execution_policy != "resident-fp32-hp"
                              or optimizer_route not in ("adamw-tuned", "soap-adamw")
                              or stale_validation_limit):
@@ -799,7 +828,7 @@ def train(args, plan, model, device):
             raise ValueError("The exact B08 DEVELOPMENT bank changed")
         if hp_data_only and args.resume:
             raise ValueError("HP data-only validation does not resume a training checkpoint")
-        if not hp_data_only and (not plateau_schedule or hp_config is None or not reuse_actions
+        if not hp_data_only and (not (r2 or plateau_schedule) or hp_config is None or not reuse_actions
                                  or not getattr(args, "hp_real_updates_go", False)):
             raise ValueError("HP optimizer updates require the qualified objective, schedule and separate owner GO")
     if optimized and not full_dev:
@@ -836,35 +865,101 @@ def train(args, plan, model, device):
             raise ValueError("Full development selection requires an exact P12 whole-domain bank")
         if args.eval_per_operator is not None or args.skip_initial_evaluation:
             raise ValueError("Full development selection requires all tasks and the incumbent evaluation")
-        if not args.validate_every or not args.schedule_steps:
+        if r2 is None and (not args.validate_every or not args.schedule_steps):
             raise ValueError("Full development selection requires periodic validation and a fixed scheduler horizon")
         if args.resume and (args.initial_checkpoint or args.initial_checkpoint_sha256 or incumbent_source):
             raise ValueError("Resume uses the already pinned and evaluated incumbent")
-        if not args.resume and (not initial_sha or initial_sha != args.initial_checkpoint_sha256):
+        if r2 is None and not args.resume and (not initial_sha or initial_sha != args.initial_checkpoint_sha256):
             raise ValueError("Pin the exact existing P12 selected checkpoint before any optimizer step")
-    if hp_prepared and not args.resume:
+    if hp_prepared and not args.resume and r2 is None:
         saved = torch.load(args.initial_checkpoint, map_location="cpu", weights_only=True)
         if (not matches_selected_checkpoint(initial_sha) or
                 saved["cursor"].get("completed_steps") != CHECKPOINT_STEP or saved["plan_sha256"] != plan_hash
                 or saved["signature"] != model.signature or saved["schema"] != model.schema.manifest()):
             raise ValueError("The HP plan requires the immutable v4 incumbent at step 28160 and its original plan")
+    if r2 is not None:
+        from scripts.amhf_p12.hp_r2_initialization import load_initialization
+
+        init_pin = r2["training_initialization"]
+        initial_sha = init_pin["sha256"]
+        initialization = load_initialization(init_pin["path"], initial_sha, plan, plan_hash,
+                                             model_seed=r2["model_seed"], sampler_seed=r2["sampler_seed"])
+        if not args.resume:
+            model.load_state_dict(initialization["model"], strict=True)
     if args.resume is None:
         if out.exists() or out.is_symlink():
             raise FileExistsError(out)
     elif not out.is_dir():
         raise ValueError("Resume must use the existing checkpoint's run directory")
     build_start = monotonic()
-    data = build_groups(plan, model, device, ("train", "dev"), native_sources, args=args)
+    roles = ("train",) if calibration_index else ("train", "dev")
+    data = build_groups(plan, model, device, roles, native_sources, args=args)
     group_build_s = monotonic() - build_start
-    if full_dev and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
+    if full_dev and not calibration_index and [batch.scope["carrier"] for batch in data["dev"]] != ["B08"]:
         raise ValueError("P12 selection must use the exact B08 development family")
     hp_plan = None
     if hp_prepared:
-        incumbent_sha = digest(out / "incumbent.pt") if args.resume else initial_sha
+        producer_sha = (r2["bank_producer_checkpoint_sha256"] if r2 is not None
+                        else digest(out / "incumbent.pt") if args.resume else initial_sha)
         hp_plan = load_hp_plan(hp_prepared, hp_prepared_sha, bank_sha256=bank_sha,
-                               incumbent_sha256=incumbent_sha, bank_path=args.bank,
+                               incumbent_sha256=producer_sha, bank_path=args.bank,
                                batch_size=args.batch_size, accumulation=args.accumulation,
-                               resolve_family=lambda group: data["train"][group].family)
+                               resolve_family=lambda group: data["train"][group].family,
+                               **({"sampler_seed": r2["sampler_seed"]} if r2 is not None else {}))
+    monitor = None
+    if r2 is not None:
+        from scripts.amhf_p12.hp_r2_monitor import bind_monitor, load_monitor
+
+        monitor_pin = r2["numerical_monitor"]
+        document = load_monitor(monitor_pin["path"], monitor_sha256=monitor_pin["sha256"],
+                                bank_path=args.bank, bank_sha256=bank_sha)
+        monitor = bind_monitor(document, data["train"], hp_plan)
+        if not hp_data_only and r2["max_optimizer_updates"] != len(hp_plan.order):
+            raise ValueError("The R2 TRAIN plan length must match the single-run optimizer update budget")
+    if calibration_index:
+        from scripts.amhf_p12.hp_r2_gradient_calibration import run_r2_gradient_calibration
+        from scripts.amhf_p12.optimizer import build_cold_adamw
+
+        payload = calibration_index.read_bytes()
+        if sha256(payload).hexdigest() != calibration_index_sha:
+            raise ValueError("R2 calibration group index SHA-256 differs")
+        choices = json.loads(payload)
+        if (choices["schema"] != "amhf.cold-r2.preflight-group-index/2"
+                or choices["source_plan_sha256"] != hp_plan.plan_sha256
+                or choices["monitor_sha256"] != r2["numerical_monitor"]["sha256"]
+                or choices["weights_or_development_used"] is not False or choices["schedule_changed"] is not False):
+            raise ValueError("R2 calibration groups do not match the fixed TRAIN and monitor split")
+        plan_bytes = hp_plan.plan_path.read_bytes()
+        if sha256(plan_bytes).hexdigest() != hp_plan.plan_sha256:
+            raise ValueError("R2 plan changed before binding calibration groups")
+        window = json.loads(plan_bytes)["window"]
+        group_indices = [row["update_index"] for row in choices["groups"]]
+        for row, index in zip(choices["groups"], group_indices, strict=True):
+            if type(index) is not int or not 0 <= index < len(window):
+                raise ValueError("R2 calibration group index is outside the pinned schedule")
+            batch_sizes = [len(batch["indices"]) for batch in window[index]]
+            encoded = json.dumps(window[index], sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":"), allow_nan=False) + "\n"
+            if (sha256(encoded.encode()).hexdigest() != row["whole_group_sha256"]
+                    or batch_sizes != row["microbatch_sizes"] or sum(batch_sizes) != row["presentations"]):
+                raise ValueError("R2 calibration group differs from the exact published group")
+        optimizer, _ = build_cold_adamw(model, lr=1e-5, fused=False)
+        out.mkdir(parents=True, exist_ok=False)
+
+        def report_calibration_group(row):
+            print(json.dumps({key: row[key] for key in ("selection_position", "plan_group_index", "physical_count",
+                                                        "unclipped_gradient_norm_fp64")}), flush=True)
+
+        proof = run_r2_gradient_calibration(model, data["train"], hp_plan, monitor, optimizer,
+            initialization_tensor_sha256=initialization["tensor_sha256"],
+            group_indices=group_indices, expected_plan_sha256=hp_plan.plan_sha256,
+            group_index_sha256=calibration_index_sha, term_probe_groups=tuple(range(64)),
+            should_stop=stop_requested, on_group=report_calibration_group)
+        proof.update(training_initialization_sha256=initial_sha,
+                     prepared_training_plan_sha256=hp_plan.prepared_sha256,
+                     r2_contract_sha256=r2_sha, device=str(device))
+        put(out / "GRADIENT_CALIBRATION.json", proof)
+        return
     if hp_data_only:
         verify_started = monotonic()
         inspected = {}
@@ -880,18 +975,34 @@ def train(args, plan, model, device):
             bank_sha256=bank_sha, development_sha256=hp_dev_sha, prepared_sha256=hp_prepared_sha,
             schedule_sha256=hp_plan.schedule_sha256, inspected=list(inspected.values()), coverage=hp_plan.coverage_at(0),
             verified_updates=len(hp_plan.order), verified_presentations=sum(row["stages"] for row in inspected.values()),
-            group_build_s=group_build_s, plan_prepare_s=monotonic() - verify_started))
+            group_build_s=group_build_s, plan_prepare_s=monotonic() - verify_started,
+            **(dict(r2_contract_sha256=r2_sha, training_initialization_sha256=initial_sha,
+                    bank_producer_checkpoint_sha256=r2["bank_producer_checkpoint_sha256"],
+                    numerical_monitor_sha256=r2["numerical_monitor"]["sha256"])
+               if r2 is not None else {})))
         return
     coverage_projection = HPCheckpointCoverage.from_plan(hp_plan, out)
     fused = optimized and device.type == "cuda"
-    if optimizer_route:
+    if r2 is not None:
+        from scripts.amhf_p12.optimizer import build_cold_adamw
+
+        if coverage_projection is None:
+            raise ValueError("R2 requires an empty pinned coverage seed for its single run")
+        optimizer, optimizer_manifest = build_cold_adamw(model, lr=args.learning_rate, fused=fused,
+                                                          clip_norm=r2["clip_norm"])
+    elif optimizer_route:
         optimizer, optimizer_manifest = build_optimizer(model, optimizer_route, lr=args.learning_rate,
                                                         weight_decay=1e-4, fused=fused)
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4,
                                       **({"fused": True} if fused else {}))
         optimizer_manifest = None
-    if plateau_schedule:
+    if r2 is not None:
+        from scripts.amhf_p12.hp_schedule import CoverageGatedAdaptivePlateau, CoveragePlateauConfig
+
+        schedule_config = CoveragePlateauConfig(peak_lr=args.learning_rate)
+        scheduler = CoverageGatedAdaptivePlateau(optimizer, schedule_config)
+    elif plateau_schedule:
         schedule_config = PlateauConfig(warmup_steps, min_lr_ratio or .125)
         scheduler = WarmupPlateau(optimizer, schedule_config)
     elif full_dev:
@@ -957,20 +1068,36 @@ def train(args, plan, model, device):
                           development_bank_sha256=hp_dev_sha, sampler_revision="fixed_hp_plan_v1",
                           reconstruction_revision="R1_CLASSICAL_SINGLE_BLAS_THREAD",
                           objective_revision="HP_FP64_PSEUDO_HUBER_V1",
-                          hp_objective=asdict(hp_config))
+                          hp_objective=asdict(hp_config) if r2 is None else hp_config)
+    if r2 is not None:
+        run_config.update(r2_contract_sha256=r2_sha, training_initialization_sha256=initial_sha,
+                          model_seed=r2["model_seed"], sampler_seed=r2["sampler_seed"],
+                          bank_producer_checkpoint_sha256=r2["bank_producer_checkpoint_sha256"],
+                          evaluation_incumbent_sha256=r2["evaluation_incumbent"]["sha256"],
+                          numerical_monitor_sha256=r2["numerical_monitor"]["sha256"],
+                          objective_revision=hp_config, scheduler=asdict(schedule_config),
+                          scheduler_revision=scheduler.state_dict()["revision"],
+                          accumulation_revision="sample_mean_v1")
     if coverage_projection is not None:
         run_config.update(coverage_projection.configuration())
     result_path = out / "TRAINING.json"
+    terminal_stop = out / "R2_TERMINAL_STOP.json"
+    if r2 is not None and args.resume and terminal_stop.is_file():
+        stopped = json.loads(terminal_stop.read_bytes())
+        if stopped.get("r2_contract_sha256") != r2_sha:
+            raise ValueError("R2 terminal receipt belongs to a different contract")
+        raise ValueError(f"R2 reached its terminal state: {stopped['status']}")
     incumbent_path = out / "incumbent.pt"
     incumbent_receipt = out / "incumbent.json"
     staged_incumbent_receipt = out / ".incumbent_pending.json"
     warm_path = out / "warm_initialization.pt"
+    initialization_path = out / "INITIALIZATION.pt"
     warm_receipt = out / "warm_initialization.json"
     staged_warm_receipt = out / ".warm_initialization_pending.json"
     last_path = out / "last.pt"
     selected_path = out / "selected.pt"
     staged_path = out / ".selection_pending.pt"
-    best = 1. if full_dev else float("inf")
+    best = 1. if full_dev and r2 is None else float("inf")
     completed_epoch = 0
     sizes = [group.n for group in data["train"]]
     native_strata = [] if full_dev else None
@@ -1047,9 +1174,8 @@ def train(args, plan, model, device):
         if legacy_resume and (args.bank or plan["model"].get("full_domain") or args.sparse or args.schedule_steps
                               or args.validate_every):
             raise ValueError("Legacy epoch checkpoints can only continue the original dense training configuration")
-        model.load_state_dict(checkpoint["model"])
         completed_epoch, best = checkpoint["epoch"], checkpoint["best"]
-        if full_dev:
+        if full_dev and r2 is None:
             prior_report = checkpoint["report"]
             distinct_warm = (prior_report["incumbent"]["checkpoint_sha256"] !=
                              prior_report["initial_checkpoint_sha256"])
@@ -1059,6 +1185,7 @@ def train(args, plan, model, device):
             if full_dev:
                 raise ValueError("Full development resume must retain the exact plan, bank, policy and scheduler")
             best, selection_migration = migrate_selection_metric(checkpoint, run_config, digest(args.resume))
+        model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         if legacy_resume:
             report = json.loads(result_path.read_bytes())
@@ -1076,7 +1203,7 @@ def train(args, plan, model, device):
                 raise ValueError("The checkpoint sampler does not match the operator task population")
             if not 0 <= cursor["next_update"] <= len(cursor["sampler_order"]):
                 raise ValueError("Checkpoint optimizer cursor is outside the sampler")
-            if plateau_schedule and scheduler.updates != cursor["completed_steps"]:
+            if (plateau_schedule or r2 is not None) and scheduler.updates != cursor["completed_steps"]:
                 raise ValueError("The checkpoint optimizer and schedule updates disagree")
             if hp_plan is not None:
                 bound_cursor = hp_plan.restore_cursor(checkpoint.get("hp_plan_cursor"))
@@ -1091,14 +1218,19 @@ def train(args, plan, model, device):
             frozen = report["incumbent"]
             if not incumbent_path.is_file() or digest(incumbent_path) != frozen["checkpoint_sha256"]:
                 raise ValueError("The original immutable incumbent checkpoint is missing or changed")
+            if r2 is not None and (not initialization_path.is_file() or digest(initialization_path) != initial_sha
+                                   or frozen["checkpoint_sha256"] != r2["evaluation_incumbent"]["sha256"]):
+                raise ValueError("R2 resume changed the immutable initialization or evaluation incumbent")
             if distinct_warm and (not warm_path.is_file() or digest(warm_path) != report["initial_checkpoint_sha256"]):
                 raise ValueError("The immutable P12 warm initialization checkpoint is missing or changed")
-            if cursor["completed_steps"] > 0 and (
+            if r2 is None and cursor["completed_steps"] > 0 and (
                 frozen["development"] is None or frozen.get("receipt_sha256") is None
                 or report.get("selected_checkpoint_sha256") is None
                 or distinct_warm and report.get("warm_development_receipt_sha256") is None
             ):
                 raise ValueError("Optimizer resume has no committed full-bank incumbent")
+            if r2 is not None and cursor["completed_steps"] > 0 and report.get("initial_monitor") is None:
+                raise ValueError("R2 resume has no initial numerical monitor anchor")
         if coverage_projection is not None:
             coverage_projection.recover(last_path, resume_sha, checkpoint)
     else:
@@ -1136,7 +1268,26 @@ def train(args, plan, model, device):
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=f".{out.name}-initial-", dir=parent.resolve()) as directory:
             staging = Path(directory)
-            if args.initial_checkpoint:
+            if r2 is not None:
+                for pin, name in ((r2["training_initialization"], initialization_path.name),
+                                  (r2["evaluation_incumbent"], incumbent_path.name)):
+                    destination = staging / name
+                    copyfile(pin["path"], destination)
+                    with destination.open("rb+") as stream:
+                        os.fsync(stream.fileno())
+                    if digest(destination) != pin["sha256"]:
+                        raise ValueError("R2 checkpoint changed during exact role registration")
+                random.setstate(initialization["rng_python"])
+                np.random.set_state(initialization["rng_numpy"])
+                torch.set_rng_state(initialization["rng_torch_cpu"])
+                torch.cuda.manual_seed(r2["model_seed"])
+                report["incumbent"] = dict(checkpoint=incumbent_path.name,
+                    checkpoint_sha256=r2["evaluation_incumbent"]["sha256"],
+                    source_optimizer_step=CHECKPOINT_STEP, development=None)
+                report["training_initialization"] = dict(checkpoint=initialization_path.name,
+                    checkpoint_sha256=initial_sha, source_optimizer_step=0,
+                    tensor_sha256=initialization["tensor_sha256"])
+            elif args.initial_checkpoint:
                 source = args.initial_checkpoint
                 if full_dev:
                     copied = staging / incumbent_path.name
@@ -1252,12 +1403,35 @@ def train(args, plan, model, device):
                         attempted_cursor=dict(epoch=cursor["epoch"], next_update=cursor["next_update"]),
                         durable_optimizer_steps=durable_step, last_checkpoint_sha256=digest(last_path),
                         gpu_peak=peaks(device), **notes)
+        if r2 is not None and status in {"TRAINED", "STOP_NONFINITE", "STOP_PRECISION", "STOP_DEVELOPMENT"}:
+            put(terminal_stop, dict(r2_contract_sha256=r2_sha, status=status,
+                                    last_checkpoint_sha256=terminal["last_checkpoint_sha256"],
+                                    optimizer_updates=durable_step))
         put(result_path, terminal)
 
     def validate_candidate():
         nonlocal best
         details = {}
-        if full_dev:
+        if r2 is not None:
+            from scripts.amhf_p12.hp_r2_monitor import evaluate_monitor, score_monitor
+            from scripts.amhf_p12.hp_schedule import CommittedCoverage
+
+            offset = cursor["completed_steps"]
+            if durable_step != offset:
+                save_boundary()
+            coverage = hp_plan.coverage_at(offset)
+            operators = len({group for update in hp_plan.order[:offset] for group, _ in update})
+            observed = CommittedCoverage(offset, coverage["presentations"], coverage["unique_parents"], operators)
+            dev_metrics = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+            decision = score_monitor(dev_metrics, report["initial_monitor"],
+                                     best_score=best if np.isfinite(best) else None)
+            quality = decision["score"]
+            update = scheduler.observe(quality, coverage=observed, admissible=decision.get("admissible", True))
+            improved = update["run_best_updated"]
+            details.update(selection=decision, scheduler_event=update,
+                           committed_presentations=coverage["presentations"],
+                           monitor="r2-train-disjoint-numerical-monitor")
+        elif full_dev:
             dev_metrics = evaluate_full_development(data["dev"], model, args.batch_size)
             decision = adjudicate(dev_metrics, report["incumbent"]["development"], best)
             quality, improved = decision["score"], decision["improved"]
@@ -1276,7 +1450,7 @@ def train(args, plan, model, device):
         return dev_metrics, quality, improved
 
     def stage_frontier(metrics):
-        if not optimized:
+        if not optimized or r2 is not None:
             return
         frontier = report.setdefault("pareto", {})
         incumbent_dev = report["incumbent"]["development"]
@@ -1292,6 +1466,23 @@ def train(args, plan, model, device):
         checkpoint_at(staged_path)
         report["selected_checkpoint_sha256"] = digest(staged_path)
         report["selected_optimizer_step"] = cursor["completed_steps"]
+
+    def r2_b08_control():
+        frozen = report["incumbent"]
+        if frozen["development"] is None:
+            rng = capture_rng(device)
+            try:
+                reference = deepcopy(model)
+                original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
+                reference.load_state_dict(original["model"], strict=True)
+                frozen["development"] = evaluate_full_development(data["dev"], reference, args.batch_size)
+            finally:
+                restore_rng(rng, device)
+        metrics = evaluate_full_development(data["dev"], model, args.batch_size)
+        study = adjudicate(metrics, frozen["development"], float("inf"))
+        report["b08_controls"] = [*report.get("b08_controls", []),
+                                  dict(optimizer_updates=cursor["completed_steps"],
+                                       development=metrics, provisional_comparison=study)]
 
     if args.resume is None:
         publish_initial_boundary()
@@ -1318,7 +1509,12 @@ def train(args, plan, model, device):
     try:
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
-            if full_dev:
+            if r2 is not None:
+                from scripts.amhf_p12.hp_r2_monitor import evaluate_monitor
+
+                report["initial_monitor"] = evaluate_monitor(monitor, model, batch_size=args.batch_size)
+                report["initial"] = report["initial_monitor"]
+            elif full_dev:
                 if "architecture_migration" in report:
                     original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
                     reference_options = {key: value for key, value in plan["model"].items() if key != "odd_gated"}
@@ -1382,7 +1578,7 @@ def train(args, plan, model, device):
             save_boundary()
             if full_dev:
                 put(result_path, report)
-        if plateau_schedule and scheduler.stop_reason is not None:
+        if (plateau_schedule or r2 is not None) and scheduler.stop_reason is not None:
             finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
             return
         stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
@@ -1400,7 +1596,8 @@ def train(args, plan, model, device):
                     finish(status)
                     return
                 update = order[cursor["next_update"]]
-                loss_weights = [len(ids) for _, ids in update] if plateau_schedule else [1] * len(update)
+                weighted_accumulation = plateau_schedule or r2 is not None
+                loss_weights = [len(ids) for _, ids in update] if weighted_accumulation else [1] * len(update)
                 update_weight = sum(loss_weights)
                 update_start = monotonic()
                 phase_s = dict(prepare=0., forward_objective=0., backward=0., optimizer=0.,
@@ -1470,7 +1667,7 @@ def train(args, plan, model, device):
                         phase_s["forward_objective"] += monotonic() - phase_start
                         phase_start = monotonic()
                         with torch.profiler.record_function("AMHF.backward"):
-                            weighted_loss = loss * (loss_weights[micro] / update_weight) if plateau_schedule else loss / len(update)
+                            weighted_loss = loss * (loss_weights[micro] / update_weight) if weighted_accumulation else loss / len(update)
                             weighted_loss.backward()
                         phase_s["backward"] += monotonic() - phase_start
                     losses.append(loss.detach())
@@ -1495,6 +1692,9 @@ def train(args, plan, model, device):
                     return
                 with torch.profiler.record_function("AMHF.optimizer_step"):
                     optimizer.step()
+                if r2 is not None and not bool(torch.stack([
+                        torch.isfinite(parameter).all() for parameter in model.parameters()]).all()):
+                    raise NonfiniteTraining("R2 parameters became nonfinite before checkpoint commit")
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 phase_s["optimizer"] = monotonic() - phase_start
@@ -1508,6 +1708,16 @@ def train(args, plan, model, device):
                 validated = (args.validate_every is not None and cursor["completed_steps"] % args.validate_every == 0
                              and cursor["next_update"] < len(order)
                              and (plateau_schedule or not stop_requested()))
+                if r2 is not None:
+                    before = hp_plan.cursor(cursor["completed_steps"] - 1).presentations
+                    after = hp_plan.cursor(cursor["completed_steps"]).presentations
+                    interval = r2["monitor_every_presentations"]
+                    b08_interval = r2["b08_every_presentations"]
+                    validated = before // interval < after // interval and cursor["next_update"] < len(order)
+                    if before // b08_interval < after // b08_interval and not stop_requested():
+                        save_boundary()
+                        r2_b08_control()
+                        model.train()
                 selected = False
                 if validated:
                     phase_start = monotonic()
@@ -1535,7 +1745,7 @@ def train(args, plan, model, device):
                                       "host_evictions": getattr(active_cache, "host_evictions", 0) - host_evictions_before}
                                      if full_dev else {})}),
                       flush=True)
-                if validated and plateau_schedule and scheduler.stop_reason is not None:
+                if validated and (plateau_schedule or r2 is not None) and scheduler.stop_reason is not None:
                     finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
                     return
                 if validated:
@@ -1564,7 +1774,7 @@ def train(args, plan, model, device):
                 put(result_path, report)
             print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
                               "raw_dev_selection_score": quality, "improved": improved, **control}), flush=True)
-            if plateau_schedule and scheduler.stop_reason is not None:
+            if (plateau_schedule or r2 is not None) and scheduler.stop_reason is not None:
                 finish("STOP_DEVELOPMENT", scheduler=scheduler.state_dict())
                 return
             stagnation = flat_development_window(report["development_steps"], stale_validation_limit)
@@ -1683,6 +1893,10 @@ def cli():
     commands.choices["train"].add_argument("--hp-objective", action="store_true")
     commands.choices["train"].add_argument("--hp-real-updates-go", action="store_true",
         help="Separate owner GO for actual parameter updates after HP integration qualification")
+    commands.choices["train"].add_argument("--r2-contract", type=Path)
+    commands.choices["train"].add_argument("--r2-contract-sha256")
+    commands.choices["train"].add_argument("--r2-calibration-groups", type=Path)
+    commands.choices["train"].add_argument("--r2-calibration-groups-sha256")
     commands.choices["train"].add_argument("--plateau-schedule", action="store_true",
         help="Use the single HP warmup/plateau schedule and development stop rules")
     commands.choices["train"].add_argument("--warmup-steps", type=int, default=0)
@@ -1712,6 +1926,8 @@ def cli():
             raise FileExistsError(args.plan)
         put(args.plan, register(args.scale, independent_round=args.independent_round, architecture=args.architecture))
         return
+    if args.action == "train" and args.hp_prepared and not args.hp_data_only and args.r2_contract is None:
+        parser.error("The active DATA-R1 training launch requires the R2 from-scratch single-run contract")
     plan = json.loads(args.plan.read_bytes())
     if plan != json.loads(json.dumps(register(plan["scale"], independent_round=plan.get("independent_round",0),
                                               architecture=plan.get("architecture","v3")))):
