@@ -94,7 +94,7 @@ def authorize(args):
                 or sha(smoke_path) != lease_provider["sha256"]):
             raise ValueError("The requested shared GPU lease provider differs from readiness")
         args.command = check_long_training(args.command, ready)
-        if ready["launch"].get("r2_contract"):
+        if ready.get("launch", {}).get("r2_contract"):
             return authorize_r2_wall_time(args, ready, now, git_head)
         grant = dict(campaign="AMHF_P12", status="EFFECTIVE", scope="TEN_HOUR",
                      starts_at=now.isoformat(), deadline=(now + timedelta(seconds=36000)).isoformat(),
