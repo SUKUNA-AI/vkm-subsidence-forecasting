@@ -325,7 +325,8 @@ class HPCheckpointCoverage:
         commit_id = f"{self.bound.plan_sha256}:{self.projected_update}:{next_update}"
         actual = deepcopy(self.pending)
         return dict(hp_coverage_boundary=coverage.actual_boundary(self.plan, update_start=self.projected_update,
-                                                                  actual_updates=actual, commit_id=commit_id),
+                                                                  actual_updates=actual, commit_id=commit_id,
+                                                                  identity=self.identity),
                     hp_coverage_actual_updates=actual)
 
     def _read_projection(self):
@@ -376,7 +377,8 @@ class HPCheckpointCoverage:
         if (not isinstance(boundary, dict) or type(actual) is not list
                 or boundary.get("update_end") != cursor.next_update
                 or boundary != coverage.actual_boundary(self.plan, update_start=boundary["update_start"],
-                                                         actual_updates=actual, commit_id=boundary["commit_id"])):
+                                                         actual_updates=actual, commit_id=boundary["commit_id"],
+                                                         identity=self.identity)):
             raise ValueError("HP checkpoint lacks the exact observed coverage boundary")
         if carried_sha is not None and (
                 type(carried_sha) is not str or re.fullmatch(r"[a-f0-9]{64}", carried_sha) is None):
@@ -389,7 +391,7 @@ class HPCheckpointCoverage:
             ledger, receipt = coverage.commit_completed_atomic(
                 self.path, self.plan, plan_path=self.bound.plan_path, update_start=projected,
                 update_end=cursor.next_update, actual_updates=actual, commit_id=boundary["commit_id"],
-                checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_sha)
+                checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_sha, identity=self.identity)
         else:
             receipt = self._matching_receipt(ledger, boundary, checkpoint_sha, carried_sha)
         self.projected_update = cursor.next_update

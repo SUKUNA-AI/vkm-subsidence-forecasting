@@ -268,7 +268,7 @@ def _apply(committed, rows):
     return result, new_recipes, repeats
 
 
-def _bound_actual(plan, update_start, actual_updates, commit_id):
+def _bound_actual(plan, update_start, actual_updates, commit_id, identity=None):
     if (type(commit_id) is not str or not commit_id.strip()
             or type(update_start) is not int or update_start < 0
             or type(actual_updates) is not list or not actual_updates):
@@ -284,16 +284,18 @@ def _bound_actual(plan, update_start, actual_updates, commit_id):
             raise ValueError("Actual presentations differ from the pinned plan order or metadata")
     except (KeyError, TypeError) as error:
         raise ValueError("Malformed actual coverage microbatch") from error
-    identity = plan_identity(plan)
+    # A caller that already bound this exact plan object may pass its identity.
+    # Durable commits still re-verify the plan's semantic bytes on every proof.
+    identity = plan_identity(plan) if identity is None else identity
     boundary = dict(schema=BOUNDARY_SCHEMA, commit_id=commit_id, plan_identity=identity,
                     update_start=update_start, update_end=update_end)
     boundary["payload_sha256"] = _digest(dict(boundary=boundary, actual_updates=actual_updates))
     return boundary, rows
 
 
-def actual_boundary(plan, *, update_start, actual_updates, commit_id):
+def actual_boundary(plan, *, update_start, actual_updates, commit_id, identity=None):
     """Build the trainer's evidence to write alongside actual batches in last.pt."""
-    boundary, _ = _bound_actual(plan, update_start, actual_updates, commit_id)
+    boundary, _ = _bound_actual(plan, update_start, actual_updates, commit_id, identity)
     return boundary
 
 
@@ -415,6 +417,9 @@ class _exclusive:
         self.handle.close()
 
 
+_PLAN_SEMANTICS = {}
+
+
 def _checkpoint_proof(checkpoint_path, checkpoint_sha256, plan_path, plan, boundary, actual_updates):
     import torch
 
@@ -425,9 +430,13 @@ def _checkpoint_proof(checkpoint_path, checkpoint_sha256, plan_path, plan, bound
     if sha256(raw_checkpoint).hexdigest() != checkpoint_sha256:
         raise ValueError("Coverage checkpoint SHA-256 differs")
     plan_bytes = Path(plan_path).read_bytes()
-    if _encode(json.loads(plan_bytes)) != _encode(plan):
-        raise ValueError("Coverage plan bytes contain a different semantic plan")
     plan_sha = sha256(plan_bytes).hexdigest()
+    semantic = _PLAN_SEMANTICS.get(plan_sha)
+    if semantic is None:
+        # Content-addressed: the parsed semantics of exact bytes cannot change.
+        semantic = _PLAN_SEMANTICS[plan_sha] = _digest(json.loads(plan_bytes))
+    if semantic != _digest(plan):
+        raise ValueError("Coverage plan bytes contain a different semantic plan")
     checkpoint = torch.load(BytesIO(raw_checkpoint), map_location="cpu", weights_only=True)
     end = boundary["update_end"]
     prefix = [row for update in plan["window"][:end] for row in _update_rows(update)]
@@ -451,9 +460,9 @@ def _checkpoint_proof(checkpoint_path, checkpoint_sha256, plan_path, plan, bound
 
 
 def commit_completed_atomic(path, plan, *, update_start, update_end, actual_updates, commit_id,
-                            checkpoint_path, checkpoint_sha256, plan_path):
+                            checkpoint_path, checkpoint_sha256, plan_path, identity=None):
     """Project one real checkpoint boundary into a separate atomic ledger."""
-    boundary, rows = _bound_actual(plan, update_start, actual_updates, commit_id)
+    boundary, rows = _bound_actual(plan, update_start, actual_updates, commit_id, identity)
     if type(update_end) is not int or boundary["update_end"] != update_end:
         raise ValueError("Coverage update_end differs from the actual range")
     path = Path(path).resolve()
