@@ -22,6 +22,7 @@ from scripts.amhf_p12.hp_residuals import _digest_model
 
 
 CASES = {316: "raw_tail", 990: "one_microbatch", 1221: "maximum_unclipped_norm", 1451: "worst_closure"}
+REPEAT_WITNESS = 1451
 PLAN = "f35b20037afaa215c691aa155a92e3f4f45c4a3fb5487457e239f7a6180e321d"
 INDEX = "bfd8f012997ddd89f9e69ab4776aea8cb1756810b5fb0a348f477b0283caaac6"
 MONITOR = "b7af1324a303706a7e493301f4c8a2565ddfe2fd499693df84081d8bf411f401"
@@ -305,6 +306,8 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
     if pins != (PLAN, PLAN, PLAN, INDEX, MONITOR, MODEL):
         raise ValueError("The diagnostic must use the exact audited FIT plan, group index and cold model")
     indices = tuple(group_indices)
+    if len(CASES) != 4 or REPEAT_WITNESS not in CASES:
+        raise ValueError("The four-group probe requires a pinned repeat witness")
     if (len(indices) != 64 or tuple(sorted(set(indices))) != indices
             or any(type(i) is not int or not 0 <= i < len(bound_plan.order) for i in indices) or not CASES.keys() <= set(indices)):
         raise ValueError("The known 64-group pin must include the exact four frozen probes")
@@ -336,7 +339,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                 if reference_route not in routes:
                     routes.append(reference_route)
                 routes = list(dict.fromkeys(routes))
-                if index == 1451:
+                if index == REPEAT_WITNESS:
                     routes.insert(1, "native-repeat")
                 gradients, captures = {}, {}
                 for route in routes:
@@ -349,7 +352,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
                     torch.cuda.reset_peak_memory_stats(device)
                     since = perf_counter()
                     scope = "native" if route == "native-repeat" else route.removesuffix(REPEAT)
-                    audit = (index == 1451 and route in ("native", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
+                    audit = (index == REPEAT_WITNESS and route in ("native", "linear-layernorm", implementation.FP64_HEAD_ROUTE,
                                                          implementation.FP64_SIGNED_ROUTE, PRODUCTION_ROUTE,
                                                          reference_route))
                     with implementation._route(model, scope, implementation.DEFAULT_BLOCK_ROWS) as (selected, calls), \
@@ -418,7 +421,7 @@ def run_four_vjp_probe(model, batches, bound_plan, bound_monitor, optimizer, *, 
     candidates = ("decoder", "linear-layernorm", "linear-layernorm-fp64head", "linear-layernorm-fp64signed",
                   PRODUCTION_ROUTE)
     witness = next((row["routes"].get("native-repeat") for row in rows
-                    if row["plan_group_index"] == 1451), None)
+                    if row["plan_group_index"] == REPEAT_WITNESS), None)
     repeat_stable = (witness is not None and witness["forward_bitwise_equal"]
                      and witness["gradient_change"]["relative_to_native"] <= PARAMETER_LIMIT)
     passed = [name for name in candidates if repeat_stable and len(rows) == len(CASES) and
