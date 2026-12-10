@@ -54,3 +54,26 @@ def test_plan_semantics_memo_is_content_addressed(inputs, tmp_path):
     fixture["plan_path"].write_text(json.dumps(changed), encoding="utf-8")
     with pytest.raises(ValueError, match="different semantic plan"):
         coverage.commit_completed_atomic(tmp_path / "second.json", plan, **fixture)
+
+
+def test_host_workset_budget_is_independent_of_the_device_budget():
+    from scripts.amhf_p12.sparse_train import ResidentCache
+
+    gib = 1024**3
+    cache = ResidentCache(3 * gib, host_budget_bytes=16 * gib)
+    assert cache.budget_bytes == 3 * gib and cache.host_budget_bytes == 16 * gib
+    assert cache.hp_preparation.budget_bytes == 64 * 1024**2  # unchanged HP row budget
+    for key in range(5):  # five host worksets fit only in the separate host budget
+        cache.get_host(key, 3 * gib, lambda key=key: key)
+    assert cache.host_evictions == 0 and len(cache.host_entries) == 5
+    legacy = ResidentCache(3 * gib)
+    assert legacy.host_budget_bytes == 3 * gib
+
+
+def test_trainer_wires_the_host_cache_option():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[2] / "scripts" / "amhf_p11" / "train_residual_pse.py").read_text(
+        encoding="utf-8")
+    assert 'ResidentCache(args.cache_bytes, host_budget_bytes=getattr(args, "host_cache_bytes", None))' in source
+    assert '"--host-cache-bytes", type=int' in source

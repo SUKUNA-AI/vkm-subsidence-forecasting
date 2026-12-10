@@ -666,7 +666,8 @@ def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
             raise ValueError("Full-domain weights need the P12 whole-domain bank, separate from principal teachers")
         from native_hook import PROTECTED_GOAL_TOLERANCE_M
 
-        cache = ResidentCache(args.cache_bytes)
+        # Host worksets are immutable CPU builds; their budget is independent of VRAM.
+        cache = ResidentCache(args.cache_bytes, host_budget_bytes=getattr(args, "host_cache_bytes", None))
         groups = {}
         for name in roles:
             development_bank = getattr(args, "hp_development_bank", None)
@@ -2005,6 +2006,7 @@ def cli():
         command.add_argument("--bank", type=Path, help="P12 operator bank; selected split only")
         command.add_argument("--bank-sha256")
         command.add_argument("--cache-bytes", type=int, default=3221225472)
+        command.add_argument("--host-cache-bytes", type=int)
         command.add_argument("--partition-size", type=int, default=48)
         command.add_argument("--eval-per-operator", type=int)
     commands.choices["train"].add_argument("--epochs", type=int, default=20)
@@ -2078,7 +2080,7 @@ def cli():
                                               architecture=plan.get("architecture","v3")))):
         raise ValueError("P11 manufactured split and loss are frozen")
     torch.set_num_threads(1 if _HP_CLI else 2)
-    for setting in ("batch_size", "partition_size", "cache_bytes", "eval_per_operator", "epochs", "accumulation",
+    for setting in ("batch_size", "partition_size", "cache_bytes", "host_cache_bytes", "eval_per_operator", "epochs", "accumulation",
                     "checkpoint_every", "schedule_steps", "max_steps", "validate_every"):
         number = getattr(args, setting, None)
         if number is not None and number <= 0:
