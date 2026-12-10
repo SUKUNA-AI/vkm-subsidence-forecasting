@@ -77,3 +77,11 @@ def test_trainer_wires_the_host_cache_option():
         encoding="utf-8")
     assert 'ResidentCache(args.cache_bytes, host_budget_bytes=getattr(args, "host_cache_bytes", None))' in source
     assert '"--host-cache-bytes", type=int' in source
+
+
+def test_launcher_forwards_the_runtime_options_from_readiness():
+    from pathlib import Path
+
+    launcher = (Path(__file__).resolve().parents[2] / "scripts" / "amhf_p12" / "Start-Training.ps1").read_text(
+        encoding="utf-8")
+    assert "'prefetch_policy', 'host_cache_bytes'" in launcher
