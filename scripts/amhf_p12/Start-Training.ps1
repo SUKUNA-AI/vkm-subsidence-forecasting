@@ -60,7 +60,7 @@ if ($ready.launch.hp_prepared) {
         $trainingArguments += @('--plateau-schedule', '--hp-objective')
     }
 }
-foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'warmup_steps', 'unroll_steps',
+foreach ($key in @('optimizer_route', 'sampler_policy', 'burst_updates', 'prefetch_policy', 'host_cache_bytes', 'warmup_steps', 'unroll_steps',
         'manufactured_train_groups', 'teacher_admission', 'teacher_admission_sha256', 'max_steps', 'min_lr_ratio',
         'stale_validation_limit')) {
     if ($ready.launch.PSObject.Properties.Name -contains $key) {
