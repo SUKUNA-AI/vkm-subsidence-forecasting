@@ -614,6 +614,52 @@ def _native_families(path, split, *, operator_keys=None):
     return [families] if hasattr(families, "matrix") else list(families)
 
 
+def evaluate_r2_reference(model_options, model, incumbent_path, batches, batch_size, device):
+    """Evaluate the immutable incumbent in an independent model under its own route.
+
+    deepcopy(model) inside the active route copies the patched forward closures,
+    which still read the trained model's parameters. A fresh instance of the
+    same architecture gets its own production route instead. Global RNG and the
+    trained model are left unchanged.
+    """
+    from scripts.amhf_p12.hp_gradient_route import production_gradient_route
+
+    rng = capture_rng(device)
+    try:
+        reference = UnifiedPhysicsPSE(**model_options).to(device)
+        if reference.signature != model.signature or reference.schema.manifest() != model.schema.manifest():
+            raise ValueError("The R2 B08 reference architecture differs from the trained model")
+        original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
+        if original["signature"] != model.signature or original["schema"] != model.schema.manifest():
+            raise ValueError("The R2 evaluation incumbent does not match the model architecture")
+        reference.load_state_dict(original["model"], strict=True)
+        with production_gradient_route(reference):
+            return evaluate_full_development(batches, reference, batch_size)
+    finally:
+        restore_rng(rng, device)
+
+
+def plain_metadata(value):
+    """Plain JSON copy of service metadata stored in a weights_only checkpoint."""
+    return json.loads(json.dumps(value, allow_nan=False))
+
+
+def terminal_control(dev_metrics, *, r2, full_dev):
+    """Epoch-end control summary for the monitor schema actually evaluated.
+
+    The R2 numerical monitor reports guarded usefulness; the full-development
+    adjudication reports resolved usefulness. A missing metric raises KeyError.
+    """
+    if r2:
+        return {"frozen_tasks": dev_metrics["task_count"],
+                "guarded_useful_count": dev_metrics["guarded_useful_count"],
+                "guarded_useful_fraction": dev_metrics["guarded_useful_fraction"]}
+    if full_dev:
+        return {"frozen_tasks": dev_metrics["task_count"],
+                "resolved_useful_count": dev_metrics["resolved_useful_count"]}
+    return {"pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]}
+
+
 def build_groups(plan, model, device, roles, native_sources=(), *, args=None):
     if plan["model"].get("full_domain"):
         if native_sources:
@@ -1553,20 +1599,16 @@ def train(args, plan, model, device):
         report["selected_checkpoint_sha256"] = digest(staged_path)
         report["selected_optimizer_step"] = cursor["completed_steps"]
 
+    def r2_reference_development():
+        return evaluate_r2_reference(plan["model"], model, incumbent_path, data["dev"], args.batch_size, device)
+
     def r2_b08_control():
         from scripts.amhf_p12.hp_fixed_graph_action import fixed_graph_evaluation
 
         frozen = report["incumbent"]
+        if frozen["development"] is None:
+            frozen["development"] = r2_reference_development()
         with fixed_graph_evaluation():
-            if frozen["development"] is None:
-                rng = capture_rng(device)
-                try:
-                    reference = deepcopy(model)
-                    original = torch.load(incumbent_path, map_location="cpu", weights_only=True)
-                    reference.load_state_dict(original["model"], strict=True)
-                    frozen["development"] = evaluate_full_development(data["dev"], reference, args.batch_size)
-                finally:
-                    restore_rng(rng, device)
             metrics = evaluate_full_development(data["dev"], model, args.batch_size)
         study = adjudicate(metrics, frozen["development"], float("inf"))
         report["b08_controls"] = [*report.get("b08_controls", []),
@@ -1603,7 +1645,9 @@ def train(args, plan, model, device):
             from scripts.amhf_p12.hp_gradient_route import production_gradient_route
 
             route = gradient_route.enter_context(production_gradient_route(model))
-            report["gradient_route"] = route["identity"]
+            # Checkpoint metadata must be plain JSON: the identity carries
+            # torch.__version__ (TorchVersion), which weights_only=True rejects.
+            report["gradient_route"] = plain_metadata(route["identity"])
         if report["initial"] is None and not args.skip_initial_evaluation and not stop_requested():
             initial_dev_started = monotonic()
             if r2 is not None:
@@ -1864,9 +1908,7 @@ def train(args, plan, model, device):
             if improved:
                 stage_selection()
             save_boundary()
-            control = ({"frozen_tasks": dev_metrics["task_count"],
-                        "resolved_useful_count": dev_metrics["resolved_useful_count"]}
-                       if full_dev else {"pcg4_weighted_dev": dev_metrics["pcg4"]["weighted_residual"]["p50"]})
+            control = terminal_control(dev_metrics, r2=r2 is not None, full_dev=full_dev)
             if full_dev:
                 put(result_path, report)
             print(json.dumps({"epoch": completed_epoch, "selection_metric": selection_metric,
