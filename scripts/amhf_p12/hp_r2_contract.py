@@ -15,6 +15,9 @@ from scripts.amhf_p12.hp_gradient_route import check_route_identity
 SCHEMA = "vkm.amhf.hp-v4-r2-single-run/1"
 RUN_KIND = "AMHF_V4_R2_FROM_SCRATCH_SINGLE_RUN"
 QUALIFIED = "QUALIFIED_FOR_OWNER_GO"
+# The bounded fixed row-pairwise graph tree of B08, evaluated in FP64 on the full FP64
+# neural route (FP64 mechanics via deterministic cuSPARSE SpMV CSR_ALG2).
+EVALUATION_SPARSE_ACTION = "FP64_FIXED_ROW_PAIRWISE_TREE"
 
 
 def _sha(value):
@@ -75,7 +78,7 @@ def load_run_contract(path, expected_sha256, *, data_only):
             raise ValueError("R2 requires one bound run directory and an optimizer update budget")
         if type(wall_s) is not int or not 300 <= wall_s <= 36000:
             raise ValueError("R2 requires a bounded shared-lease wall time")
-        if document.get("evaluation_sparse_action") != "FP32_CANONICAL_ROW_PAIRWISE":
+        if document.get("evaluation_sparse_action") != EVALUATION_SPARSE_ACTION:
             raise ValueError("R2 requires its fixed, input-bound numerical evaluation action")
         monitor = _read_receipt(document.get("numerical_monitor_qualification"), "numerical monitor qualification")
         if (monitor.get("status") != "R2_MONITOR_REPEAT_PASS" or monitor.get("optimizer_updates") != 0
@@ -84,6 +87,8 @@ def load_run_contract(path, expected_sha256, *, data_only):
                 or monitor.get("prepared_training_plan_sha256") != document["prepared_training_plan"]["sha256"]
                 or monitor.get("numerical_monitor_sha256") != document["numerical_monitor"]["sha256"]):
             raise ValueError("R2 requires a repeated, matched CUDA readback of its numerical monitor")
+        # The monitor is evaluated on the same forward function as the training route.
+        check_route_identity(monitor.get("gradient_route"), role="numerical monitor qualification")
         proof = _read_receipt(document.get("gradient_calibration"), "gradient calibration")
         clip = (proof.get("clip_candidate") or {}).get("q90")
         if (proof.get("status") != "PASS_R2_GRADIENT_CALIBRATION" or proof.get("optimizer_updates") != 0
