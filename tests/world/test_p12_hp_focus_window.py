@@ -176,3 +176,38 @@ def test_fully_committed_focus_inventory_returns_explicit_empty_window(inputs, t
     resumed = build(inputs, focus_recipes=66, cycle=empty["cycle"], previous=empty,
                     coverage_ledger=path, coverage_ledger_sha256=sha)
     assert resumed["window"] == []
+
+
+def test_post_selection_exclusion_removes_named_recipes_without_replacement(inputs):
+    whole = build(inputs, focus_recipes=24)
+    rows = flatten(whole)
+    victims = sorted({rows[3][2]["recipe_id"], rows[11][2]["recipe_id"]})
+    exclusion = dict(sha256="a" * 64, recipe_ids=victims)
+    trimmed = build(inputs, focus_recipes=24, exclusion=exclusion)
+    kept = flatten(trimmed)
+    assert {row["recipe_id"] for _, _, row in kept} == {row["recipe_id"] for _, _, row in rows} - set(victims)
+    assert trimmed["scheduled_presentations"] == 22 == trimmed["focus"]["selected_recipes"]
+    assert trimmed["coverage"]["base_population"] == 22
+    assert trimmed["focus_request"]["post_selection_exclusion"] == exclusion
+    record = trimmed["focus"]["post_selection_exclusion"]
+    assert record["replacement"] == "NONE" and record["selected_before_exclusion"] == 24
+    assert sum(trimmed["focus"]["quota_assigned"].values()) == 22
+    assert sum(trimmed["focus"]["window_quota_assigned"].values()) == 22
+    assert "post_selection_exclusion" not in whole["focus_request"]
+    assert build(inputs, focus_recipes=24)["window"] == whole["window"]
+
+
+def test_post_selection_exclusion_rejects_unselected_or_malformed_requests(inputs):
+    rows = flatten(build(inputs, focus_recipes=24))
+    selected = {row["recipe_id"] for _, _, row in rows}
+    family = inputs[2][0]
+    unselected = next(f"0:{i}" for i in family.supervised_indices() if f"0:{i}" not in selected)
+    for exclusion in (dict(sha256="a" * 64, recipe_ids=[unselected]),
+                      dict(sha256="a" * 64, recipe_ids=["no-such-recipe"]),
+                      dict(sha256="a" * 64, recipe_ids=[]),
+                      dict(sha256="short", recipe_ids=[rows[0][2]["recipe_id"]]),
+                      dict(sha256="a" * 64, recipe_ids=[rows[0][2]["recipe_id"]] * 2)):
+        with pytest.raises(ValueError):
+            build(inputs, focus_recipes=24, exclusion=exclusion)
+    with pytest.raises(ValueError):
+        build(inputs, exclusion=dict(sha256="a" * 64, recipe_ids=[rows[0][2]["recipe_id"]]))

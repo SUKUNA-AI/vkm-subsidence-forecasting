@@ -98,3 +98,43 @@ def test_prepare_resumes_interrupted_bundle_and_audits_all_window_sizes(inputs, 
     assert ledger['committed']['presentations'] == 0
     with pytest.raises(FileExistsError):
         prep.prepare(args)
+
+
+def test_prepare_binds_a_pinned_recipe_exclusion_and_audits_the_trimmed_plan(inputs, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts.amhf_p12 import hp_prepare_data as prep
+    from scripts.amhf_p12 import native_bank as bank
+    from test_p12_hp_focus_window import flatten
+    manifest, checkpoint, _ = inputs
+    monkeypatch.setattr(prep, 'matches_selected_checkpoint', lambda digest: True)
+    victim = flatten(build(inputs, focus_recipes=24))[5][2]['recipe_id']
+    exclusion = tmp_path / 'EXCLUSION.json'
+    exclusion.write_text(json.dumps(dict(schema=prep.EXCLUSION_SCHEMA,
+                                         recipes=[dict(recipe_id=victim, reason='FAILS_DEVICE_PACKING')])))
+
+    def arguments(output, **extra):
+        values = dict(bank=manifest, checkpoint=checkpoint, output=output,
+                      bank_sha256=bank.pin(manifest)['sha256'], goal_index=None, goal_index_sha256=None,
+                      with_goal=False, goal_per_lane=16, focus_recipes=24, parent_cap=2, window_updates=3,
+                      batch_size=2, accumulation=1, seed=7)
+        values.update(extra)
+        return SimpleNamespace(**values)
+
+    pin = bank.pin(exclusion)
+    result = prep.prepare(arguments(tmp_path / 'trimmed', exclude_recipes=exclusion,
+                                    exclude_recipes_sha256=pin['sha256']))
+    assert result['status'] == 'PLAN_READY_NOT_TRAINING_READY'
+    assert result['selected_recipes'] == 23 and result['recipe_exclusion'] == pin
+    plan = bank.read(tmp_path / 'trimmed' / 'TRAINING_PLAN.json')
+    assert victim not in {row['recipe_id'] for _, _, row in flatten(plan)}
+    assert plan['focus_request']['post_selection_exclusion'] == dict(sha256=pin['sha256'], recipe_ids=[victim])
+    assert bank.read(tmp_path / 'trimmed' / 'PROGRAM.json')['recipe_exclusion'] == pin
+    with pytest.raises(ValueError):
+        prep.prepare(arguments(tmp_path / 'wrong', exclude_recipes=exclusion, exclude_recipes_sha256='0' * 64))
+    with pytest.raises(ValueError):
+        prep.prepare(arguments(tmp_path / 'half', exclude_recipes=exclusion, exclude_recipes_sha256=None))
+    exclusion.write_text(json.dumps(dict(schema=prep.EXCLUSION_SCHEMA, recipes=[dict(recipe_id=victim, reason='')])))
+    with pytest.raises(ValueError):
+        prep.prepare(arguments(tmp_path / 'unreasoned', exclude_recipes=exclusion,
+                               exclude_recipes_sha256=bank.pin(exclusion)['sha256']))

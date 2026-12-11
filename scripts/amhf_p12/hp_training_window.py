@@ -12,7 +12,7 @@ from pathlib import Path
 from scripts.amhf_p12 import native_bank as bank
 from scripts.amhf_p12.hp_checkpoint import CHECKPOINT_STEP, matches_selected_checkpoint
 from scripts.amhf_p12.hp_coverage import REVISION as COVERAGE_REVISION, load as load_coverage, preferences
-from scripts.amhf_p12.hp_focus import REVISION as FOCUS_REVISION, recipe_from_metadata, select_focus
+from scripts.amhf_p12.hp_focus import REVISION as FOCUS_REVISION, SHARES, recipe_from_metadata, select_focus
 from scripts.amhf_p12.hp_goal_replay import bind_family_replay, replay_entries
 from scripts.amhf_p12.hp_storage import HPFamilyData
 from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, hierarchical_epoch, hierarchical_inputs
@@ -97,7 +97,16 @@ def _previous_contract(previous, contract):
 def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulation, cursor=None,
                  goal_replay=None, goal_replay_sha256=None, replay_percent=0,
                  focus_recipes=None, focus_parent_cap=2, cycle=0, previous=None,
-                 coverage_ledger=None, coverage_ledger_sha256=None, monitor=None, monitor_sha256=None):
+                 coverage_ledger=None, coverage_ledger_sha256=None, monitor=None, monitor_sha256=None,
+                 exclusion=None):
+    """Plan one representative window.
+
+    exclusion: optional pinned post-selection exclusion, a dict with the
+    exclusion document's sha256 and its recipe_ids. Focus selection runs
+    unchanged; the named recipes must be selected and are then removed
+    without replacement, so no unscreened recipe enters the plan. The pin
+    enters the focus request and with it the plan identity.
+    """
     source = bank.pin(manifest)
     weights = bank.pin(checkpoint)
     if not matches_selected_checkpoint(weights["sha256"]):
@@ -160,10 +169,19 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         prior_coverage = preferences(ledger_document)
         if monitor_ref and any(parent in prior_coverage["parent_counts"] for group in excluded.values() for parent in group):
             raise ValueError("Prior coverage already exposes a monitor closure parent")
+    if exclusion is not None:
+        excluded_ids = exclusion.get("recipe_ids") if isinstance(exclusion, dict) else None
+        if (not focus or not isinstance(exclusion.get("sha256"), str) or len(exclusion["sha256"]) != 64
+                or not isinstance(excluded_ids, list) or not excluded_ids
+                or len(set(excluded_ids)) != len(excluded_ids) or not all(isinstance(x, str) for x in excluded_ids)):
+            raise ValueError("A recipe exclusion requires a focused plan, a pinned document and distinct recipe IDs")
     focus_request = (dict(revision=FOCUS_REVISION, recipes=focus_recipes, parent_cap=focus_parent_cap,
                           coverage_revision=COVERAGE_REVISION if ledger_document else None,
                           previous_ledger_sha256=coverage_ledger_sha256 if ledger_document else None)
                      if focus else None)
+    if exclusion is not None:
+        focus_request["post_selection_exclusion"] = dict(sha256=exclusion["sha256"],
+                                                         recipe_ids=sorted(exclusion["recipe_ids"]))
     contract = dict(bank_sha=source["sha256"], checkpoint_sha=weights["sha256"],
                     sampler_revision=HIERARCHICAL_REVISION, seed=seed, cycle=cycle,
                     batch_size=batch_size, accumulation=accumulation, replay_percent=replay_percent,
@@ -231,6 +249,29 @@ def build_window(manifest, checkpoint, *, updates, seed, batch_size, accumulatio
         assignments, focus_report = select_focus(focus_rows, focus_recipes, seed=seed,
                                                  cycle=cycle, parent_cap=focus_parent_cap,
                                                  coverage=prior_coverage)
+        if exclusion is not None:
+            located = {row.recipe_id: (row.group, row.index) for row in focus_rows}
+            keys = [located.get(recipe_id) for recipe_id in exclusion["recipe_ids"]]
+            if any(key is None or key not in assignments for key in keys):
+                raise ValueError("A post-selection exclusion must name recipes selected by this focus plan")
+            for key in keys:
+                del assignments[key]
+            chosen = [row for row in focus_rows if (row.group, row.index) in assignments]
+            parent_counts = Counter(row.parent_id for row in chosen)
+            assigned = Counter(assignments.values())
+            tag_counts = Counter(tag for row in chosen for tag in row.tags)
+            focus_report["post_selection_exclusion"] = dict(
+                sha256=exclusion["sha256"], recipe_ids=sorted(exclusion["recipe_ids"]),
+                selected_before_exclusion=focus_report["selected_recipes"],
+                quota_assigned_before_exclusion=focus_report["quota_assigned"],
+                replacement="NONE", supply_shortfall_scope="selection before exclusion")
+            focus_report.update(
+                selected_recipes=len(assignments), selected_parents=len(parent_counts),
+                max_selected_per_parent=max(parent_counts.values(), default=0),
+                quota_assigned={k: assigned[k] for k in SHARES},
+                quota_deficits={k: max(0, focus_report["quota_requested"][k] - assigned[k]) for k in SHARES},
+                tag_counts={k: tag_counts[k] for k in SHARES if k != "base"},
+                operator_counts=dict(sorted(Counter(g for g, _ in assignments).items())))
         if monitor_ref:
             focus_report.update(full_bank_recipes=document["supervised_recipes"],
                                 full_bank_parents=document["parent_tasks"], fit_eligibility=fit_eligibility)
