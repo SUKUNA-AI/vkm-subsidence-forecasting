@@ -23,7 +23,7 @@ def test_paired_operator_rank_and_strict_pilot():
     now = [_row("a", str(i), .1) for i in range(19)] + [_row("b", "p", .8)]
     gate = r3.pilot_gate(now[::-1], ref)
     assert gate["passed"] and gate["decision"] == "GO"
-    assert gate["rank"] == pytest.approx((.8, .225, .225, -.9))
+    assert gate["rank"] == pytest.approx((.08125, .225, .8, -.9))
     assert gate["candidate"]["macro"]["q_raw"] == pytest.approx(.45)
     assert gate["candidate"]["tail_count"] == 2
     assert gate == r3.pilot_gate(now, ref[::-1])
@@ -53,10 +53,22 @@ def test_reject_incomplete_or_changed_population(bad):
         r3.monitor_summary(bad, [_row()])
 
 
+def test_score_squares_tasks_then_averages_with_equal_operator_weights():
+    ref = [_row("a", "1", 2.), _row("a", "2", 2.), _row("b", "3", 2.)]
+    now = [_row("a", "1", .4), _row("a", "2", .8), _row("b", "3", .2)]
+    result = r3.monitor_summary(now, ref)
+    assert result["admissible"]
+    assert result["candidate"]["operators"]["a"]["q_guarded_squared"]["mean"] == pytest.approx(.10)
+    assert result["score"] == pytest.approx(((.2**2 + .4**2) / 2 + .1**2) / 2)
+    assert result["rank"] == pytest.approx((.055, .4, .3, -.6))
+    assert result["score"] != pytest.approx((.3**2 + .1**2) / 2)
+    assert result["score"] != pytest.approx((.2**2 + .4**2 + .1**2) / 3)
+
+
 def test_no_fabricated_zero_denominator():
     ref = [_row(value=0.)]
     result = r3.pilot_gate(ref, ref)
-    assert result["score"] is result["rank"] is None and not result["passed"]
+    assert result["score"] == 0. and result["rank"] is None and not result["passed"]
     assert not r3.monitor_summary([_row()], ref)["admissible"]
 
 
@@ -204,9 +216,9 @@ def test_invalid_checkpoint_never_replaces_last(run, bad):
 
 
 def test_rank_ties_restore_and_earliest_step(run):
-    ref = [_row(value=1.), _row("b", value=2.)]
-    first = r3.monitor_summary([_row(), _row("b", value=1.)], ref)
-    second = r3.monitor_summary([_row(), _row("b", value=.75)], ref)
+    ref = [_row(value=1.), _row("b", value=2., guarded_residual=2.)]
+    first = r3.monitor_summary([_row(), _row("b", value=1., guarded_residual=1.)], ref)
+    second = r3.monitor_summary([_row(value=1.), _row("b", value=.5, guarded_residual=.5)], ref)
     assert first["score"] == second["score"] and second["rank"] < first["rank"]
     for decision, improved in [(first, True), (second, True), (second, False)]:
         event = r3.observe_monitor(run.schedule, decision, run.advance())

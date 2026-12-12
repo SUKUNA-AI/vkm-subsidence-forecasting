@@ -60,8 +60,12 @@ def _summarize(tasks):
     groups = defaultdict(list)
     for key in sorted(tasks):
         row = tasks[key]
-        groups[key[0]].append(dict(row, scale_error=abs(row["scale"] - 1.)))
-    metrics = (*_METRICS, "scale_error")
+        # Square each task before either average. A large operator gets one vote.
+        q2 = float(row["q_guarded"]) * row["q_guarded"]
+        if not isfinite(q2):
+            raise ValueError("Nonfinite squared guarded q")
+        groups[key[0]].append(dict(row, scale_error=abs(row["scale"] - 1.), q_guarded_squared=q2))
+    metrics = (*_METRICS, "scale_error", "q_guarded_squared")
     ops = {}
     for operator, rows in groups.items():
         ops[operator] = dict(count=len(rows), useful=sum(row["resolved_gain"] for row in rows),
@@ -77,6 +81,8 @@ def monitor_summary(rows, baseline):
     """Rank against one fixed paired reference. Lower is better, exact ties keep the earlier step.
 
     R is normalized by ||b||, q by ||r||. Energies are nonnegative errors.
+    Rank by macro mean squared guarded q, upper-decile guarded R, worst
+    operator mean R ratio and negative lower-decile paired fractional gain.
     A zero reference R permits only exact zero and contributes no ratio.
     """
     now, ref = _tasks(rows), _tasks(baseline)
@@ -113,13 +119,13 @@ def monitor_summary(rows, baseline):
                 vetoes.append(f"{metric}.{stat}")
     if candidate["useful"] < base["useful"]:
         vetoes.append("useful")
+    score = candidate["macro"]["q_guarded_squared"]
     if not ratios or not gains:
         vetoes.append("no_positive_reference")
-        rank = score = None
+        rank = None
     else:
-        score = max(ratios)
         rank = (score, candidate["pooled"]["guarded_residual"]["tail_mean"],
-                candidate["macro"]["guarded_residual"], -_stats(gains)["p10"])
+                max(ratios), -_stats(gains)["p10"])
         if not all(map(isfinite, rank)):
             raise ValueError("Nonfinite paired TRAIN rank")
     return dict(policy=POLICY, tasks_sha256=hp_coverage._digest(identities),
