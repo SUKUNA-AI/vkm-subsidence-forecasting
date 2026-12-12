@@ -4,6 +4,7 @@ Every process must be wrapped by the shared GPU lease owner. The dataset, both
 native libraries and model plan are supplied as content-addressed resources.
 """
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -132,8 +133,21 @@ def open_session(spec):
                                   bank_path=args.bank, bank_sha256=pins["bank"]["sha256"])
     monitor = hp_r3_data.bind_monitor(doc, batches, bound)
     optimizer, config = build_cold_adamw(model, lr=spec["peak_lr"])
+    if spec["graph"] not in ("fixed", "cached"):
+        raise ValueError("Unknown frozen graph action")
+    sources = {}
+    for path in sorted((*Path(__file__).parent.glob("hp_r3*.py"), ROOT/"native/amhf_core/src/r3_closure.cu",
+                        ROOT/"native/amhf_core/src/r3_normalization.cu",
+                        ROOT/"src/vkm_world/representations/world0/r3_mechanics.py",
+                        ROOT/"src/vkm_world/representations/world0/p12_cuda_native.py")):
+        sources[path.relative_to(ROOT).as_posix()] = sha(path)
+    route = dict(graph=spec["graph"], sources=sources, lower_level=route_identity(),
+                 git_tree=git("rev-parse", "HEAD^{tree}"), binaries={
+                     k:pins[k]["sha256"] for k in ("native_library", "normalization", "verifier")})
+    route["revision"] = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+    config["clip_norm"] = "bound_by_calibration_q90"
     identity = training.plain_metadata(dict(
-        schema=SCHEMA, head=spec["head"], route=route_identity(), pins=pins,
+        schema=SCHEMA, head=spec["head"], route=route, pins=pins,
         plan_sha256=bound.plan_sha256, monitor_sha256=mp["sha256"], model_hash=model_hash,
         signature=model.signature, optimizer=config, torch=str(torch.__version__),
         device=torch.cuda.get_device_name(), cuda=str(torch.version.cuda),
@@ -199,18 +213,26 @@ def screening(session, job, start, end):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["screen", "screen_main", "qualify", "pilot", "continue"])
+    parser.add_argument("action", choices=["screen", "screen_main", "profile", "qualify", "pilot", "continue"])
     parser.add_argument("job", type=Path)
     parser.add_argument("spec", type=Path)
     parser.add_argument("digest")
+    parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
     spec = read(dict(path=str(args.spec), sha256=args.digest))
     started = time.monotonic()
     session = open_session(spec)
     record(args.job/"IDENTITY.json", session.identity)
     log_event(opened=True, updates=len(session.bound.order), seconds=time.monotonic()-started)
-    with production_gradient_route(session.model):
-        if args.action in {"screen", "screen_main"}:
+    from scripts.amhf_p12.hp_r3_graph import cached_graph_evaluation
+    with production_gradient_route(session.model), (
+            cached_graph_evaluation() if spec["graph"] == "cached" else nullcontext()):
+        if args.action == "profile":
+            from scripts.amhf_p12.hp_r3_profile import profile
+            if spec["graph"] != "fixed":
+                raise ValueError("The A/B profile must begin with the original graph")
+            result = profile(session, spec)
+        elif args.action in {"screen", "screen_main"}:
             start, end = ((0, PILOT) if args.action == "screen" else (PILOT, len(session.bound.order)))
             result = screening(session, args.job, start, end)
         else:

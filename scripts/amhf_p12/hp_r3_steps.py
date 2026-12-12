@@ -78,18 +78,18 @@ class PreparedStage:
                 direct[i] = torch.as_tensor(verified, device=t.device)
         return direct
 
-    def evaluate(self, model):
+    def evaluate(self, model, *, return_delta=False):
         from scripts.amhf_p12.hp_r3_objective import r3_objective
         delta = model.r3_addition(self.carrier, self.packed,
                                   lift_action=self.physics.lift_action, fast_graph=True)
         fine = self.anchor.local + self.balance.complement(delta)
         result = r3_objective(self.physics.operator, self.residual, self.anchor.protected,
                               fine, self.anchor.global_extra)
-        return fine, result
+        return (fine, result, delta) if return_delta else (fine, result)
 
 
 def prepare_stage(batch, model, indices, device_rows=None):
-    if not getattr(batch, "r3_enabled", False):
+    if not getattr(batch, "r3_enabled", False) or getattr(batch, "r3_verifier", None) is None:
         raise ValueError("An unbound R3 workset is not an implicit R2 fallback")
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
@@ -100,6 +100,8 @@ def prepare_stage(batch, model, indices, device_rows=None):
 
 @torch.no_grad()
 def screen_stage(stage, checks=None):
+    if stage.verifier is None:
+        raise RuntimeError("The high-accuracy verifier is mandatory for every R3 update")
     closure = stage.closure([] if checks is None else checks)
     if not bool(torch.isfinite(closure).all() & (closure < STRICT_LIMIT).all()):
         raise FloatingPointError(f"Unresolved R3 stage or re-anchored teacher closure: {closure.tolist()}")
