@@ -30,7 +30,7 @@ def bound(tmp_path_factory):
     directory = tmp_path_factory.mktemp("bound")
     window, order = [], []
     for step in range(781):
-        group = step % 20
+        group = step % (9 if step < 64 else 20)
         indices = list(range(8 * step, 8 * step + 8))
         recipes = [dict(recipe_id=str(i), parent_id=str(i), operator_id=str(group), origin="toy",
                         stage=1, stage_id="s", carrier="B16") for i in indices]
@@ -55,7 +55,8 @@ def case(tmp_path, bound, monkeypatch):
     spec = dict(peak_lr=2e-4, main_seconds=1800)
     identity = dict(schema="synthetic", plan=bound.plan_sha256)
     baseline = _rows(1.)
-    control = SimpleNamespace(stop=None, error=None, hold=set(), unsafe=set(), calls=[], measured=[])
+    control = SimpleNamespace(stop=None, error=None, hold=set(), unsafe=set(), calls=[], measured=[],
+                              scale_veto=set(), values={})
 
     def fresh(name, action="pilot"):
         job = tmp_path / name
@@ -98,7 +99,10 @@ def case(tmp_path, bound, monkeypatch):
     def observe(monitor, model):
         step = int(model.weight.item())
         control.measured.append(step)
-        rows = _rows(1. if step in control.hold else .25 if step == len(bound.order) else .5)
+        default = 1. if step in control.hold else .25 if step == len(bound.order) else .5
+        rows = _rows(control.values.get(step, default))
+        if step in control.scale_veto:
+            rows[0]["scale"] = .01
         rows[0]["physical_ok"] = step not in control.unsafe
         return rows
 
@@ -127,10 +131,25 @@ def test_initial_qualification_without_updates(case):
 
 
 def test_pilot_to_new_directory_preserves_adamw_schedule_and_actual_coverage(case):
+    # Step 64 wins on score but fails only the stricter pilot screen. At 256
+    # even a better passing score cannot establish the plateau reference.
+    case.control.values.update({64: .1, 256: .3})
+    case.control.scale_veto.add(64)
     session, args = case.fresh("pilot")
     pilot = case.execute(session, args)
     assert pilot["status"] == "PILOT_PASSED" and pilot["pilot_passed"]
-    assert pilot["completed_steps"] == 512 and pilot["selected_optimizer_step"] == 64
+    assert pilot["completed_steps"] == pilot["selected_optimizer_step"] == 512
+    saved = training.runtime._load(args.job / "last.pt")
+    checks = saved["report"]["checks"]
+    assert checks[0]["coverage"]["operator_links"] == 9
+    assert checks[0]["score"] < checks[2]["score"] < checks[3]["score"]
+    assert checks[0]["pilot_vetoes"] and not checks[0]["vetoes"]
+    assert not checks[2]["pilot_vetoes"] and not checks[3]["pilot_vetoes"]
+    assert checks[2]["selection_vetoes"] == ["coverage"] and not checks[3]["selection_vetoes"]
+    assert [row["scheduler_event"]["run_best_updated"] for row in checks] == [False]*3 + [True]
+    assert saved["scheduler"]["run_best_update"] == saved["scheduler"]["significant_update"] == 512
+    assert saved["scheduler"]["run_best"] == saved["scheduler"]["significant_reference"] == checks[3]["score"]
+    assert training.runtime._digest(args.job / "selected.pt") == pilot["selected_sha256"]
     assert pilot["coverage"] == dict(optimizer_updates=512, presentations=4096, unique_parents=4096,
                                      operator_links=20)
     assert case.control.measured == [64, 128, 256, 512]
@@ -142,6 +161,8 @@ def test_pilot_to_new_directory_preserves_adamw_schedule_and_actual_coverage(cas
     result = case.execute(new, main, args.job)
     assert result["status"] == "TRAINED" and result["completed_steps"] == 781
     assert case.control.measured[-2:] == [768, 781] and case.control.calls[512] == (512, 1e-4)
+    resumed = json.loads((main.job / "checkpoints.jsonl").read_text().splitlines()[0])
+    assert resumed["selected_step"] == 512 and resumed["selected_sha256"] == pilot["selected_sha256"]
     assert result["selected_sha256"] != pilot["selected_sha256"]
     assert result["selected_sha256"] == training.runtime._digest(main.job / "selected.pt")
     assert result["selected_optimizer_step"] == 781
@@ -194,9 +215,24 @@ def test_interrupted_stop_then_resume_without_duplicate_or_extra_schedule_event(
     second.resume = args.job
     case.control.stop = 64
     result = case.execute(again, second)
-    assert result["selected_optimizer_step"] == 64 and result["coverage"]["presentations"] == 512
+    assert result["selected_optimizer_step"] is result["selected_sha256"] is None
+    assert not (second.job / "selected.pt").exists() and result["coverage"]["presentations"] == 512
+    state = training.runtime._load(second.job / "last.pt")["scheduler"]
+    assert state["run_best_update"] is state["significant_update"] is None
     assert case.control.measured == [17, 64]
     assert [i for i, _ in case.control.calls] == list(range(64))
+
+
+def test_pilot_only_veto_at_open_coverage_prevents_selection(case, monkeypatch):
+    monkeypatch.setattr(training, "SAVE_EVERY", 256)
+    case.control.scale_veto.add(512)
+    session, args = case.fresh("veto")
+    result = case.execute(session, args)
+    assert result["status"] == "PILOT_HOLD" and result["selected_sha256"] is None
+    saved = training.runtime._load(args.job / "last.pt")
+    final = saved["report"]["checks"][-1]
+    assert final["scheduler_event"]["coverage_gate_open"] and not final["vetoes"] and final["pilot_vetoes"]
+    assert saved["scheduler"]["run_best_update"] is saved["scheduler"]["significant_update"] is None
 
 
 def test_group_failure_propagates_with_preceding_commit_intact(case):

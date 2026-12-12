@@ -191,6 +191,8 @@ class _Run:
         if (self.step != result["completed_steps"] or checks != [n for n in self.checks if n <= self.step]
                 or self.scheduler.last_observed_update != (checks[-1] if checks else -1)
                 or self.scheduler.stop_reason is not None
+                or any(n is not None and n < PILOT for n in
+                       (self.scheduler.run_best_update, self.scheduler.significant_update))
                 or self.report["physical_failure_step"] is not None
                 or any(row["physical_ok"] is not True for row in self.report["checks"])
                 or self.report.get("selected_checkpoint_sha256") != result["selected_sha256"]
@@ -207,6 +209,7 @@ class _Run:
         return (self.step == PILOT and self.report["physical_failure_step"] is None
                 and seen == self.scheduler.last_coverage
                 and self.scheduler._gate(seen) and self.scheduler.last_scheduled_admissible
+                and self.scheduler.run_best_update == self.scheduler.significant_update == PILOT
                 and [item["step"] for item in recent] == [256, PILOT]
                 and all(runtime.pilot_gate(item["rows"], self.baseline)["passed"] for item in recent))
 
@@ -227,7 +230,17 @@ class _Run:
             terminal = (self.step == self.checks[-1] and
                         seen.presentations // self.scheduler.config.evaluation_interval
                         == self.scheduler.last_cadence_index)
-            event = runtime.observe_monitor(self.scheduler, decision, seen, is_terminal=terminal)
+            # Keep raw diagnostics, but never let a pre-quorum score seed selection or plateau.
+            vetoes = list((gate if gate is not None else decision)["vetoes"])
+            if not safe:
+                vetoes.append("physical")
+            if gate is not None and not gate["passed"] and not vetoes:
+                vetoes.append("pilot_gate")
+            if not self.scheduler._gate(seen):
+                vetoes.append("coverage")
+            entry["selection_vetoes"] = vetoes
+            selection = dict(decision, vetoes=vetoes, admissible=not vetoes)
+            event = runtime.observe_monitor(self.scheduler, selection, seen, is_terminal=terminal)
             select = event["run_best_updated"]
             entry["scheduler_event"] = event
             self.report["checks"].append(entry)
