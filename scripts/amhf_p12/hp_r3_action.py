@@ -80,13 +80,36 @@ class DeviceBalance:
         return Anchor(p, local, q - p)
 
 
+def _host_action(batch, mechanics):
+    """Keep the R3.1 Galerkin factor on its immutable host workset only.
+
+    Device evictions are more frequent than host evictions. Keep no tensors,
+    stage frames, activations or batch references in the factor cache.
+    """
+    from vkm_world.representations.world0.r3_mechanics import build_r3_global
+    capability = batch.family.capability
+    reuse = getattr(batch, "r31_enabled", False)
+    if reuse:
+        action = getattr(mechanics, "_r31_global", None)
+        if action is not None:
+            if (action.capability is not capability or
+                    action.operator_sha256 != mechanics.decoder.operator_sha256):
+                raise ValueError("A different R3.1 mechanical binding cannot reuse these factors")
+            batch.r31_factor_hits = getattr(batch, "r31_factor_hits", 0) + 1
+            return action
+    action = build_r3_global(mechanics, capability, partition_unity_basis(mechanics))
+    if reuse:
+        mechanics._r31_global = action
+        batch.r31_factor_builds = getattr(batch, "r31_factor_builds", 0) + 1
+    return action
+
+
 def bind_balance(batch, carrier, physics):
     """Retain the device copy only for the lifetime of the existing resident entry."""
-    from vkm_world.representations.world0.r3_mechanics import build_r3_global
 
     if not hasattr(carrier, "_r3_balance"):
         mechanics = carrier.blocks
-        coarse = build_r3_global(mechanics, batch.family.capability, partition_unity_basis(mechanics))
+        coarse = _host_action(batch, mechanics)
         carrier._r3_balance = DeviceBalance(physics, mechanics, coarse, batch.device)
     return carrier._r3_balance
 

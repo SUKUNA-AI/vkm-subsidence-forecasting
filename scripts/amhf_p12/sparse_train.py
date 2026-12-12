@@ -960,7 +960,11 @@ class NativeSparseBatch:
             baselines.append(state)
         return baselines
 
-    def prepare(self, model, indices, *, epoch=None, host_rows=None, device_rows=None, retain_staged_frames=False):
+    def prepare(self, model, indices, *, epoch=None, host_rows=None, device_rows=None, retain_staged_frames=False,
+                defer_r31_pack=False):
+        if defer_r31_pack and not (self.resident_hot_path and retain_staged_frames
+                                  and getattr(self, "r31_enabled", False)):
+            raise ValueError("Delayed packing requires a bound resident R3.1 stage")
         carrier, frame, physics, curriculum, domain, resident_frames = self.workset(model)
         if self.resident_hot_path and isinstance(indices, torch.Tensor) and indices.device.type != "cpu":
             raise ValueError("Resident training sample IDs must be selected on the host")
@@ -999,7 +1003,7 @@ class NativeSparseBatch:
 
             with torch.profiler.record_function("AMHF.resident_pack"):
                 staged_frames = tuple(staged(index) for index in selected)
-                prepared = carrier.pack_device(staged_frames, residual)
+                prepared = None if defer_r31_pack else carrier.pack_device(staged_frames, residual)
             result = carrier, prepared, target, r, base, residual, physics
             return (*result, staged_frames) if retain_staged_frames else result
         if self.native_curriculum and hasattr(self.family, "sample_state"):

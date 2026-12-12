@@ -20,7 +20,8 @@ _TASK = ("operator_id", "parent_id", "stage_id")
 _BINDINGS = (*_TASK, "recipe_id", "recipe_index", "operator_sha256", "operator_group",
              "carrier", "dt_s", "origin", "stage", "state_sha256", "split", "task_id",
              "bank_sha256", "monitor_sha256", "plan_sha256", "stage_order_sha256",
-             "r_norm", "b_norm", "r_sha256", "b_sha256", "x_sha256")
+             "r_norm", "b_norm", "r_sha256", "b_sha256", "x_sha256",
+             "anchor_sha256", "remaining_sha256", "anchor_weights", "anchor_energy_ok")
 _METRICS = ("q_raw", "q_guarded", "raw_residual", "guarded_residual",
             "raw_energy", "guarded_energy", "scale")
 

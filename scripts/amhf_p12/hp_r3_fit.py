@@ -91,6 +91,17 @@ def _check(row):
             raise FloatingPointError(f"R3 qualification {key} {row[key]} > {limit}")
 
 
+def _check_components(stats, *, cold):
+    a = stats["components"]["raw_log_norm"]
+    b = stats["components"]["trial_norm"]
+    c = stats["components"]["cosine"]
+    if not (0 < a < math.inf and 0 <= b < math.inf):
+        raise FloatingPointError("Invalid R3.1 gradient norms")
+    if ((cold and (b or stats["alpha_positive"])) or (b and (c is None or not math.isfinite(c)))
+            or (not b and c is not None)):
+        raise FloatingPointError("Invalid R3.1 activity or gradient angle")
+
+
 def _qualify(session, args, spec):
     offsets, witnesses = calibration_groups(session.bound.order)
     model = session.model
@@ -108,11 +119,18 @@ def _qualify(session, args, spec):
     if tensor_digest(model.state_dict()) != session.identity["model_hash"]:
         raise RuntimeError("Probe changed the initial checkpoint")
     record(args.job/"FOUR.json", proof)
+    if spec["schema"] == "amhf.r31.solver/1":
+        for stats in proof.values():
+            _check_components(stats, cold=False)
+        if not any(row["components"]["trial_norm"] > 0 for row in proof.values()):
+            raise ValueError("No active R3.1 ray in the nonzero gradient experiment")
     norms, samples = [], {}
     started = time.monotonic()
     for i, stats in groups(session, offsets, clip_norm=None, witnesses=witnesses):
         if i in witnesses:
             _check(stats)
+            if spec["schema"] == "amhf.r31.solver/1":
+                _check_components(stats, cold=True)
         norms.append(stats["grad_norm"])
         samples[i] = stats
         if len(norms) % 8 == 0:
@@ -132,6 +150,10 @@ def _qualify(session, args, spec):
         raise ValueError("Unsafe or unbalanced initial R3 monitor")
     if baseline != monitor_rows(session.monitor, model):
         raise FloatingPointError("Non-reproducible TRAIN monitor")
+    if spec["schema"] == "amhf.r31.solver/1" and any(
+            row["alpha"] != 0. or not row["q_raw"] == row["q_guarded"] == row["q_anchor"]
+            or row["raw_residual"] != row["anchor_residual"] for row in baseline):
+        raise ValueError("R3.1 zero-head initialization changed the mechanical seed")
     if tensor_digest(model.state_dict()) != session.identity["model_hash"] or session.optimizer.state:
         raise ValueError("Qualification changed cold parameters or optimizer")
     record(args.job/"BASELINE.json", baseline)
@@ -171,6 +193,8 @@ def _chain(session, source, first, action, digest):
 
 
 def execute(session, args, spec):
+    if spec["schema"] == "amhf.r31.solver/1" and args.action not in {"qualify", "pilot"}:
+        raise ValueError("The R3.1 test ends at the pilot boundary")
     paths = {k:Path(v).resolve() for k,v in spec["jobs"].items()}
     if not (spec["pilot_updates"] == PILOT and spec["pilot_seconds"] == 5400
             and spec["checkpoints"] == [64,128,256,512] and spec["epochs"] == 1
@@ -195,9 +219,15 @@ def execute(session, args, spec):
     if set(map(int, calibration["groups"])) != set(offsets):
         raise ValueError("Incomplete R3 calibration")
     proof4 = json.loads((path/"FOUR.json").read_bytes())
+    if spec["schema"] == "amhf.r31.solver/1" and not any(
+            proof4[str(i)]["components"]["trial_norm"] > 0 for i in witnesses):
+        raise ValueError("Missing active-ray derivative proof")
     for i in witnesses:
         _check(proof4[str(i)])
         _check(calibration["groups"][str(i)])
+        if spec["schema"] == "amhf.r31.solver/1":
+            _check_components(proof4[str(i)], cold=False)
+            _check_components(calibration["groups"][str(i)], cold=True)
     clip = float(np.quantile([r["grad_norm"] for r in calibration["groups"].values()], .9, method="linear"))
     if not 0 < clip < math.inf or not clip == receipt["clip_norm"] == calibration["clip_norm"]:
         raise ValueError("Unqualified AdamW clipping threshold")

@@ -19,12 +19,37 @@ def _relative(test, reference):
     return delta / norm if norm else 0.
 
 
-def _reference(stage, batch, fine, output, delta, parameters, weight):
+def _component_stats(components):
+    """Unweighted gradients of the two group means, before clipping."""
+    raw, trial = (torch.cat([g.detach().reshape(-1).double() for g in grads if g is not None])
+                  for grads in components)
+    if raw.shape != trial.shape or not bool(torch.isfinite(raw).all() & torch.isfinite(trial).all()):
+        raise FloatingPointError("Invalid R3.1 component VJP")
+    a, b = torch.linalg.vector_norm(raw).item(), torch.linalg.vector_norm(trial).item()
+    return dict(raw_log_norm=a, trial_norm=b, cosine=float(raw @ trial / a / b) if a and b else None)
+
+
+def _accumulate(target, gradients):
+    for k, grad in enumerate(gradients):
+        if grad is not None:
+            target[k] = grad if target[k] is None else target[k] + grad
+
+
+def _reference(stage, batch, fine, output, delta, parameters, weight, components):
     """Fixed-face envelope VJP against autograd and independent host mechanics."""
     from vkm_world.representations.world0.r3_mechanics import R3Mechanics
 
     loss, raw, guard, scales = output
-    gf, _ = r3_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
+    if stage.seed is None:
+        gf, _ = r3_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
+    else:
+        from scripts.amhf_p12.hp_r31_objective import r31_derivative
+        terms = r31_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
+        gf = .5 * (terms[0] + terms[1])
+        for grads, term in zip(components, terms, strict=True):
+            part = torch.autograd.grad(fine, parameters, grad_outputs=term * weight,
+                                       allow_unused=True, retain_graph=True)
+            _accumulate(grads, part)
     direct, = torch.autograd.grad(loss.sum(), fine, retain_graph=True)
     modal_error = _relative(direct, gf)
     refs = torch.autograd.grad(fine, parameters, grad_outputs=gf * weight,
@@ -33,7 +58,14 @@ def _reference(stage, batch, fine, output, delta, parameters, weight):
     mechanics = R3Mechanics(blocks, batch.family.capability, partition_unity_basis(blocks))
     cpu_errors = []
     for j, r in enumerate(stage.residual.cpu().numpy()):
-        cpu = mechanics.decompose(r, np.zeros_like(r), delta[j].detach().cpu().numpy())
+        addition = delta[j].detach().cpu().numpy()
+        if stage.seed is None:
+            cpu = mechanics.decompose(r, np.zeros_like(r), addition)
+        else:
+            cpu = mechanics.decompose31(stage.load[j].cpu().numpy(), stage.start[j].cpu().numpy(),
+                                        addition, residual=r)
+            cpu_errors.append(_relative(stage.seed.displacement[j].cpu(), torch.from_numpy(cpu.anchor.copy())))
+            cpu_errors.append(_relative(stage.seed.remaining[j].cpu(), torch.from_numpy(cpu.remaining.copy())))
         for test, ref in ((raw[j], cpu.raw), (guard[j], cpu.guard)):
             cpu_errors.append(_relative(test.detach().cpu(), torch.from_numpy(ref.copy())))
     return refs, modal_error, max(cpu_errors)
@@ -59,6 +91,7 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
                 count = sum(len(ix) for _, ix in order[i])
                 actual, metrics = [], []
                 analytic = [None] * len(params)
+                components = [[None] * len(params) for _ in range(2)] if i in witnesses else None
                 modal, mechanical = 0., 0.
             if projection is not None:
                 actual.append(projection.observe_microbatch(i, j, group, list(indices), batch.family))
@@ -69,24 +102,32 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
             if len(loss) != len(indices):
                 raise ValueError("Unexpected R3 microbatch size")
             if i in witnesses:
-                refs, em, ec = _reference(stage, batch, fine, output, delta, params, 1./count)
-                for k, grad in enumerate(refs):
-                    if grad is not None:
-                        analytic[k] = grad if analytic[k] is None else analytic[k] + grad
+                refs, em, ec = _reference(stage, batch, fine, output, delta, params, 1./count, components)
+                _accumulate(analytic, refs)
                 modal, mechanical = max(modal, em), max(mechanical, ec)
             (loss.sum()/count).backward()
             with torch.no_grad():
                 # Do not keep activations alive across microbatches.
-                metrics.append(loss_components(stage, output))
-            del stage, fine, output, loss, raw, guard, scales, delta
+                parts = loss_components(stage, output)
+                revised = stage.seed is not None
+                if revised:
+                    # log1p is applied before taking the mean over the group.
+                    parts = torch.column_stack((parts, torch.log1p(parts[:, 1]), scales[:, 0]))
+                metrics.append(parts)
+            del stage, fine, output, loss, raw, guard, scales, delta, parts
             if j + 1 < len(order[i]):
                 continue
             all_values = torch.cat(metrics)
             if len(all_values) != count or not bool(torch.isfinite(all_values).all()):
                 raise FloatingPointError("Incomplete R3 loss data")
-            total, raw2, guarded2 = all_values.mean(0).tolist()
+            total, raw2, guarded2, *extra = all_values.mean(0).tolist()
             norm = clip_fp64_gradients(model, clip_norm if step else math.inf)
             details = {}
+            if revised:
+                details.update(raw_log=extra[0], alpha_mean=extra[1],
+                               alpha_positive=int(torch.count_nonzero(all_values[:, 4])))
+                if not math.isclose(total, .5 * (extra[0] + guarded2), rel_tol=1e-10):
+                    raise ArithmeticError("Inconsistent R3.1 group loss")
             if not step:
                 if optimizer.state or norm <= 0:
                     raise RuntimeError("Calibration changed optimizer state or lost its gradient")
@@ -100,6 +141,10 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
                     live = [(p.grad, a) for p, a in zip(params, analytic, strict=True) if a is not None]
                     relative = _relative(*(torch.cat([pair[k].reshape(-1) for pair in live]) for k in (0, 1)))
                     details.update(vjp_error=relative, modal_error=modal, mechanical_error=mechanical)
+                    if revised:
+                        if any((a is None) != (b is None) for a, b in zip(*components, strict=True)):
+                            raise ValueError("Inconsistent R3.1 component support")
+                        details["components"] = _component_stats(components)
             else:
                 optimizer.step()
                 if not bool(torch.stack([torch.isfinite(p).all() for p in params]).all()):

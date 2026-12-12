@@ -30,6 +30,7 @@ from vkm_world.representations.world0 import p12_cuda_native as native
 ROOT = Path(__file__).resolve().parents[2]
 PILOT = 512
 SCHEMA = "amhf.r3.solver/1"
+R31_SCHEMA = "amhf.r31.solver/1"
 
 
 def sha(path):
@@ -87,8 +88,12 @@ class Session:
 
 def open_session(spec):
     validate_lease(spec["pins"]["shared_gpu_lock_provider"])
-    if spec["schema"] != SCHEMA or git("status", "--porcelain") or git("rev-parse", "HEAD") != spec["head"]:
+    revised = spec["schema"] == R31_SCHEMA
+    if (spec["schema"] not in (SCHEMA, R31_SCHEMA) or git("status", "--porcelain")
+            or git("rev-parse", "HEAD") != spec["head"]):
         raise RuntimeError("The R3 working tree must be clean and match the pinned commit")
+    if revised and spec["authorization"] != "owner_R31_one_test_pilot_only":
+        raise ValueError("Expected the R3.1 pilot-only scope")
     pins = spec["pins"]
     prepared = read(pins["prepared"])
     plan = read(pins["model_plan"])
@@ -124,6 +129,9 @@ def open_session(spec):
     verifier = CudaVerifier(**pins["verifier"])
     for batch in batches:
         batch.r3_enabled = True
+        batch.r31_enabled = revised
+        if revised:
+            batch.reservation += batch.family.matrix.nnz * 8  # energy majorant with shared CSR pattern
         batch.r3_verifier = verifier
         # Reserve original FP64 partition inverses, two basis layouts and the bounded Gram.
         batch.reservation += batch.family.matrix.shape[0] * (8*48 + 128) + 256**2 * 8
@@ -146,6 +154,10 @@ def open_session(spec):
                         ROOT/"src/vkm_world/representations/world0/r3_mechanics.py",
                         ROOT/"src/vkm_world/representations/world0/p12_cuda_native.py")):
         sources[path.relative_to(ROOT).as_posix()] = sha(path)
+    if revised:
+        for name in ("scripts/amhf_p12/sparse_train.py", "scripts/amhf_p12/hp_schedule.py",
+                     "src/vkm_world/representations/world0/r3_physical_interval.py"):
+            sources[name] = sha(ROOT/name)
     route = dict(graph=spec["graph"], sources=sources, lower_level=route_identity(),
                  git_tree=git("rev-parse", "HEAD^{tree}"), binaries={
                      k:pins[k]["sha256"] for k in ("native_library", "normalization", "verifier",
@@ -153,11 +165,12 @@ def open_session(spec):
     route["revision"] = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
     config["clip_norm"] = "bound_by_calibration_q90"
     identity = training.plain_metadata(dict(
-        schema=SCHEMA, head=spec["head"], route=route, pins=pins,
+        schema=spec["schema"], head=spec["head"], route=route, pins=pins,
         plan_sha256=bound.plan_sha256, monitor_sha256=mp["sha256"], model_hash=model_hash,
         signature=model.signature, optimizer=config, torch=str(torch.__version__),
         device=torch.cuda.get_device_name(), cuda=str(torch.version.cuda),
-        objective="half_raw_plus_half_nnls_stage_q_squared", batch_size=2, accumulation=4,
+        objective=("post_anchor_half_log1p_raw_q2_plus_half_ray_q2" if revised else
+                   "half_raw_plus_half_nnls_stage_q_squared"), batch_size=2, accumulation=4,
         coarse="energy_scaled_protected_plus_connected_unity32", local="fp64_native_partition"))
     return Session(model, batches, bound, monitor, optimizer, config, device, identity)
 
@@ -228,6 +241,8 @@ def main():
     parser.add_argument("--pilot-sha256")
     args = parser.parse_args()
     spec = read(dict(path=str(args.spec), sha256=args.digest))
+    if spec["schema"] == R31_SCHEMA and args.action not in {"screen", "qualify", "pilot"}:
+        raise ValueError("This R3.1 program does not authorize main training")
     started = time.monotonic()
     session = open_session(spec)
     record(args.job/"IDENTITY.json", session.identity)
@@ -247,6 +262,13 @@ def main():
         else:
             from scripts.amhf_p12.hp_r3_fit import execute
             result = execute(session, args, spec)
+    if spec["schema"] == R31_SCHEMA:
+        cache = session.batches[0].cache
+        result["reuse"] = dict(factor_builds=sum(getattr(b, "r31_factor_builds", 0) for b in session.batches),
+                               factor_hits=sum(getattr(b, "r31_factor_hits", 0) for b in session.batches),
+                               host_evictions=cache.host_evictions, device_evictions=cache.evictions,
+                               host_reserved=cache.host_reserved_bytes, device_reserved=cache.reserved_bytes,
+                               peak_cuda_reserved=torch.cuda.max_memory_reserved())
     record(args.job/"RESULT.json", dict(action=args.action, identity_sha256=sha(args.job/"IDENTITY.json"),
                                         spec_sha256=args.digest, elapsed_s=time.monotonic()-started, **result))
 

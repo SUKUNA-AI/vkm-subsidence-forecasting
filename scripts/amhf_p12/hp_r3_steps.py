@@ -49,14 +49,19 @@ class PreparedStage:
     anchor: object
     matrix: object
     verifier: object = None
+    seed: object = None
 
     def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
         # verify that subtracting Br on both sides preserves that same defect.
         a = self.physics.operator
         t = self.target - self.start
-        d = self.anchor.total
-        images = a(torch.cat((t, d, t - d)))
+        d = self.anchor.total if self.seed is None else self.seed.displacement
+        if self.seed is None:
+            images = a(torch.cat((t, d, t - d)))
+        else:
+            at, arem = a(torch.cat((t, t - d))).chunk(2)
+            images = torch.cat((at, self.seed.image, arem))
         act, act_d, act_rem = images.chunk(3)
         direct = torch.stack((relative_norm(act - self.residual, self.residual),
                               relative_norm(act_rem - (self.residual - act_d), self.residual)), dim=1)
@@ -82,6 +87,12 @@ class PreparedStage:
         from scripts.amhf_p12.hp_r3_objective import r3_objective
         delta = model.r3_addition(self.carrier, self.packed,
                                   lift_action=self.physics.lift_action, fast_graph=True)
+        if self.seed is not None:
+            from scripts.amhf_p12.hp_r31_objective import r31_objective
+            fine = self.balance.complement(delta)
+            result = r31_objective(self.physics.operator, self.residual,
+                                   self.seed.displacement, fine, self.seed.remaining)
+            return (fine, result, delta) if return_delta else (fine, result)
         fine = self.anchor.local + self.balance.complement(delta)
         result = r3_objective(self.physics.operator, self.residual, self.anchor.protected,
                               fine, self.anchor.global_extra)
@@ -91,6 +102,16 @@ class PreparedStage:
 def prepare_stage(batch, model, indices, device_rows=None):
     if not getattr(batch, "r3_enabled", False) or getattr(batch, "r3_verifier", None) is None:
         raise ValueError("An unbound R3 workset is not an implicit R2 fallback")
+    if getattr(batch, "r31_enabled", False):
+        from scripts.amhf_p12.hp_r31_anchor import classical_seed
+        carrier, _, target, load, start, residual, physics, frames = batch.prepare(
+            model, indices, epoch=0, device_rows=device_rows, retain_staged_frames=True, defer_r31_pack=True)
+        balance = carrier._r3_balance
+        anchor = balance.anchor(residual)
+        seed = classical_seed(balance, residual, start, anchor)
+        packed = carrier.pack_device(frames, seed.remaining)
+        return PreparedStage(carrier, packed, target, load, start, residual, physics, balance,
+                             anchor, batch.family.matrix, batch.r3_verifier, seed)
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
     balance = carrier._r3_balance
@@ -176,13 +197,31 @@ def monitor_rows(bound, model):
                 screen_stage(stage)
                 _, (_, raw, guarded, scales) = stage.evaluate(model)
                 a = stage.anchor
-                _, _, classic, _ = r3_objective(stage.physics.operator, stage.residual,
-                                                a.protected, a.local, a.global_extra)
+                if stage.seed is None:
+                    _, _, classic, _ = r3_objective(stage.physics.operator, stage.residual,
+                                                    a.protected, a.local, a.global_extra)
+                else:
+                    classic = stage.seed.displacement
                 arrays = [v.detach().cpu().numpy() for v in
                           (stage.load, stage.start, stage.target, stage.residual, raw,
                            guarded, classic, a.protected+a.local, scales)]
-                for row, *inputs in zip(chunk, *arrays, strict=True):
-                    results.append({**row, **_metric_row(batch.family.matrix, *inputs)})
+                for j, (row, *inputs) in enumerate(zip(chunk, *arrays, strict=True)):
+                    metrics = _metric_row(batch.family.matrix, *inputs)
+                    if stage.seed is not None:
+                        import hashlib
+                        b, x, _, r, _, _, dc, _, _ = inputs
+                        from vkm_world.representations.world0.r3_mechanics import energy_certificate
+                        if not energy_certificate(batch.family.matrix, r, dc, np.zeros_like(r)).against_zero:
+                            raise ArithmeticError("Device seed not certified by the CPU monitor")
+                        metrics["alpha"] = metrics.pop("lambda_local")
+                        del metrics["lambda_global"]
+                        metrics.update(r_norm=float(np.linalg.norm(r)), b_norm=float(np.linalg.norm(b)),
+                                       anchor_weights=stage.seed.weights[j].tolist(),
+                                       anchor_energy_ok=bool(stage.seed.energy_ok[j]))
+                        for k, v in (("x", x), ("b", b), ("r", r), ("anchor", dc),
+                                     ("remaining", stage.seed.remaining[j].cpu().numpy())):
+                            metrics[k + "_sha256"] = hashlib.sha256(v.tobytes()).hexdigest()
+                    results.append({**row, **metrics})
     finally:
         model.train(previous)
     if not results:
