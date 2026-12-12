@@ -19,7 +19,8 @@ BOUNDARY = "amhf.r3.boundary/1"
 _TASK = ("operator_id", "parent_id", "stage_id")
 _BINDINGS = (*_TASK, "recipe_id", "recipe_index", "operator_sha256", "operator_group",
              "carrier", "dt_s", "origin", "stage", "state_sha256", "split", "task_id",
-             "bank_sha256", "monitor_sha256", "r_norm", "b_norm")
+             "bank_sha256", "monitor_sha256", "plan_sha256", "stage_order_sha256",
+             "r_norm", "b_norm", "r_sha256", "b_sha256", "x_sha256")
 _METRICS = ("q_raw", "q_guarded", "raw_residual", "guarded_residual",
             "raw_energy", "guarded_energy", "scale")
 
@@ -31,6 +32,10 @@ def _tasks(rows):
         if (any(type(k) is not str or not k.strip() for k in key) or key in tasks
                 or row.get("split", "train") != "train" or row.get("carrier") in hp_coverage.PROTECTED):
             raise ValueError("Expected distinct TRAIN operator/parent/stage tasks")
+        for field in ("r_norm", "b_norm"):
+            if field in row and (type(row[field]) not in (float, int)
+                                 or not isfinite(row[field]) or row[field] <= 0):
+                raise ValueError(f"Unknown or zero normalization {field}")
         for field in _METRICS:
             value = row.get(field)
             if type(value) not in (float, int) or not isfinite(value) or value < 0:
@@ -161,6 +166,20 @@ def observe_monitor(scheduler, decision, coverage, *, is_terminal=False):
                              rank=decision["rank"], is_terminal=is_terminal)
 
 
+def pending_monitor(payload):
+    """Return 'scheduled', 'terminal', or None for a restored pre-monitor checkpoint.
+
+    On 'scheduled' observe before another optimizer update. A cadence crossing
+    on the last step also counts as scheduled. Never observe it a second time.
+    """
+    state, cursor = payload["scheduler"], payload["hp_plan_cursor"]
+    if (state["stop_reason"] is not None or state["terminal_coverage"] is not None
+            or state["last_observed_update"] == cursor["next_update"]):
+        return None
+    if cursor["presentations"] // state["config"]["evaluation_interval"] > state["last_cadence_index"]:
+        return "scheduled"
+    return "terminal" if cursor["terminal"] else None
+
 
 def _digest(path):
     with path.open("rb") as stream:
@@ -224,7 +243,7 @@ def _check(payload, projection):
     return step
 
 
-def _selection(out, payload):
+def _selection(out, payload, *, verify=False):
     """Resolve the only selected file attested by last.pt, never a speculative stage."""
     report = payload["report"]
     expected = report.get("selected_checkpoint_sha256")
@@ -236,6 +255,15 @@ def _selection(out, payload):
     for name in ("selected.pt", ".selection_pending.pt"):
         path = out / name
         if path.is_file() and _digest(path) == expected:
+            if verify:
+                saved = _load(path)
+                if (saved["cursor"]["completed_steps"] != selected
+                        or saved["report"]["selected_optimizer_step"] != selected
+                        or saved["hp_plan_cursor"]["plan_sha256"] != payload["hp_plan_cursor"]["plan_sha256"]
+                        or saved["best"] != payload["best"]
+                        or any(saved["scheduler"].get(k) != payload["scheduler"].get(k)
+                               for k in ("run_best", "run_best_update", "run_best_rank"))):
+                    raise ValueError("Selected R3 checkpoint disagrees with last.pt")
             return path
     raise ValueError("Committed R3 selection is missing or changed")
 
@@ -262,12 +290,15 @@ def _lineage(ledger, payload, projection, digest=None):
     return dict(schema=BOUNDARY, prefix_sha256=hp_coverage._digest(receipts))
 
 
-def _finish(out, payload, projection, digest):
-    selected = _selection(out, payload)
-    projection.recover(out / "last.pt", digest, payload)
+def _finish(out, payload, projection, digest, *, recovering=False):
+    selected = _selection(out, payload, verify=recovering)
+    ledger = projection.recover(out / "last.pt", digest, payload)
     if selected is not None and selected.name != "selected.pt":
         selected.replace(out / "selected.pt")
     projection.r3_last_sha256 = digest
+    projection.r3_ledger_sha256 = hp_coverage._digest(ledger)
+    projection.r3_selection = (payload["report"].get("selected_optimizer_step"),
+                               payload["report"].get("selected_checkpoint_sha256"))
 
 
 def recover_boundary(out, projection):
@@ -279,11 +310,18 @@ def recover_boundary(out, projection):
     payload = _load(last)
     step = _check(payload, projection)
     digest = _digest(last)
-    expected = _lineage(projection._read_projection(), payload, projection, digest)
+    ledger = projection._read_projection()
+    expected = _lineage(ledger, payload, projection, digest)
     # The trainer can publish a pristine step-zero checkpoint by directory rename.
     if (step or "r3_boundary" in payload) and payload.get("r3_boundary") != expected:
         raise ValueError("R3 checkpoint lineage differs from committed history")
-    _finish(out, payload, projection, digest)
+    offset = ledger["progress"]["update_offset"]
+    if offset:
+        rows = [r for update in projection.plan["window"][:offset] for r in hp_coverage._update_rows(update)]
+        committed, _, _ = hp_coverage._apply(projection.seed["committed"], rows)
+        if hp_coverage._encode(committed) != hp_coverage._encode(ledger["committed"]):
+            raise ValueError("Committed R3 coverage differs from the exact prefix")
+    _finish(out, payload, projection, digest, recovering=True)
     return payload
 
 
@@ -313,14 +351,24 @@ def save_boundary(out, payload, projection, *, select=False):
         raise ValueError("Pinned R3 plan changed")
     fields = projection.checkpoint_fields(step)
     report = payload["report"].copy()
-    updated = dict(payload, report=report, **fields)
+    if (report.get("selected_optimizer_step"), report.get("selected_checkpoint_sha256")) != getattr(
+            projection, "r3_selection", (None, None)):
+        raise ValueError("Selection changed outside the R3 transaction")
+    # This link advances on every write. The coverage predecessor, by contrast,
+    # stays pinned to the original receipt for the entire same-step sequence.
+    updated = dict(payload, report=report, r3_previous_last_sha256=getattr(projection, "r3_last_sha256", None),
+                   **fields)
     if select:
         if not step or report.get("selected_optimizer_step") == step:
             raise ValueError("R3 selection requires a new observed optimizer step")
         report["selected_optimizer_step"] = step
         report.pop("selected_checkpoint_sha256", None)
     _check(updated, projection)
-    updated["r3_boundary"] = _lineage(projection._read_projection(), updated, projection)
+    ledger = projection._read_projection()
+    if (hasattr(projection, "r3_ledger_sha256")
+            and projection.r3_ledger_sha256 != hp_coverage._digest(ledger)):
+        raise ValueError("R3 ledger changed after the previous commit")
+    updated["r3_boundary"] = _lineage(ledger, updated, projection)
     if select:
         staged = out / ".selection_pending.pt"
         _write(staged, updated)

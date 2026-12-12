@@ -122,8 +122,10 @@ def test_initial_publish_then_repeated_same_step_lineage_and_later_selection(run
     run.select(seen)
     for i in range(3):
         run.report["note"] = i
+        previous = r3._digest(out / "last.pt")
         saved = r3.save_boundary(out, run.payload(), p)
         assert saved[p.PARENT_FIELD] == original
+        assert saved["r3_previous_last_sha256"] == previous
         assert run.restart() == saved
     assert len(hp_coverage.load(p.path)["commits"]) == 1
     run.select(run.advance(), value=.3)
@@ -239,3 +241,60 @@ def test_repeated_save_rejects_rewritten_earlier_receipt(run):
     hp_coverage.save_atomic(run.projection.path, ledger)
     with pytest.raises(ValueError, match="lineage"):
         run.restart()
+    with pytest.raises(ValueError, match="ledger changed"):
+        r3.save_boundary(run.out, run.payload(), run.projection)
+
+
+def test_scheduled_monitor_is_still_due_after_pre_observation_crash(run):
+    seen = run.advance()
+    r3.save_boundary(run.out, run.payload(), run.projection)
+    assert r3.pending_monitor(run.restart()) == "scheduled"
+    run.select(seen)
+    assert r3.pending_monitor(run.restart()) is None
+
+
+@pytest.mark.parametrize("crossing", [True, False])
+def test_terminal_monitor_once_even_if_it_crosses_cadence(run, crossing):
+    from dataclasses import replace
+
+    n = len(run.bound.order)
+    interval = run.bound.cursor(n).presentations + int(not crossing)
+    run.schedule.config = replace(run.schedule.config, evaluation_interval=interval)
+    for _ in range(n):
+        seen = run.advance()
+    r3.save_boundary(run.out, run.payload(), run.projection)
+    assert r3.pending_monitor(run.restart()) == ("scheduled" if crossing else "terminal")
+    decision = r3.monitor_summary([_row()], [_row(value=1.)])
+    event = r3.observe_monitor(run.schedule, decision, seen, is_terminal=not crossing)
+    assert event["run_best_updated"]
+    r3.save_boundary(run.out, run.payload(), run.projection, select=True)
+    assert r3.pending_monitor(run.restart()) is None
+
+
+def test_reject_ledger_with_equal_counts_but_wrong_recipes(run):
+    run.select(run.advance())
+    ledger = hp_coverage.load(run.projection.path)
+    ledger["committed"]["unique_recipes"][0] = "x"
+    hp_coverage.save_atomic(run.projection.path, ledger)
+    with pytest.raises(ValueError, match="exact prefix"):
+        run.restart()
+
+
+def test_selected_step_must_agree_even_with_matching_hash(run):
+    run.select(run.advance())
+    last = r3.save_boundary(run.out, run.payload(), run.projection)
+    path = run.out / "selected.pt"
+    data = r3._load(path)
+    data["report"]["selected_optimizer_step"] = 0
+    r3._write(path, data)
+    last["report"]["selected_checkpoint_sha256"] = r3._digest(path)
+    r3._write(run.out / "last.pt", last)
+    with pytest.raises(ValueError, match="disagrees"):
+        run.restart()
+
+
+@pytest.mark.parametrize("change", [{"r_norm": 0.}, {"b_norm": -1.}, {"r_sha256": "wrong"}])
+def test_explicit_norms_and_input_bindings(change):
+    ref = _row(r_norm=1., b_norm=1., r_sha256="same")
+    with pytest.raises(ValueError):
+        r3.pilot_gate([dict(ref, **change)], [ref])
