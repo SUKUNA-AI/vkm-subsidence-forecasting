@@ -72,6 +72,12 @@ KNOWN_SKIPS = (
 # These Win32 process primitives cannot run on Linux; Windows-offline executes
 # both tests as mandatory. Match exact cases and reason, never neighbouring tests.
 LINUX_NOT_RUN = (
+    ("tests/world/test_p12_hp_shard_verification.py::test_mmaps_reuses_checked_hardlink_after_evicting_map",
+     "Requires a local Windows NTFS or ReFS shard"),
+    ("tests/world/test_p12_hp_shard_verification.py::test_live_map_keeps_pin_when_verifier_evicts_its_handle",
+     "Requires a local Windows NTFS or ReFS shard"),
+    ("tests/world/test_p12_hp_shard_verification.py::test_existing_writable_mapping_prevents_an_immutability_pin",
+     "Requires a local Windows NTFS or ReFS shard"),
     ("tests/engineering/test_engineering_hidden_launch.py::test_actual_native_process_and_detached_runner_hidden",
      "Windows creation flags only"),
     ("tests/engineering/test_engineering_hidden_launch.py::test_taskkill_fallback_hidden_without_running_taskkill",

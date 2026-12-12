@@ -21,6 +21,7 @@ def library():
 
 
 @pytest.mark.parametrize("workers", (1, 2, 4, 8))
+@pytest.mark.native_source
 def test_gather_preserves_order_duplicates_and_every_bit(library, workers):
     # These are transport patterns, not admissible mechanics vectors.
     bits = np.array([0, 1, (1 << 63), 0x7FEFFFFFFFFFFFFF, 0x7FF8000000000032], dtype=np.uint64)
@@ -37,6 +38,7 @@ def test_gather_preserves_order_duplicates_and_every_bit(library, workers):
         gather.copy_into((), empty)
 
 
+@pytest.mark.native_source
 def test_failed_validation_leaves_the_entire_output_intact(library):
     out = np.full((2, 5), 13., dtype=np.float64)
     valid = np.arange(5, dtype=np.float64)
@@ -52,6 +54,7 @@ def test_failed_validation_leaves_the_entire_output_intact(library):
         np.testing.assert_array_equal(out, np.stack((valid, valid)))
 
 
+@pytest.mark.native_source
 def test_same_pool_serializes_concurrent_calls_and_shuts_down(library):
     def exercise(gather, value):
         row = np.full(32768, value, dtype=np.float64)

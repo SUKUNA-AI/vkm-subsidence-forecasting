@@ -434,3 +434,16 @@ print('ACCOUNTING='+json.dumps(checks.run_tests(pathlib.Path(sys.argv[2]),'world
     assert "Historical source qualification requires locally available" in explicit.stdout
     assert "skipped" not in explicit.stdout
     assert victim_fingerprint() == victim_before, "fixture must not change a caller-selected Git repository"
+
+
+def test_shard_platform_requirement_is_narrow():
+    reason = "Requires a local Windows NTFS or ReFS shard"
+    prefix = "tests/world/test_p12_hp_shard_verification.py::"
+    for name in ("test_mmaps_reuses_checked_hardlink_after_evicting_map",
+                 "test_live_map_keeps_pin_when_verifier_evicts_its_handle",
+                 "test_existing_writable_mapping_prevents_an_immutability_pin"):
+        assert CHECKS.allowed_skip(prefix + name, reason, host_platform="linux")
+        assert not CHECKS.allowed_skip(prefix + name, reason, host_platform="win32")
+        assert not CHECKS.allowed_skip(prefix + name, "other", host_platform="linux")
+    assert not CHECKS.allowed_skip(prefix + "test_fallback_rejects_truncate_and_bad_shape",
+                                   reason, host_platform="linux")

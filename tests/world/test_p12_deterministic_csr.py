@@ -46,6 +46,7 @@ def test_route_identity_names_mechanical_action_and_rejects_other_runtime(monkey
         route.check_route_identity(other)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("AMHF_NATIVE_GPU_TESTS") != "1" or not torch.cuda.is_available(),
                     reason="CUDA tests run only inside the shared GPU lock")
 def test_cuda_rows_are_repeatable_width_independent_and_accurate():
