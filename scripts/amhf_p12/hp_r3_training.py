@@ -7,14 +7,15 @@ from pathlib import Path
 from shutil import copyfileobj
 from time import monotonic
 
+import torch
+
 from scripts.amhf_p12 import hp_coverage, hp_r3_runtime as runtime
 from scripts.amhf_p12.hp_plan_binding import HPCheckpointCoverage
 from scripts.amhf_p12.hp_r3_steps import monitor_rows
 from scripts.amhf_p12.hp_schedule import CommittedCoverage, CoverageGatedAdaptivePlateau, CoveragePlateauConfig
 from scripts.amhf_p12.sparse_train import capture_rng, restore_rng
 
-PILOT, END = 512, 8192
-CHECKS = (64, 128, 256, PILOT, *range(768, END + 1, 256))
+PILOT, MAX_UPDATES = 512, 8192
 SAVE_EVERY = 16
 LEDGER = HPCheckpointCoverage.PROJECTION_NAME
 
@@ -31,6 +32,55 @@ def _coverage(bound, step):
     return CommittedCoverage(step, cursor.presentations, cursor.unique_parents, len(links))
 
 
+def _checks(bound):
+    end = len(bound.order)
+    if not PILOT <= end <= MAX_UPDATES:
+        raise ValueError("R3 requires 512 to 8192 total updates")
+    seen = _coverage(bound, PILOT)
+    if (seen.presentations != 4096 or seen.operator_links < 20
+            or any(len(update) != 4 or any(len(ids) != 2 for _, ids in update)
+                   for update in bound.order[:PILOT])):
+        raise ValueError("R3 pilot needs 512 full updates, 4096 presentations and 20 operator links")
+    return (64, 128, *range(256, end, 256), end)
+
+
+def _adamw_groups(optimizer, scheduler, session):
+    """Validate actual saved moments against the bound parameters, not the log counters."""
+    state, groups = optimizer["state"], optimizer["param_groups"]
+    step = scheduler.updates
+    expected = scheduler._learning_rates(step, scheduler.reductions)
+    ids = [idx for group in groups for idx in group["params"]]
+    if len(set(ids)) != len(ids) or set(state) != (set(ids) if step else set()):
+        raise ValueError("Missing or unexpected AdamW parameter states")
+    result = []
+    for i, (group, live, config, lr) in enumerate(zip(
+            groups, session.optimizer.param_groups, session.optimizer_config["groups"], expected, strict=True)):
+        if (group["lr"] != lr or not isfinite(lr) or lr <= 0
+                or group.get("param_names") != config.get("parameters")):
+            raise ValueError("AdamW group identity or learning rate mismatch")
+        row = dict(group=i, role=config.get("role"), parameter_count=len(group["params"]),
+                   lr=group["lr"], expected_lr=lr, step=step, initialized=bool(step))
+        if step:
+            moments = {"exp_avg": [], "exp_avg_sq": []}
+            for idx, parameter in zip(group["params"], live["params"], strict=True):
+                slot = state[idx]
+                if slot["step"].item() != step:
+                    raise ValueError("AdamW parameter step disagrees with the scheduler")
+                for key, values in moments.items():
+                    value = slot[key]
+                    if value.shape != parameter.shape or value.dtype != parameter.dtype:
+                        raise ValueError("AdamW moment shape or dtype mismatch")
+                    values.append(value.detach().reshape(-1))
+            for key, values in moments.items():
+                vector = torch.cat(values).cpu().double()
+                if not torch.isfinite(vector).all() or key == "exp_avg_sq" and (vector < 0).any():
+                    raise FloatingPointError(f"Invalid AdamW {key}")
+                row[key + "_l2"] = torch.linalg.vector_norm(vector).item()
+                row[key + "_abs_max"] = vector.abs().max().item()
+        result.append(row)
+    return result
+
+
 def _copy_verified(source, target, expected):
     with source.open("rb") as src, target.open("xb") as dst:
         copyfileobj(src, dst)
@@ -44,17 +94,15 @@ class _Run:
         self.action = getattr(args, "action", "qualify")
         self.prior_seconds = 0.
         if any((self.job / name).exists() for name in
-               ("last.pt", "selected.pt", LEDGER, "updates.jsonl", "monitor.jsonl", "RESULT.json")):
+               ("last.pt", "selected.pt", LEDGER, "updates.jsonl", "monitor.jsonl", "checkpoints.jsonl", "RESULT.json")):
             raise FileExistsError("Use a fresh R3 job directory")
         if (len(baseline) != 120 or not all(row["physical_ok"] is True for row in baseline)
                 or not isfinite(clip_norm) or clip_norm <= 0 or session.optimizer.state):
             raise ValueError("Expected 120 safe initial TRAIN tasks, calibrated clip and fresh AdamW")
         runtime.monitor_summary(baseline, baseline)
+        self.checks = _checks(session.bound)
         self.projection = HPCheckpointCoverage(session.bound, self.job)
-        if len(session.bound.order) != END or session.bound.cursor(PILOT).presentations != 4096:
-            raise ValueError("Wrong R3 plan length or pilot prefix")
-        # A cadence quantum is 64 full updates. CHECKS selects which multiples
-        # are observed, including the denser early pilot schedule.
+        # A cadence quantum is 64 full updates. Only observe at the specified multiples.
         cfg = CoveragePlateauConfig(warmup_updates=64, start_lr=1e-5, peak_lr=spec["peak_lr"],
                                     evaluation_interval=512, min_operator_links=20,
                                     min_presentations=4096, min_unique_parents=1000)
@@ -64,7 +112,7 @@ class _Run:
                            baseline_sha256=hp_coverage._digest(baseline), monitor_policy=runtime.POLICY,
                            hp_plan_sha256=session.bound.plan_sha256, hp_schedule_sha256=session.bound.schedule_sha256,
                            bank_sha256=self.projection.plan["bank"]["sha256"], **self.projection.configuration())
-        self.report = dict(checks=[], pilot_rows=[], pilot_passed=False)
+        self.report = dict(checks=[], pilot_rows=[], pilot_passed=False, physical_failure_step=None)
 
     @property
     def step(self):
@@ -73,11 +121,17 @@ class _Run:
     def save(self, select=False):
         start = monotonic()
         session, best = self.session, self.scheduler.run_best
-        payload = dict(model=session.model.state_dict(), optimizer=session.optimizer.state_dict(),
+        payload = dict(signature=session.model.signature, schema=session.model.schema.manifest(),
+                       model=session.model.state_dict(), optimizer=session.optimizer.state_dict(),
                        scheduler=self.scheduler.state_dict(), rng=capture_rng(session.device),
                        cursor=dict(completed_steps=self.step), hp_plan_cursor=session.bound.cursor(self.step).as_dict(),
                        best=float("inf") if best is None else best, report=self.report, run_config=self.config)
+        payload["adamw_groups"] = _adamw_groups(payload["optimizer"], self.scheduler, session)
         runtime.save_boundary(self.job, payload, self.projection, select=select)
+        with (self.job / "checkpoints.jsonl").open("a", encoding="utf-8") as log:
+            _log(log, step=self.step, adamw_groups=payload["adamw_groups"],
+                 last_sha256=self.projection.r3_last_sha256, selected_step=self.scheduler.run_best_update,
+                 selected_sha256=self.report.get("selected_checkpoint_sha256"))
         return monotonic() - start
 
     def initial(self):
@@ -85,10 +139,22 @@ class _Run:
         self.save()
         self.restore()
 
-    def restore(self):
-        saved = runtime.recover_boundary(self.job, self.projection)
+    def verify(self, saved):
         if hp_coverage._encode(saved["run_config"]) != hp_coverage._encode(self.config):
             raise ValueError("R3 identity, plan, baseline or clipping changed")
+        if (saved["signature"] != self.session.model.signature
+                or saved["schema"] != self.session.model.schema.manifest()):
+            raise ValueError("R3 signature or schema mismatch")
+        schedule = runtime._schedule(saved, self.projection)
+        if (schedule.config != self.scheduler.config or schedule.scales != self.scheduler.scales
+                or saved["adamw_groups"] != _adamw_groups(saved["optimizer"], schedule, self.session)):
+            raise ValueError("AdamW or schedule diagnostic mismatch")
+
+    def restore(self):
+        saved = runtime.recover_boundary(self.job, self.projection)
+        self.verify(saved)
+        if saved["report"].get("selected_checkpoint_sha256") is not None:
+            self.verify(runtime._load(self.job / "selected.pt"))
         self.session.model.load_state_dict(saved["model"], strict=True)
         self.session.optimizer.load_state_dict(saved["optimizer"])
         self.scheduler.load_state_dict(saved["scheduler"])
@@ -111,7 +177,7 @@ class _Run:
                 raise ValueError("Continuation requires a successful R3 pilot")
         else:
             if (result["status"] not in ("PARTIAL_TIMEBOX", "STOP_REQUESTED")
-                    or result["completed_steps"] >= (PILOT if self.action == "pilot" else END)):
+                    or result["completed_steps"] >= (PILOT if self.action == "pilot" else self.checks[-1])):
                 raise ValueError("Only unfinished interrupted attempts can resume")
             self.prior_seconds = result["training_seconds"]
             if not isfinite(self.prior_seconds) or self.prior_seconds < 0:
@@ -122,9 +188,12 @@ class _Run:
                 _copy_verified(source / name, self.job / name, result[field])
         self.restore()
         checks = [row["step"] for row in self.report["checks"]]
-        if (self.step != result["completed_steps"] or checks != [n for n in CHECKS if n <= self.step]
+        if (self.step != result["completed_steps"] or checks != [n for n in self.checks if n <= self.step]
                 or self.scheduler.last_observed_update != (checks[-1] if checks else -1)
                 or self.scheduler.stop_reason is not None
+                or self.report["physical_failure_step"] is not None
+                or any(row["physical_ok"] is not True for row in self.report["checks"])
+                or self.report.get("selected_checkpoint_sha256") != result["selected_sha256"]
                 or self.report.get("selected_optimizer_step") != result["selected_optimizer_step"]):
             raise ValueError("Inconsistent R3 prefix progress")
         if pilot:
@@ -135,7 +204,8 @@ class _Run:
     def pilot_ok(self):
         recent = self.report["pilot_rows"]
         seen = _coverage(self.session.bound, PILOT)
-        return (self.step == PILOT and seen == self.scheduler.last_coverage
+        return (self.step == PILOT and self.report["physical_failure_step"] is None
+                and seen == self.scheduler.last_coverage
                 and self.scheduler._gate(seen) and self.scheduler.last_scheduled_admissible
                 and [item["step"] for item in recent] == [256, PILOT]
                 and all(runtime.pilot_gate(item["rows"], self.baseline)["passed"] for item in recent))
@@ -145,12 +215,19 @@ class _Run:
         decision = runtime.monitor_summary(rows, self.baseline)
         seen = _coverage(self.session.bound, self.step)
         gate = runtime.pilot_gate(rows, self.baseline) if self.step <= PILOT else None
-        entry = dict(step=self.step, coverage=asdict(seen), scheduled=scheduled,
+        safe = all(row["physical_ok"] is True for row in rows)
+        if not safe:
+            self.report.update(physical_failure_step=self.step, pilot_passed=False)
+        entry = dict(step=self.step, coverage=asdict(seen), scheduled=scheduled, physical_ok=safe,
                      score=decision["score"], rank=decision["rank"], vetoes=decision["vetoes"],
                      pilot_vetoes=gate["vetoes"] if gate else None)
         select = False
         if scheduled:
-            event = runtime.observe_monitor(self.scheduler, decision, seen)
+            # The last short tail may not have crossed a new presentation cadence.
+            terminal = (self.step == self.checks[-1] and
+                        seen.presentations // self.scheduler.config.evaluation_interval
+                        == self.scheduler.last_cadence_index)
+            event = runtime.observe_monitor(self.scheduler, decision, seen, is_terminal=terminal)
             select = event["run_best_updated"]
             entry["scheduler_event"] = event
             self.report["checks"].append(entry)
@@ -159,10 +236,14 @@ class _Run:
             if self.step == PILOT:
                 self.report["pilot_passed"] = bool(self.pilot_ok())
         _log(stream, **entry, rows=rows, summary=decision["candidate"])
-        return select, all(row["physical_ok"] for row in rows)
+        return select, safe
 
     def result(self, status):
+        selected = self.report.get("selected_checkpoint_sha256")
+        if selected is not None and runtime._digest(self.job / "selected.pt") != selected:
+            raise ValueError("Selected R3 hash changed after commit")
         return dict(status=status, completed_steps=self.step, pilot_passed=self.report["pilot_passed"],
+                    physical_failure_step=self.report["physical_failure_step"],
                     last_sha256=runtime._digest(self.job / "last.pt"),
                     coverage_sha256=runtime._digest(self.projection.path),
                     coverage=asdict(_coverage(self.session.bound, self.step)),
@@ -211,12 +292,12 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
     else:
         run.resume(prefix, pilot=True)
     deadline = started + limit - run.prior_seconds
-    end = PILOT if pilot else END
+    end = PILOT if pilot else run.checks[-1]
     session.model.train()
     status = _interruption(run.job, deadline)
     with (run.job / "updates.jsonl").open("x", encoding="utf-8") as updates, (
             run.job / "monitor.jsonl").open("x", encoding="utf-8") as monitor:
-        for target in CHECKS:
+        for target in run.checks:
             if status or target > end:
                 break
             if target <= run.step:
@@ -232,6 +313,7 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
                         raise FloatingPointError("Invalid R3 update metrics")
                     rates = run.scheduler.get_last_lr()
                     run.scheduler.step()
+                    run.projection.completed(run.step, stats.pop("observed_microbatches"))
                     _log(updates, step=run.step, rates=rates, stats=stats)
                     status = _interruption(run.job, deadline)
                     if status:
