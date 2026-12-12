@@ -92,9 +92,10 @@ def forecast_interval(session, *, checkpoint, checkpoint_sha256, batches_by_dura
                             proposal_s=time.monotonic()-start))
         return delta
 
-    cached = session.identity["route"]["graph"] == "cached"
+    from scripts.amhf_p12.hp_r3_fused_graph import fused_graph_evaluation
+    context = {"fixed": nullcontext, "cached": cached_graph_evaluation, "fused": fused_graph_evaluation}
     try:
-        with production_gradient_route(model), (cached_graph_evaluation() if cached else nullcontext()):
+        with production_gradient_route(model), context[session.identity["route"]["graph"]]():
             yield build_r3_interval(contract=R3_CONTRACT, operator_digest=operator_digest,
                                     mechanics=mechanics, propose=propose, **physical), timings
     finally:

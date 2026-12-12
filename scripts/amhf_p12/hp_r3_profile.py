@@ -21,10 +21,16 @@ def profile(session, spec):
     with os.add_dll_directory(str(Path(os.environ["CUDA_PATH"])/"extras"/"CUPTI"/"lib"/"x64")):
         counter = ctypes.CDLL(pin["path"])
     offset = spec["profile_offset"]
+    reference = spec["graph"]
+    if reference == "cached":
+        from scripts.amhf_p12.hp_r3_fused_graph import fused_graph_evaluation
+        alternate, test_scope = "fused", fused_graph_evaluation
+    else:
+        alternate, test_scope = "cached", cached_graph_evaluation
     samples = []
     # ABBA order within each pair of measurements, cold and traced excluded.
-    for block, cached in enumerate((False, True, True, False)):
-        with cached_graph_evaluation() if cached else nullcontext():
+    for block, candidate in enumerate((False, True, True, False)):
+        with test_scope() if candidate else nullcontext():
             for kind in (("warmup", "trace", "timed", "timed") if block < 2 else ("warmup", "timed", "timed")):
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -41,20 +47,21 @@ def profile(session, spec):
                 finally:
                     if kind == "trace" and counter.r3_end(counts):
                         raise RuntimeError("CUPTI unsubscribe failed")
-                row = dict(cached=cached, kind=kind, wall_s=elapsed, metrics=metrics,
+                row = dict(graph=alternate if candidate else reference, kind=kind, wall_s=elapsed, metrics=metrics,
                            launches=int(counts[0]) if kind == "trace" else None,
                            synchronizations=int(counts[1]) if kind == "trace" else None,
                            allocated=torch.cuda.max_memory_allocated(), reserved=torch.cuda.max_memory_reserved())
                 samples.append(row)
-                log_event(profile=kind, cached=cached, seconds=elapsed, launches=row["launches"])
+                log_event(profile=kind, graph=row["graph"], seconds=elapsed, launches=row["launches"])
     for key in ("losses_sha256", "gradient_sha256", "grad_norm"):
         if len({s["metrics"][key] for s in samples}) != 1:
             raise FloatingPointError(f"Different R3 paired outputs: {key}")
-    times = [statistics.median(s["wall_s"] for s in samples if s["kind"] == "timed" and s["cached"] == tag)
-             for tag in (False, True)]
+    times = [statistics.median(s["wall_s"] for s in samples if s["kind"] == "timed" and s["graph"] == tag)
+             for tag in (reference, alternate)]
     calls = [s["launches"] for s in samples if s["kind"] == "trace"]
     if min(calls) <= 0 or session.optimizer.state or tensor_digest(session.model.state_dict()) != session.identity["model_hash"]:
         raise RuntimeError("No counter evidence or modified weights")
     return dict(offset=offset, samples=samples, wall_median_s=times, driver_launches=calls,
-                accept_cache=times[1] < times[0] and calls[1] < calls[0],
+                reference=reference, alternate=alternate,
+                accept_candidate=times[1] < times[0] and calls[1] < calls[0],
                 scope="one actual TRAIN group with forward, backward and diagnostics, no AdamW update")

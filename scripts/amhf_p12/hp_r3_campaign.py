@@ -109,6 +109,10 @@ def open_session(spec):
     torch.cuda.set_per_process_memory_fraction(min(.93, (free - 1024**3) / total))
     training.load_training_library(Path(pins["native_library"]["path"]), pins["native_library"]["sha256"], device)
     native.load_r3_library(**pins["normalization"])
+    if "graph_kernel" in pins:
+        from scripts.amhf_p12.hp_r3_fused_graph import load_fused_graph
+        kernel = pins["graph_kernel"]
+        load_fused_graph(kernel["path"], kernel["sha256"])
     if not native.r3_available(device):
         raise RuntimeError("Missing native R3 CUDA kernel")
     model = training.UnifiedPhysicsPSE(**plan["model"]).r3_addition_model().to(device)
@@ -133,7 +137,8 @@ def open_session(spec):
                                   bank_path=args.bank, bank_sha256=pins["bank"]["sha256"])
     monitor = hp_r3_data.bind_monitor(doc, batches, bound)
     optimizer, config = build_cold_adamw(model, lr=spec["peak_lr"])
-    if spec["graph"] not in ("fixed", "cached"):
+    if spec["graph"] not in ("fixed", "cached", "fused") or (
+            spec["graph"] == "fused" and "graph_kernel" not in pins):
         raise ValueError("Unknown frozen graph action")
     sources = {}
     for path in sorted((*Path(__file__).parent.glob("hp_r3*.py"), ROOT/"native/amhf_core/src/r3_closure.cu",
@@ -143,7 +148,8 @@ def open_session(spec):
         sources[path.relative_to(ROOT).as_posix()] = sha(path)
     route = dict(graph=spec["graph"], sources=sources, lower_level=route_identity(),
                  git_tree=git("rev-parse", "HEAD^{tree}"), binaries={
-                     k:pins[k]["sha256"] for k in ("native_library", "normalization", "verifier")})
+                     k:pins[k]["sha256"] for k in ("native_library", "normalization", "verifier",
+                                                    "graph_kernel") if k in pins})
     route["revision"] = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
     config["clip_norm"] = "bound_by_calibration_q90"
     identity = training.plain_metadata(dict(
@@ -227,12 +233,13 @@ def main():
     record(args.job/"IDENTITY.json", session.identity)
     log_event(opened=True, updates=len(session.bound.order), seconds=time.monotonic()-started)
     from scripts.amhf_p12.hp_r3_graph import cached_graph_evaluation
-    with production_gradient_route(session.model), (
-            cached_graph_evaluation() if spec["graph"] == "cached" else nullcontext()):
+    from scripts.amhf_p12.hp_r3_fused_graph import fused_graph_evaluation
+    context = {"fixed": nullcontext, "cached": cached_graph_evaluation, "fused": fused_graph_evaluation}
+    with production_gradient_route(session.model), context[spec["graph"]]():
         if args.action == "profile":
             from scripts.amhf_p12.hp_r3_profile import profile
-            if spec["graph"] != "fixed":
-                raise ValueError("The A/B profile must begin with the original graph")
+            if spec["graph"] not in ("cached", "fixed"):
+                raise ValueError("Profiling must begin with the reference action")
             result = profile(session, spec)
         elif args.action in {"screen", "screen_main"}:
             start, end = ((0, PILOT) if args.action == "screen" else (PILOT, len(session.bound.order)))
