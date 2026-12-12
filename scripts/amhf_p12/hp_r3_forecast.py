@@ -12,7 +12,7 @@ import torch
 from scripts.amhf_p12.hp_gradient_route import production_gradient_route
 from scripts.amhf_p12.hp_r3_graph import cached_graph_evaluation
 from scripts.amhf_p12.sparse_train import partition_unity_basis
-from vkm_world.representations.world0.r3_mechanics import R3_CONTRACT, R3Mechanics
+from vkm_world.representations.world0.r3_mechanics import R3_CONTRACT, R31_CONTRACT, R3Mechanics
 from vkm_world.representations.world0.r3_physical_interval import build_r3_interval
 
 
@@ -94,9 +94,10 @@ def forecast_interval(session, *, checkpoint, checkpoint_sha256, batches_by_dura
 
     from scripts.amhf_p12.hp_r3_fused_graph import fused_graph_evaluation
     context = {"fixed": nullcontext, "cached": cached_graph_evaluation, "fused": fused_graph_evaluation}
+    contract = R31_CONTRACT if session.identity.get("schema") == "amhf.r31.solver/1" else R3_CONTRACT
     try:
         with production_gradient_route(model), context[session.identity["route"]["graph"]]():
-            yield build_r3_interval(contract=R3_CONTRACT, operator_digest=operator_digest,
+            yield build_r3_interval(contract=contract, operator_digest=operator_digest,
                                     mechanics=mechanics, propose=propose, **physical), timings
     finally:
         active = False

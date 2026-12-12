@@ -20,6 +20,7 @@ from .solver_capability import iterative_operator, vector
 
 
 R3_CONTRACT = "AMHF_R3_BALANCED_NATIVE_NNLS_V1"
+R31_CONTRACT = "AMHF_R31_CLASSICAL_ANCHOR_NATIVE_RAY_V1"
 _MAX_COLUMNS = 256
 _EPS = np.finfo(float).eps
 
@@ -87,6 +88,38 @@ class R3Stage:
     R_guard: float | None
 
 
+@dataclass(frozen=True)
+class R31Stage:
+    """Native increments before the final energy, gain and physical checks."""
+
+    r: np.ndarray
+    anchor: np.ndarray
+    remaining: np.ndarray
+    h_delta: np.ndarray
+    raw: np.ndarray
+    guard: np.ndarray
+    alpha: float
+    q_raw: float | None
+    q_guard: float | None
+    R_raw: float | None
+    R_guard: float | None
+
+
+def _ray_alpha(remaining, image):
+    """Positive least-squares coefficient, including tiny nonzero images."""
+    if not np.any(image) or not np.any(remaining):
+        return 0.
+    # Independent binary scalings avoid overflow/underflow in the two dots.
+    er = int(np.frexp(np.max(np.abs(remaining)))[1])
+    ei = int(np.frexp(np.max(np.abs(image)))[1])
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        v = np.ldexp(image, -ei)
+        numerator = np.ldexp(remaining, -er) @ v
+        if numerator <= 0.:
+            return 0.
+        return float(np.ldexp(numerator / (v @ v), er - ei))
+
+
 def _ratio(error, denominator):
     return _relative(error, denominator) if np.any(denominator) else None
 
@@ -119,6 +152,11 @@ class R3Mechanics:
         b = vector(b, n, "load")
         x = vector(x, n, "stage")
         r = vector(b - a @ x, n, "residual")
+        return self._decompose(b, r, delta)
+
+    def _decompose(self, b, r, delta):
+        a = self.matrix
+        n = a.shape[0]
         p = self._p(r, operator_sha256=self._p.operator_sha256)
         coarse = self.global_action(r, operator_sha256=self.global_action.operator_sha256)
         g = coarse - p
@@ -142,6 +180,39 @@ class R3Mechanics:
         return R3Stage(r, p, g, local, h_delta, raw, guard, weights,
                        _ratio(e_raw, r), _ratio(e_guard, r),
                        _ratio(e_raw, b), _ratio(e_guard, b))
+
+    def _anchor31(self, b, x, r):
+        classic = self._decompose(b, r, None)
+        anchor = (x + classic.guard) - x
+        if not energy_certificate(self.matrix, r, anchor, np.zeros_like(r)).against_zero:
+            anchor = np.zeros_like(r)
+        remaining = vector(r - self.matrix @ anchor, len(r), "remaining residual")
+        return anchor, remaining
+
+    def _trial31(self, b, r, anchor, remaining, delta):
+        a, n = self.matrix, len(r)
+        h = np.zeros_like(r) if delta is None else self.project_fine(vector(delta, n, "delta"))
+        raw = vector(anchor + h, n, "raw")
+        alpha = _ray_alpha(remaining, vector(a @ h, n, "projected image"))
+        guard = vector(anchor + alpha * h, n, "trial")
+        e_raw = vector(r - a @ raw, n, "raw residual")
+        e_guard = vector(r - a @ guard, n, "trial residual")
+        return R31Stage(r, anchor, remaining, h, raw, guard, alpha,
+                        _ratio(e_raw, r), _ratio(e_guard, r),
+                        _ratio(e_raw, b), _ratio(e_guard, b))
+
+    def decompose31(self, b, x, delta=None, *, residual=None):
+        """R3.1 CPU reference with optional fixed-order SpMV residual for parity.
+
+        residual supplies the original r before the classical correction.
+        Forecasts always compute their own r from the native load and stage.
+        """
+        n = self.matrix.shape[0]
+        b = vector(b, n, "load")
+        x = vector(x, n, "stage")
+        r = vector(b - self.matrix @ x if residual is None else residual, n, "residual")
+        anchor, remaining = self._anchor31(b, x, r)
+        return self._trial31(b, r, anchor, remaining, delta)
 
 
 @dataclass(frozen=True)
@@ -201,7 +272,8 @@ _FAILURES = (ArithmeticError, RuntimeError, TypeError, ValueError)
 class R3ForecastAction:
     """Native (rhs, StepContext) hook. Only a pinned R3 caller can opt in.
 
-    stage(b, context) gives x, propose(r, context) gives additive native delta.
+    stage(b, context) gives x. The proposal consumes r in R3 and the remaining
+    residual after the certified classical anchor in R3.1.
     By default the energy anchor is the zero-delta guarded step if certified
     downhill, otherwise the unchanged stage. An external anchor(r, context)
     supplies an already accepted increment. classic(b) and iterate(b, seed)
@@ -210,10 +282,13 @@ class R3ForecastAction:
 
     def __init__(self, mechanics, *, contract, stage, propose, classic, iterate=None,
                  reference=None, guard_options=None, anchor=None, min_gain=1e-8):
-        if contract != R3_CONTRACT:
+        if contract not in (R3_CONTRACT, R31_CONTRACT):
             raise ValueError("An explicit R3 contract is required")
+        if contract == R31_CONTRACT and anchor is not None:
+            raise ValueError("R3.1 requires its own rounded classical anchor")
         if isinstance(min_gain, bool) or not np.isfinite(min_gain) or not 0 <= min_gain < 1:
             raise ValueError("Invalid R3 minimum seed gain")
+        self.contract = contract
         self.mechanics = mechanics
         self.stage = stage
         self.propose = propose
@@ -238,16 +313,22 @@ class R3ForecastAction:
         x = vector(self.stage(b.copy(), context), n, "stage").copy()
         r = vector(b - a @ x, n, "stage residual")
         reference = None if self.reference is None else self.reference(b.copy())
-        anchor = (m.decompose(b, x).guard if self.anchor is None else
-                  vector(self.anchor(r.copy(), context), n, "accepted anchor"))
-        base = x + anchor
-        anchor = base - x
-        if not energy_certificate(a, r, anchor, np.zeros_like(r)).against_zero:
-            if self.anchor is not None:
-                raise TrialRejected("R3 external anchor lacks an energy certificate")
-            base, anchor = x, np.zeros_like(r)
+        r31 = self.contract == R31_CONTRACT
+        if r31:
+            anchor, remaining = m._anchor31(b, x, r)
+            base = x + anchor
+        else:
+            remaining = r
+            anchor = (m.decompose(b, x).guard if self.anchor is None else
+                      vector(self.anchor(r.copy(), context), n, "accepted anchor"))
+            base = x + anchor
+            anchor = base - x
+            if not energy_certificate(a, r, anchor, np.zeros_like(r)).against_zero:
+                if self.anchor is not None:
+                    raise TrialRejected("R3 external anchor lacks an energy certificate")
+                base, anchor = x, np.zeros_like(r)
 
-        log = dict(context=context.provenance(), contract=R3_CONTRACT, attempts=[],
+        log = dict(context=context.provenance(), contract=self.contract, attempts=[],
                    selected=None, learned_linear=False)
         self.witnesses.append(log)
 
@@ -260,21 +341,34 @@ class R3ForecastAction:
             record = dict(route=route, energy=asdict(energy), assessment=asdict(assessment))
             log["attempts"].append(record)
             safe = energy.against_zero and energy.against_anchor
+            if r31 and learned:
+                # Refinement can lose a gain that the original seed had.
+                gain = (log["seed_gain"] if route == "SCALED_COMPLEMENT" else
+                        measure_seed_gain(a, b, base, y, min_gain=self.min_gain))
+                record["gain"] = gain
+                safe = safe and gain["accepted"] and not np.array_equal(y - x, anchor)
             if safe and assessment.passed and (not learned or not np.array_equal(y, base)):
                 log.update(selected=record, learned_linear=learned)
                 return y
             return None
 
-        if self.propose is not None and np.any(r) and np.any(b):
+        if self.propose is not None and np.any(r) and np.any(b) and np.any(remaining):
             try:
-                delta = self.propose(r.copy(), context)
-                trial = m.decompose(b, x, delta)
-                log["proposal"] = dict(weights=trial.weights, q_raw=trial.q_raw, q_guard=trial.q_guard,
+                delta = self.propose(remaining.copy(), context)
+                if r31:
+                    trial = m._trial31(b, r, anchor, remaining, delta)
+                    coefficient = trial.alpha
+                    parameters = dict(alpha=coefficient)
+                else:
+                    trial = m.decompose(b, x, delta)
+                    coefficient = trial.weights[0]
+                    parameters = dict(weights=trial.weights)
+                log["proposal"] = dict(**parameters, q_raw=trial.q_raw, q_guard=trial.q_guard,
                                        R_raw=trial.R_raw, R_guard=trial.R_guard)
                 seed = x + trial.guard
                 gain = measure_seed_gain(a, b, base, seed, min_gain=self.min_gain)
                 log["seed_gain"] = gain
-                if gain["accepted"] and trial.weights[0] > 0. and np.any(trial.h_delta):
+                if gain["accepted"] and coefficient > 0. and np.any(trial.h_delta):
                     selected = check(seed, "SCALED_COMPLEMENT", True)
                     if selected is not None:
                         return selected
@@ -326,5 +420,5 @@ class R3Substep:
         phase = self.finish(context, timed, readonly(solution))
         return replace(phase, route=witness["selected"]["route"],
                        learned_accepted=witness["learned_linear"],
-                       work={**phase.work, "r3_contract": R3_CONTRACT,
+                       work={**phase.work, "r3_contract": witness["contract"],
                              "r3_final": witness["selected"]})
