@@ -6,6 +6,67 @@ from threading import RLock
 _lock = RLock()
 _registered = False
 _owner_registered = False
+_r3_library = None
+
+
+def load_r3_library(path, sha256):
+    """Bind the separately pinned, forward-only R3 extension once per process."""
+    from hashlib import file_digest
+    from pathlib import Path
+
+    import torch
+
+    global _r3_library
+    path = Path(path).resolve(strict=True)
+    with _lock:
+        with path.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        if digest != sha256.lower():
+            raise ValueError("R3 normalization library SHA256 mismatch")
+        if _r3_library is not None:
+            if _r3_library != (path, digest):
+                raise RuntimeError("R3 normalization is bound to another library")
+            return
+        if hasattr(torch.ops.amhf_r3, "normalize"):
+            raise RuntimeError("Unpinned R3 operator already registered")
+        torch.ops.load_library(str(path))
+
+        @torch.library.register_fake("amhf_r3::normalize")
+        def fake_normalize(x, order, lift, inverse_root, tolerance):
+            batch = x.shape[0]
+            return (x.new_empty(x.shape), x.new_empty((batch,)),
+                    x.new_empty((batch,), dtype=torch.bool), x.new_empty((batch,)))
+
+        _r3_library = (path, digest)
+
+
+def r3_available(device):
+    """Report pinned R3 availability without initializing a CUDA context."""
+    import torch
+
+    key = {"cpu": "CPU", "cuda": "CUDA"}.get(torch.device(device).type)
+    return (_r3_library is not None and key is not None
+            and torch._C._dispatch_has_kernel_for_dispatch_key("amhf_r3::normalize", key))
+
+
+def normalize_r3(residual, row_indices, lift_weights, inverse_root, *, tolerance=2.**-46):
+    """Return resident direction, amplitude, validity and joint FP64 bound.
+
+    Detached contiguous [B,N] FP64 input, int64 permutation and two static
+    FP64 vectors [N]. Bad maps and numerical failures invalidate rows on
+    device. No transfers, synchronization, gradient rule or R2 fallback.
+    """
+    import torch
+
+    if _r3_library is None:
+        raise RuntimeError("Load a pinned R3 normalization library before use")
+    return torch.ops.amhf_r3.normalize.default(
+        residual, row_indices, lift_weights, inverse_root, tolerance)
+
+
+def prepare_residual_r3(residual, row_indices, lift_weights, inverse_root):
+    """Opt-in three-output adapter for the detached resident carrier."""
+    return normalize_r3(residual, row_indices, lift_weights, inverse_root)[:3]
 
 
 def _available(device, operator):
