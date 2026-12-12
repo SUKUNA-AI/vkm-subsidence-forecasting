@@ -222,6 +222,7 @@ class CoverageGatedAdaptivePlateau:
         self.terminal_admissible = None
         self.run_best = None
         self.run_best_update = None
+        self.run_best_rank = None
         self.significant_reference = None
         self.significant_update = None
         self.plateau_bad_checks = 0
@@ -283,13 +284,23 @@ class CoverageGatedAdaptivePlateau:
         self.stop_reason = "FATAL_NUMERICAL"
         return self._decision(kind="fatal")
 
-    def _update_best(self, score, admissible):
-        improved = admissible and (self.run_best is None or score < self.run_best)
+    @staticmethod
+    def _validate_rank(rank, score):
+        if (type(rank) not in (tuple, list) or len(rank) != 4
+                or any(type(value) is not float or not isfinite(value) for value in rank)
+                or rank[0] != score):
+            raise ValueError("Invalid lexicographic monitor rank or primary score")
+        return tuple(rank)
+
+    def _update_best(self, score, admissible, rank):
+        improved = admissible and (self.run_best is None or (
+            score < self.run_best if rank is None else rank < self.run_best_rank))
         if improved:
             self.run_best, self.run_best_update = score, self.updates
+            self.run_best_rank = rank
         return improved
 
-    def observe(self, score=None, coverage=None, admissible=False, fatal=False, *, is_terminal=False):
+    def observe(self, score=None, coverage=None, admissible=False, fatal=False, *, is_terminal=False, rank=None):
         """Record one crossed presentation cadence, a terminal readback, or a fatal condition."""
         self._ensure_running()
         if type(fatal) is not bool:
@@ -309,6 +320,10 @@ class CoverageGatedAdaptivePlateau:
                 raise ValueError("A monitor score must be nonnegative")
         if type(admissible) is not bool or type(is_terminal) is not bool or admissible and score is None:
             raise ValueError("An admissible monitor check needs a finite score")
+        if rank is not None:
+            rank = self._validate_rank(rank, score)
+        if admissible and self.run_best is not None and (rank is None) != (self.run_best_rank is None):
+            raise ValueError("Cannot switch monitor ranking policy during a run")
         if (not isinstance(coverage, CommittedCoverage) or coverage.optimizer_updates != self.updates
                 or self.updates <= self.last_observed_update):
             raise ValueError("Expected one monitor check at the exact committed boundary")
@@ -323,7 +338,7 @@ class CoverageGatedAdaptivePlateau:
                 raise ValueError("A crossed cadence must use a scheduled monitor check")
             self.terminal_coverage = coverage
             self.terminal_admissible = admissible
-            return self._decision(best=self._update_best(score, admissible), kind="terminal")
+            return self._decision(best=self._update_best(score, admissible, rank), kind="terminal")
         if cadence_index <= self.last_cadence_index:
             raise ValueError("No new committed presentation cadence was crossed")
 
@@ -337,7 +352,7 @@ class CoverageGatedAdaptivePlateau:
         if not admissible:
             self.invalid_checks += 1
             return self._decision(gate=gate, kind="inadmissible", skipped=skipped)
-        best = self._update_best(score, admissible)
+        best = self._update_best(score, admissible, rank)
         if not gate:
             return self._decision(best=best, skipped=skipped)
 
@@ -370,6 +385,7 @@ class CoverageGatedAdaptivePlateau:
     def state_dict(self):
         return dict(revision=COLD_REVISION, config=asdict(self.config), base_lrs=list(self.base_lrs),
                     group_lr_scales=list(self.scales),
+                    **({"run_best_rank": self.run_best_rank} if self.run_best_rank is not None else {}),
                     last_coverage=None if self.last_coverage is None else asdict(self.last_coverage),
                     terminal_coverage=None if self.terminal_coverage is None else asdict(self.terminal_coverage),
                     **{field: getattr(self, field) for field in self._STATE})
@@ -385,6 +401,10 @@ class CoverageGatedAdaptivePlateau:
     def load_state_dict(self, state):
         fields = {*self._STATE, "revision", "config", "base_lrs", "group_lr_scales",
                   "last_coverage", "terminal_coverage"}
+        rank = None
+        if isinstance(state, dict) and "run_best_rank" in state:
+            fields.add("run_best_rank")
+            rank = self._validate_rank(state["run_best_rank"], state.get("run_best"))
         expected_config = asdict(self.config)
         if (not isinstance(state, dict) or state.keys() != fields or state["revision"] != COLD_REVISION
                 or state["config"] != expected_config
@@ -453,5 +473,6 @@ class CoverageGatedAdaptivePlateau:
             raise ValueError("Optimizer and cold schedule checkpoint rates disagree")
         for key in self._STATE:
             setattr(self, key, state[key])
+        self.run_best_rank = rank
         self.last_coverage = coverage
         self.terminal_coverage = terminal
