@@ -21,6 +21,7 @@ from scripts.amhf_p11 import train_residual_pse as training
 from scripts.amhf_p12 import hp_r3_data
 from scripts.amhf_p12.hp_gradient_route import production_gradient_route, route_identity
 from scripts.amhf_p12.hp_r2_initialization import tensor_digest
+from scripts.amhf_p12.hp_r3_closure import CudaVerifier, STRICT_LIMIT
 from scripts.amhf_p12.hp_r3_steps import ordered_inputs, prepare_stage, screen_stage
 from scripts.amhf_p12.optimizer import build_cold_adamw
 from vkm_world.representations.world0 import p12_cuda_native as native
@@ -115,8 +116,10 @@ def open_session(spec):
                            partition_size=48, bank=Path(pins["bank"]["path"]),
                            selection_policy=training.FULL_DEV_POLICY, execution_policy="resident-fp32-hp")
     batches = training.build_groups(plan, model, device, ["train"], args=args)["train"]
+    verifier = CudaVerifier(**pins["verifier"])
     for batch in batches:
         batch.r3_enabled = True
+        batch.r3_verifier = verifier
         # Reserve original FP64 partition inverses, two basis layouts and the bounded Gram.
         batch.reservation += batch.family.matrix.shape[0] * (8*48 + 128) + 256**2 * 8
     bound = training.load_hp_plan(pins["prepared"]["path"], pins["prepared"]["sha256"],
@@ -144,6 +147,7 @@ def screening(session, job, start, end):
     if not 0 <= start < end <= len(order):
         raise ValueError("Invalid screen range")
     count, maximum, peak, ranks = 0, 0., 0, {}
+    rejected = []
     t = time.monotonic()
     with torch.no_grad(), ordered_inputs(session.batches, ((i, order[i]) for i in range(start, end)),
                                          session.device) as stream, (job/"screen.jsonl").open("x") as traces:
@@ -151,17 +155,22 @@ def screening(session, job, start, end):
             try:
                 stage = prepare_stage(batch, session.model, indices, rows)
                 checks = []
-                closure = screen_stage(stage, checks)
+                closure = stage.closure(checks)
                 errors = closure.tolist()
                 maximum = max(maximum, float(closure.max()))
                 ranks[group] = [stage.balance.rank, stage.balance.condition]
                 ids = [batch.family.sample_metadata(idx)["recipe_id"] for idx in indices]
+                for idx, rid, check in zip(indices, ids, checks, strict=True):
+                    if not max(check["compensated"]) < STRICT_LIMIT:
+                        rejected.append(dict(recipe_id=rid, reason="unresolved_original_teacher",
+                                             offset=i, micro=j, loader=group, recipe_index=idx, **check))
                 count += len(ids)
                 traces.write(json.dumps([i, j, group, ids, errors, checks], allow_nan=False)+"\n")
                 if j == len(order[i])-1 and ((i+1) % 32 == 0 or i == start):
                     traces.flush()
                     peak = torch.cuda.max_memory_reserved()
-                    log_event(completed=i+1, rows=count, worst=maximum, seconds=time.monotonic()-t, vram=peak)
+                    log_event(completed=i+1, rows=count, worst=maximum, seconds=time.monotonic()-t,
+                              rejected=len(rejected), vram=peak)
                 if (job/"STOP").exists():
                     raise InterruptedError("Screen interrupted at an uncommitted input")
             except Exception:
@@ -169,7 +178,22 @@ def screening(session, job, start, end):
                 raise
     if count != session.bound.cursor(end).presentations-session.bound.cursor(start).presentations:
         raise ValueError("R3 screen missed presentations")
-    return dict(start=start, end=end, count=count, worst_closure=maximum, coarse=ranks,
+    if start == 0:
+        with torch.no_grad():
+            for batch, recipes in session.monitor.batches:
+                for j in range(0, len(recipes), 2):
+                    chunk = recipes[j:j+2]
+                    checks = []
+                    stage = prepare_stage(batch, session.model, [x["recipe_index"] for x in chunk])
+                    stage.closure(checks)
+                    for row, check in zip(chunk, checks, strict=True):
+                        if not max(check["compensated"]) < STRICT_LIMIT:
+                            rejected.append(dict(recipe_id=row["recipe_id"], reason="unresolved_monitor_teacher",
+                                                 recipe_index=row["recipe_index"], **check))
+    record(job/"REJECTIONS.json", dict(plan_sha256=session.bound.plan_sha256, rows=rejected))
+    if rejected:
+        raise FloatingPointError(f"Unresolved teachers in {len(rejected)} rows, see REJECTIONS.json")
+    return dict(start=start, end=end, count=count, worst_closure=maximum, coarse=ranks, rejected=0,
                 peak_reserved_bytes=peak, trace_sha256=sha(job/"screen.jsonl"))
 
 

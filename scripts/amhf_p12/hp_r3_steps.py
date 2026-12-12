@@ -48,6 +48,7 @@ class PreparedStage:
     balance: object
     anchor: object
     matrix: object
+    verifier: object = None
 
     def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
@@ -55,9 +56,16 @@ class PreparedStage:
         a = self.physics.operator
         t = self.target - self.start
         d = self.anchor.total
-        act, act_d, act_rem = a(torch.cat((t, d, t - d))).chunk(3)
+        images = a(torch.cat((t, d, t - d)))
+        act, act_d, act_rem = images.chunk(3)
         direct = torch.stack((relative_norm(act - self.residual, self.residual),
                               relative_norm(act_rem - (self.residual - act_d), self.residual)), dim=1)
+        if self.verifier is not None:
+            upper = self.verifier(a.matrix, t, d, self.residual, images)
+            if checks is not None:
+                checks.extend(dict(index=i, direct=row, compensated=ref) for i, (row, ref) in
+                              enumerate(zip(direct.tolist(), upper.tolist(), strict=True)))
+            return upper
         if checks is not None:
             from scripts.amhf_p12.hp_r3_closure import certify
             for i, row in enumerate(direct.tolist()):
@@ -86,7 +94,8 @@ def prepare_stage(batch, model, indices, device_rows=None):
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
     balance = carrier._r3_balance
-    return PreparedStage(*prepared, balance, balance.anchor(residual), batch.family.matrix)
+    return PreparedStage(*prepared, balance, balance.anchor(residual), batch.family.matrix,
+                         getattr(batch, "r3_verifier", None))
 
 
 @torch.no_grad()

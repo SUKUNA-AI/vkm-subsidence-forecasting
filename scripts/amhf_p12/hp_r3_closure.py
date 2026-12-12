@@ -3,9 +3,51 @@
 Only the teacher verifier uses this arithmetic. The model still sees the
 original device r. CPU bank admission and the input hashes remain mandatory.
 """
+import ctypes
+import hashlib
+from pathlib import Path
+
 import numpy as np
 
 from scripts.amhf_p12.hp_storage import STRICT_LIMIT
+
+
+class CudaVerifier:
+    """Same TwoSum verifier with exact FMA residual, one thread per CSR row."""
+    def __init__(self, path, sha256):
+        source = Path(path).resolve(strict=True)
+        if hashlib.sha256(source.read_bytes()).hexdigest() != sha256:
+            raise ValueError("Unpinned R3 verification library")
+        self.module = ctypes.CDLL(str(source))
+        self.launch = self.module.amhf_r3_closure
+        self.launch.argtypes = [ctypes.c_int]*2 + [ctypes.c_void_p]*9
+        self.launch.restype = ctypes.c_int
+
+    def __call__(self, matrix, target, anchor, residual, images):
+        import torch
+        from scripts.amhf_p12.hp_r3_action import relative_norm
+
+        n = target.shape[-1]
+        if (not matrix.is_cuda or matrix.layout != torch.sparse_csr or matrix.shape != (n, n)
+                or matrix.crow_indices().dtype != torch.int32 or matrix.col_indices().dtype != torch.int32
+                or target.ndim != 2 or images.shape != (3*len(target), n)
+                or not target.shape == anchor.shape == residual.shape
+                or any(x.dtype != torch.float64 or x.device != matrix.device for x in
+                       (matrix, target, anchor, residual, images))):
+            raise ValueError("Invalid CSR verification operands")
+        with torch.cuda.device(matrix.device):
+            out = torch.empty_like(images[:2*len(target)], memory_format=torch.contiguous_format)
+            arrays = [v.contiguous() for v in (matrix.crow_indices(), matrix.col_indices(), matrix.values(),
+                                               target, anchor, residual, images, out)]
+            err = self.launch(n, target.numel(), *(v.data_ptr() for v in arrays),
+                              torch.cuda.current_stream().cuda_stream)
+            if err:
+                raise RuntimeError(f"CUDA verification launch error {err}")
+            upper = relative_norm(out, residual.repeat(2, 1)).reshape(2, -1).T
+            upper = upper * (1 + 8*n*torch.finfo(torch.float64).eps)
+            if not bool(torch.isfinite(upper).all()):
+                raise FloatingPointError("Nonfinite input or inconsistent device SpMV")
+            return torch.nextafter(upper, torch.full_like(upper, torch.inf))
 
 
 def _sum(a, b):
