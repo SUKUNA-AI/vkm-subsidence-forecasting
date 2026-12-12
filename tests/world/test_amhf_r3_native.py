@@ -43,7 +43,7 @@ def parity(runtime, rows, order, lift, weights):
     return d, a, ok, b
 
 
-@pytest.mark.parametrize("width", [1, 61, 256, 257, 1024, 10082, 143946, 146868, 262145])
+@pytest.mark.parametrize("width", [1, 60, 61, 64, 256, 257, 1024, 10082, 143946, 146868, 262145])
 def test_full_size(runtime, width):
     rng = np.random.default_rng(width + 6912)
     row = rng.uniform(-5., 5., width)

@@ -1,0 +1,167 @@
+"""Shared, side-effect-free R3 solver steps for pilot, qualification and selection."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import math
+
+import numpy as np
+import torch
+
+from scripts.amhf_p12.hp_r3_action import relative_norm
+from scripts.amhf_p12.hp_storage import STRICT_LIMIT
+from scripts.amhf_p12.sparse_train import NativeBatchPipeline
+
+
+@contextmanager
+def ordered_inputs(batches, order, device):
+    """Two owned ingress slots. A prefetched position has no coverage semantics."""
+    pipeline = NativeBatchPipeline(device)
+    def iterate():
+        waiting = None
+        for offset, micros in order:
+            for micro, (group, indices) in enumerate(micros):
+                batch = batches[group]
+                ticket = pipeline.submit(batch, indices, epoch=0)
+                if waiting is not None:
+                    with pipeline.consume(waiting[-1]) as rows:
+                        yield (*waiting[:-1], rows)
+                waiting = offset, micro, batch, group, indices, ticket
+        if waiting is not None:
+            with pipeline.consume(waiting[-1]) as rows:
+                yield (*waiting[:-1], rows)
+    iterator = iterate()
+    try:
+        yield iterator
+    finally:
+        iterator.close()
+        pipeline.close()
+
+
+@dataclass
+class PreparedStage:
+    carrier: object
+    packed: object
+    target: torch.Tensor
+    load: torch.Tensor
+    start: torch.Tensor
+    residual: torch.Tensor
+    physics: object
+    balance: object
+    anchor: object
+
+    def closure(self):
+        # The reconstruction certificate lives on the original stage. Also
+        # verify that subtracting Br on both sides preserves that same defect.
+        a = self.physics.operator
+        t = self.target - self.start
+        d = self.anchor.total
+        act, act_d, act_rem = a(torch.cat((t, d, t - d))).chunk(3)
+        return torch.stack((relative_norm(act - self.residual, self.residual),
+                            relative_norm(act_rem - (self.residual - act_d), self.residual)), dim=1)
+
+    def evaluate(self, model):
+        from scripts.amhf_p12.hp_r3_objective import r3_objective
+        delta = model.r3_addition(self.carrier, self.packed,
+                                  lift_action=self.physics.lift_action, fast_graph=True)
+        fine = self.anchor.local + self.balance.complement(delta)
+        result = r3_objective(self.physics.operator, self.residual, self.anchor.protected,
+                              fine, self.anchor.global_extra)
+        return fine, result
+
+
+def prepare_stage(batch, model, indices, device_rows=None):
+    if not getattr(batch, "r3_enabled", False):
+        raise ValueError("An unbound R3 workset is not an implicit R2 fallback")
+    prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
+    carrier, _, _, _, _, residual, _ = prepared
+    balance = carrier._r3_balance
+    return PreparedStage(*prepared, balance, balance.anchor(residual))
+
+
+@torch.no_grad()
+def screen_stage(stage):
+    closure = stage.closure()
+    if not bool(torch.isfinite(closure).all() & (closure < STRICT_LIMIT).all()):
+        raise FloatingPointError(f"Unresolved R3 stage or re-anchored teacher closure: {closure.tolist()}")
+    return closure
+
+
+def loss_components(stage, result):
+    loss, raw, guarded, _ = result
+    with torch.no_grad():
+        raw_force, guard_force = stage.physics.operator(torch.cat((raw, guarded))).chunk(2)
+        r = stage.residual
+        return torch.stack((loss.detach(), relative_norm(raw_force-r, r).square(),
+                            relative_norm(guard_force-r, r).square()), dim=1)
+
+
+def _metric_row(matrix, b, x, target, r, raw, guarded, classic, local, coefficients):
+    from vkm_world.representations.world0.forecast_learning import measure_seed_gain
+    from vkm_world.representations.world0.r3_mechanics import energy_certificate
+
+    # These are trial seeds, not accepted physical steps. Re-evaluate the
+    # actual displacement after addition and subtraction in native coordinates.
+    start = np.zeros_like(r)
+    anchor = (x + classic) - x
+    if not energy_certificate(matrix, r, anchor, start).against_zero:
+        anchor = start
+    trial = (x + guarded) - x
+    certificate = energy_certificate(matrix, r, trial, anchor)
+    gain = measure_seed_gain(matrix, b, x + anchor, x + guarded, min_gain=1e-8)
+    accepted = bool(gain["accepted"] and certificate.against_zero and certificate.against_anchor
+                    and coefficients[0] > 0)
+    delivered = trial if accepted else anchor
+    norm = np.linalg.norm
+    rnorm, bnorm = norm(r), norm(b)
+    t = target - x
+    en, tn = t @ (matrix @ t), norm(t)
+    if min(rnorm, bnorm, tn, en) <= 0 or not np.isfinite([rnorm, bnorm, tn, en]).all():
+        raise ValueError("Undefined R3 stage metric")
+    values = {}
+    for name, d in (("base", start), ("anchor", anchor), ("raw", (x + raw) - x),
+                    ("nnls", trial), ("guarded", delivered), ("local", local)):
+        image = matrix @ d
+        error = norm(r - image)
+        diff = t - d
+        values["q_" + name] = float(error / rnorm)
+        values[name + "_residual"] = float(error / bnorm)
+        values[name + "_energy"] = math.sqrt(float((diff @ (matrix @ diff)) / en))
+        values[name + "_motion"] = float(norm(diff) / tn)
+        if name == "raw":
+            values["scale"] = float(norm(image) / rnorm)
+            values["force_cosine"] = float((r @ image) / rnorm / norm(image)) if np.any(image) else None
+    if not all(v is None or math.isfinite(v) for v in values.values()):
+        raise FloatingPointError("Nonfinite R3 monitor row")
+    return dict(**values, resolved_gain=accepted, learned_used=accepted,
+                lambda_local=float(coefficients[0]), lambda_global=float(coefficients[1]),
+                physical_ok=bool(energy_certificate(matrix, r, delivered, start).against_zero
+                                 or not np.any(delivered)))
+
+
+@torch.no_grad()
+def monitor_rows(bound, model):
+    """Read only the pre-bound TRAIN control population, never development data."""
+    from scripts.amhf_p12.hp_r3_objective import r3_objective
+
+    previous = model.training
+    results = []
+    model.eval()
+    try:
+        for batch, recipes in bound.batches:
+            for first in range(0, len(recipes), 2):
+                chunk = recipes[first:first+2]
+                stage = prepare_stage(batch, model, [row["recipe_index"] for row in chunk])
+                screen_stage(stage)
+                _, (_, raw, guarded, scales) = stage.evaluate(model)
+                a = stage.anchor
+                _, _, classic, _ = r3_objective(stage.physics.operator, stage.residual,
+                                                a.protected, a.local, a.global_extra)
+                arrays = [v.detach().cpu().numpy() for v in
+                          (stage.load, stage.start, stage.target, stage.residual, raw,
+                           guarded, classic, a.protected+a.local, scales)]
+                for row, *inputs in zip(chunk, *arrays, strict=True):
+                    results.append({**row, **_metric_row(batch.family.matrix, *inputs)})
+    finally:
+        model.train(previous)
+    if not results:
+        raise ValueError("No R3 monitor observations")
+    return results

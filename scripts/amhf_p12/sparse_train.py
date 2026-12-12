@@ -648,10 +648,9 @@ class NativeBatchPipeline:
         self.slots.clear()
 
 
-def partition_global_action(mechanics, capability):
-    """Deploy the existing Galerkin action on the carrier's coarsened unity modes."""
+def partition_unity_basis(mechanics):
+    """Build the same bounded native basis for seed reconstruction and R3."""
     from scipy import sparse
-    from vkm_world.representations.world0.global_mechanics import GlobalAction
 
     overlap = mechanics.two_level
     _, component = mechanics.kernel_components()
@@ -671,8 +670,14 @@ def partition_global_action(mechanics, capability):
                                   shape=(len(starts), column))
     packed = overlap.basis[:, starts] @ aggregate
     decoder = mechanics.decoder
-    native = decoder.lift @ sparse.diags(mechanics.inverse_stiffness_root) @ packed
-    return GlobalAction(decoder.matrix, capability, native)
+    return decoder.lift @ sparse.diags(mechanics.inverse_stiffness_root) @ packed
+
+
+def partition_global_action(mechanics, capability):
+    """Deploy the existing Galerkin action on the carrier's coarsened unity modes."""
+    from vkm_world.representations.world0.global_mechanics import GlobalAction
+
+    return GlobalAction(mechanics.decoder.matrix, capability, partition_unity_basis(mechanics))
 
 
 class NativeSparseBatch:
@@ -770,10 +775,22 @@ class NativeSparseBatch:
                 goals = goals.T
             objective = SparseObjective(domain.binding.decoder, device=self.device, goals=goals, weights=self.weights,
                                         goal_floor_m=self.goal_floor_m, fast_project=self.execution_policy in HP_POLICIES)
+            if getattr(self, "r3_enabled", False):
+                from scripts.amhf_p12.hp_r3_action import bind_balance
+
+                if self.device.type == "cuda":
+                    from vkm_world.representations.world0 import p12_cuda_native as native
+
+                    resident._init_device_restriction()
+                    if (resident._native_residual is not native.prepare_residual
+                            or not native.r3_available(self.device)):
+                        raise RuntimeError("R3 requires pinned native normalization and a bijective lift")
+                    resident._native_residual = native.prepare_residual_r3
+                bind_balance(self, resident, objective)
             return resident, frame, objective, curriculum, domain, OrderedDict()
 
         key = (self.scope["operator_sha256"], id(self), model.schema.digest, self.native_curriculum,
-               self.execution_policy)
+               self.execution_policy, getattr(self, "r3_enabled", False))
         return self.cache.get(key, self.reservation, build)
 
     def _curriculum_operators(self, mechanics):
