@@ -145,6 +145,31 @@ def _qualify(session, args, spec):
                 peak_reserved_bytes=torch.cuda.max_memory_reserved())
 
 
+def _chain(session, source, first, action, digest):
+    """Only accept interrupted, strictly linked ancestors of this frozen attempt."""
+    seen = set()
+    while True:
+        source = source.resolve(strict=True)
+        if source in seen or source.parent != first.parent:
+            raise ValueError("Invalid or cyclic R3 resume history")
+        seen.add(source)
+        result = _receipt(source, action, digest, session.identity)
+        parent = result.get("resumed_from")
+        if parent is None:
+            if source != first:
+                raise ValueError("Unexpected fresh attempt")
+            return
+        path = Path(parent["path"]).resolve(strict=True)
+        if path.name != "RESULT.json" or sha(path) != parent["sha256"]:
+            raise ValueError("Modified R3 resume history")
+        previous = json.loads(path.read_bytes())
+        if (previous["status"] not in ("PARTIAL_TIMEBOX", "STOP_REQUESTED")
+                or previous["completed_steps"] > result["completed_steps"]
+                or previous["training_seconds"] > result["training_seconds"]):
+            raise ValueError("Nonmonotone R3 interruption")
+        source = path.parent
+
+
 def execute(session, args, spec):
     paths = {k:Path(v).resolve() for k,v in spec["jobs"].items()}
     if not (spec["pilot_updates"] == PILOT and spec["pilot_seconds"] == 5400
@@ -153,6 +178,8 @@ def execute(session, args, spec):
         raise ValueError("Unbound R3 training budget")
     if args.resume is None and args.job.resolve() != paths[args.action]:
         raise ValueError("A fresh pilot or continuation is unique within this specification")
+    if args.resume is not None and args.action not in ("pilot", "continue"):
+        raise ValueError("This stage is not resumable")
     proof = _screen(session, paths["screen"], "screen", args.digest)
     if args.action == "qualify":
         return dict(screen_sha256=proof, **_qualify(session, args, spec))
@@ -177,9 +204,23 @@ def execute(session, args, spec):
     prefix = None
     if args.action == "continue":
         prefix = paths["pilot"]
+        if args.pilot_result is not None:
+            marker = args.pilot_result.resolve(strict=True)
+            if marker.name != "RESULT.json" or sha(marker) != args.pilot_sha256:
+                raise ValueError("Unbound final pilot attempt")
+            prefix = marker.parent
+        _chain(session, prefix, paths["pilot"], "pilot", args.digest)
         prior = _receipt(prefix, "pilot", args.digest, session.identity)
         if prior["status"] != "PILOT_PASSED" or not prior["pilot_passed"]:
             raise ValueError("Main training requires a successful pilot")
         _screen(session, paths["screen_main"], "screen_main", args.digest)
-    return dict(qualification_sha256=sha(path/"RESULT.json"),
+    resumed_from = None
+    if args.resume is not None:
+        _chain(session, args.resume, paths[args.action], args.action, args.digest)
+        old = args.resume.resolve()/"RESULT.json"
+        resumed_from = dict(path=str(old), sha256=sha(old))
+        # Allocate the child once. Never resume the same boundary twice.
+        record(paths[args.action].with_name(paths[args.action].name + "-" + resumed_from["sha256"] + ".json"),
+               dict(parent=resumed_from, next_job=str(args.job.resolve())))
+    return dict(qualification_sha256=sha(path/"RESULT.json"), resumed_from=resumed_from,
                 **train(session, args, spec, baseline=baseline, clip_norm=clip, prefix=prefix))

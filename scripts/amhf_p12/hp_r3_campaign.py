@@ -218,6 +218,8 @@ def main():
     parser.add_argument("spec", type=Path)
     parser.add_argument("digest")
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--pilot-result", type=Path)
+    parser.add_argument("--pilot-sha256")
     args = parser.parse_args()
     spec = read(dict(path=str(args.spec), sha256=args.digest))
     started = time.monotonic()
