@@ -770,6 +770,8 @@ def _rate_exposure(dt, rate):
 class UnifiedPhysicsPSE(nn.Module):
     """Same versioned physical ABI and BiStride model on native and manufactured carriers."""
 
+    R3_ADDITION = "amhf-r3-native-residual-addition/1"
+
     def __init__(self, *, width=16, levels=2, processor_size=1, residual_scaled=False,
                  residual_conditioned=False, full_domain=False, odd_gated=False):
         super().__init__()
@@ -815,6 +817,37 @@ class UnifiedPhysicsPSE(nn.Module):
         if residual_conditioned:
             nn.init.uniform_(self.decode[-1].weight, -1e-3, 1e-3)
             nn.init.zeros_(self.decode[-1].bias)
+
+    def r3_addition_model(self):
+        """Fork a signed full-domain model before optimizer creation, without consuming RNG.
+
+        Keep the two latent paths and zero only their output projections. This
+        gives an exact classical start with a live derivative at both heads.
+        For resume, create the fork first and then load its R3 checkpoint.
+        """
+        from copy import deepcopy
+
+        if not self.full_domain or "addition" in self.signature:
+            raise ValueError("R3 requires an original full-domain model")
+        model = deepcopy(self)
+        model.signature.update(addition=self.R3_ADDITION,
+                               original_policy="native additive displacement before external H projection")
+        for head in (model.decode, model.overlap_decoder):
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)
+        return model
+
+    def r3_addition(self, carrier, prepared, *, lift_action, neural_precision="fp32", fast_graph=False):
+        """Return FP64 native delta. The caller applies H once and supplies both classical rays."""
+        if self.signature.get("addition") != self.R3_ADDITION:
+            raise ValueError("Use r3_addition_model() before decoding an R3 addition")
+        local, overlap = self(carrier, prepared, separate_overlap=True,
+                              neural_precision=neural_precision, fast_graph=fast_graph)
+        delta = lift_action(local + overlap)
+        if (delta.shape != (local.shape[0], carrier.binding.decoder.matrix.shape[0])
+                or delta.dtype != torch.float64 or delta.device != local.device):
+            raise ValueError("R3 lift must return native FP64 displacement rows")
+        return delta
 
     def forward(self, carrier, prepared, *, ablate_overlap=False, separate_overlap=False, neural_precision=None,
                 fast_graph=False):
