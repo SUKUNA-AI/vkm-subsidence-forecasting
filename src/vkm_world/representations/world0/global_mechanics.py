@@ -97,6 +97,21 @@ class GlobalAction:
     def capability(self):
         return self._capability
 
+    @property
+    def basis(self):
+        """Read-only native CSR snapshot, in the exact order used by the factor."""
+        z = sparse.csr_matrix(self._basis, copy=True)
+        for array in (z.data, z.indices, z.indptr):
+            array.setflags(write=False)
+        return z
+
+    @property
+    def lower(self):
+        """Read-only Cholesky snapshot without cho_factor's unused triangle."""
+        lower = np.tril(self._factor[0])
+        lower.setflags(write=False)
+        return lower
+
     def _checked_vector(self, value, operator_sha256, name):
         if operator_sha256 != self._operator_sha256:
             raise ValueError("Global action operator identity mismatch")
