@@ -1,5 +1,6 @@
 """Opt-in tests of the separately pinned AMHF R3 extension."""
 import os
+from decimal import Decimal, localcontext
 
 import numpy as np
 import pytest
@@ -71,3 +72,102 @@ def test_compensating_loss_and_overflow(runtime):
 def test_stale_pin_is_rejected(runtime):
     with pytest.raises(ValueError, match="SHA256"):
         native.load_r3_library(os.environ["AMHF_R3_NORMALIZATION_LIBRARY"], "0" * 64)
+
+
+def test_normal_survivor_with_many_losses(runtime):
+    rows = np.zeros((2, 4097))
+    rows[:, 0] = ref.SMALLEST_NORMAL
+    rows[0, 1:17] = ref.TINY
+    rows[1, 1:] = ref.TINY
+    weights = np.full(4097, .5)
+    weights[0] = 1.
+    d, _, ok, b = parity(runtime, rows, np.arange(4097), np.ones(4097), weights)
+    assert ok.tolist() == [True, False]
+    assert 0. < b[0] <= ref.RELATIVE_TOLERANCE < b[1] < np.inf
+    assert (d[0, 1:17] == ref.EPS / 2).all()
+
+
+def test_power_extremes_root_and_signed_zero(runtime):
+    t, huge = ref.TINY, np.finfo(float).max
+    rows = np.array([[huge, -t], [huge, huge], [ref.SMALLEST_NORMAL, -t],
+                     [1., -t], [2., -t], [-0., 0.], [t, t], [np.inf, 1.]])
+    d, _, ok, b = parity(runtime, rows, np.arange(2), np.ones(2), np.ones(2))
+    assert ok.tolist() == [True, False, True, True, True, True, False, False]
+    assert np.isinf(b[~ok]).all()
+    assert d[4, 1] == 0. and np.signbit(d[4, 1])
+    _, a, _, _ = parity(runtime, np.array([[1., 1., 1., .25, .25, .25]]),
+                         np.arange(6), np.ones(6), np.ones(6))
+    assert a[0].hex() == "0x1.c90d29d2d43cep+0"
+
+
+def test_decimal_oracle_and_subnormal_shift(runtime):
+    rng = np.random.default_rng(8143)
+    n = 2051
+    order = rng.permutation(n)
+    lift = np.ldexp(rng.uniform(-1., 1., n), rng.integers(-15, 16, n))
+    weights = np.ldexp(rng.uniform(.5, 1., n), rng.integers(-15, 16, n))
+    rows = np.ldexp(rng.uniform(-1., 1., (2, n)), rng.integers(-1060, 965, (2, n)))
+    rows[1] = rng.uniform(-5., 5., n)
+    rows[1, ::17] = ref.TINY
+    d, a, ok, b = parity(runtime, rows, order, lift, weights)
+    assert ok.all()
+    with localcontext() as ctx:
+        ctx.prec = 160
+        for i in range(len(rows)):
+            exact = [Decimal(float(x)) * Decimal(float(y)) * Decimal(float(z))
+                     for x, y, z in zip(rows[i, order], lift, weights, strict=True)]
+            norm = sum(x*x for x in exact).sqrt()
+            direction_error = sum((x / norm - Decimal(float(y)))**2
+                                  for x, y in zip(exact, d[i], strict=True)).sqrt()
+            amplitude_error = abs(Decimal(float(a[i])) / norm - 1)
+            assert max(direction_error, amplitude_error) <= Decimal(float(b[i]))
+
+
+def test_threshold_and_bad_maps(runtime):
+    torch, device = runtime
+    x = torch.tensor([[1., 2., ref.TINY], [0., 0., 0.]], device=device, dtype=torch.float64)
+    p = torch.arange(3, device=device)
+    v = torch.ones_like(x[0])
+    normalize = native.normalize_r3
+    limit = normalize(x, p, v, v)[3][0].item()
+    assert normalize(x, p, v, v, tolerance=limit)[2].all()
+    assert normalize(x, p, v, v, tolerance=float(np.nextafter(limit, 0.)))[2].tolist() == [False, True]
+    for tol in (np.nan, np.inf, -1., 65 * ref.EPS):
+        with pytest.raises(RuntimeError, match="tolerance"):
+            normalize(x, p, v, v, tolerance=tol)
+    for invalid in ([-1, 1, 2], [0, 1, 3], [0, 1, 1]):
+        d, a, ok, b = normalize(x, torch.tensor(invalid, device=device), v, v)
+        assert not ok.any() and torch.isinf(b).all()
+        assert torch.isnan(d).all() and torch.isnan(a).all()
+    for bad in (0., np.nan, np.inf):
+        corrupt = v.clone()
+        corrupt[0] = bad
+        assert not normalize(x, p, corrupt, v)[2].any()
+        assert not normalize(x, p, v, corrupt)[2].any()
+    assert normalize(x[:0], p, v, v)[0].shape == (0, 3)
+    with pytest.raises(RuntimeError, match="mapping"):
+        normalize(x, p[:-1], v, v)
+    with pytest.raises(RuntimeError, match="detached"):
+        normalize(x.requires_grad_(), p, v, v)
+
+
+@pytest.mark.gpu
+def test_current_stream_and_graph_replay(runtime):
+    torch, device = runtime
+    if device != "cuda":
+        pytest.skip("CUDA graph requires the parent GPU lease")
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        p = torch.arange(146868, device=device)
+        v = torch.ones_like(p, dtype=torch.float64)
+        x = torch.stack([v, -v])
+        expected = native.normalize_r3(x, p, v, v)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = native.normalize_r3(x, p, v, v)
+        x.neg_()
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert output[2].all()
+    for got, want in zip(output, (-expected[0], *expected[1:]), strict=True):
+        torch.testing.assert_close(got, want, rtol=0., atol=0.)
