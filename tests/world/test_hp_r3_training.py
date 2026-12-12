@@ -189,9 +189,25 @@ def test_physical_veto_stops_without_selection(case):
 
 
 def test_timebox_stops_before_next_group(case, monkeypatch):
-    calls = iter((0., 5400.))
-    monkeypatch.setattr(training, "_interruption", lambda job, deadline:
-                        "PARTIAL_TIMEBOX" if next(calls) >= 5400 else None)
-    result = case.execute(*case.fresh("timebox"))
+    monkeypatch.setattr(training, "monotonic", lambda: 5400. if case.control.calls else 0.)
+    session, args = case.fresh("timebox")
+    result = case.execute(session, args)
     assert result["status"] == "PARTIAL_TIMEBOX" and result["completed_steps"] == 1
-    assert not result["pilot_passed"]
+    assert not result["pilot_passed"] and result["training_seconds"] == 5400.
+    again, second = case.fresh("expired")
+    second.resume = args.job
+    result = case.execute(again, second)
+    assert result["status"] == "PARTIAL_TIMEBOX" and len(case.control.calls) == 1
+
+
+def test_restart_refuses_different_clip_or_baseline_before_group(case):
+    session, args = case.fresh("original")
+    case.control.stop = 3
+    case.execute(session, args)
+    for name in ("clip", "baseline"):
+        again, other = case.fresh(name)
+        other.resume = args.job
+        with pytest.raises(ValueError, match="identity, plan, baseline or clipping"):
+            training.train(again, other, case.spec, baseline=_rows(.8) if name == "baseline" else case.baseline,
+                           clip_norm=.7 if name == "clip" else .75)
+    assert len(case.control.calls) == 3

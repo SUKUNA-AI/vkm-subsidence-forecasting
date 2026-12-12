@@ -41,6 +41,8 @@ def _copy_verified(source, target, expected):
 class _Run:
     def __init__(self, session, args, spec, baseline, clip_norm):
         self.session, self.job, self.baseline = session, Path(args.job), baseline
+        self.action = getattr(args, "action", "qualify")
+        self.prior_seconds = 0.
         if any((self.job / name).exists() for name in
                ("last.pt", "selected.pt", LEDGER, "updates.jsonl", "monitor.jsonl", "RESULT.json")):
             raise FileExistsError("Use a fresh R3 job directory")
@@ -58,7 +60,7 @@ class _Run:
                                     min_presentations=4096, min_unique_parents=1000)
         scales = [g["lr_multiplier"] for g in session.optimizer_config["groups"]]
         self.scheduler = CoverageGatedAdaptivePlateau(session.optimizer, cfg, group_lr_scales=scales)
-        self.config = dict(identity=session.identity, spec_sha256=args.digest, clip_norm=clip_norm,
+        self.config = dict(identity=session.identity, spec_sha256=args.digest, clip_norm=float(clip_norm),
                            baseline_sha256=hp_coverage._digest(baseline), monitor_policy=runtime.POLICY,
                            hp_plan_sha256=session.bound.plan_sha256, hp_schedule_sha256=session.bound.schedule_sha256,
                            bank_sha256=self.projection.plan["bank"]["sha256"], **self.projection.configuration())
@@ -107,8 +109,13 @@ class _Run:
             if (result["status"] != "PILOT_PASSED" or result["pilot_passed"] is not True
                     or result["completed_steps"] != PILOT or not result["selected_sha256"]):
                 raise ValueError("Continuation requires a successful R3 pilot")
-        elif result["status"] not in ("PARTIAL_TIMEBOX", "STOP_REQUESTED"):
-            raise ValueError("Only interrupted attempts can resume")
+        else:
+            if (result["status"] not in ("PARTIAL_TIMEBOX", "STOP_REQUESTED")
+                    or result["completed_steps"] >= (PILOT if self.action == "pilot" else END)):
+                raise ValueError("Only unfinished interrupted attempts can resume")
+            self.prior_seconds = result["training_seconds"]
+            if not isfinite(self.prior_seconds) or self.prior_seconds < 0:
+                raise ValueError("Missing or invalid elapsed time in interrupted attempt")
         for name, field in (("last.pt", "last_sha256"), (LEDGER, "coverage_sha256"),
                             ("selected.pt", "selected_sha256")):
             if name != "selected.pt" or result[field] is not None:
@@ -192,9 +199,8 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
     limit = 5400 if pilot else spec["main_seconds"]
     if not isfinite(limit) or limit <= 0:
         raise ValueError("Invalid training time limit")
-    deadline = monotonic() + limit
+    started = monotonic()
     run = _Run(session, args, spec, baseline, clip_norm)
-    run.action = args.action
     resume = getattr(args, "resume", None)
     if resume is not None:
         run.resume(resume, pilot=False)
@@ -204,6 +210,7 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
         run.initial()
     else:
         run.resume(prefix, pilot=True)
+    deadline = started + limit - run.prior_seconds
     end = PILOT if pilot else END
     session.model.train()
     status = _interruption(run.job, deadline)
@@ -245,10 +252,14 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
                 status = "STOP_PHYSICAL"
             elif run.scheduler.stop_reason:
                 status = "STOP_DEVELOPMENT"
-    if status:
-        if pilot:
-            run.report["pilot_passed"] = False
-        return run.result(status)
-    if run.step != end:
+    if not status and run.step != end:
         raise RuntimeError("Incomplete R3 training segment")
-    return run.result(("PILOT_PASSED" if run.report["pilot_passed"] else "PILOT_HOLD") if pilot else "TRAINED")
+    if not status:
+        status = "TRAINED"
+        if pilot:
+            status = "PILOT_PASSED" if run.report["pilot_passed"] else "PILOT_HOLD"
+    result = run.result(status)
+    result["training_seconds"] = run.prior_seconds + (monotonic() - started)
+    if pilot:
+        result["pilot_passed"] = status == "PILOT_PASSED"
+    return result
