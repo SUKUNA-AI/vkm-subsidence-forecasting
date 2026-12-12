@@ -47,16 +47,28 @@ class PreparedStage:
     physics: object
     balance: object
     anchor: object
+    matrix: object
 
-    def closure(self):
+    def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
         # verify that subtracting Br on both sides preserves that same defect.
         a = self.physics.operator
         t = self.target - self.start
         d = self.anchor.total
         act, act_d, act_rem = a(torch.cat((t, d, t - d))).chunk(3)
-        return torch.stack((relative_norm(act - self.residual, self.residual),
-                            relative_norm(act_rem - (self.residual - act_d), self.residual)), dim=1)
+        direct = torch.stack((relative_norm(act - self.residual, self.residual),
+                              relative_norm(act_rem - (self.residual - act_d), self.residual)), dim=1)
+        if checks is not None:
+            from scripts.amhf_p12.hp_r3_closure import certify
+            for i, row in enumerate(direct.tolist()):
+                if max(row) < STRICT_LIMIT or not all(map(math.isfinite, row)):
+                    continue
+                images = torch.stack((act[i], act_d[i], act_rem[i]), 1).cpu().numpy()
+                verified = certify(self.matrix, t[i].cpu().numpy(), d[i].cpu().numpy(),
+                                   self.residual[i].cpu().numpy(), images)
+                checks.append(dict(index=i, direct=row, compensated=verified.tolist()))
+                direct[i] = torch.as_tensor(verified, device=t.device)
+        return direct
 
     def evaluate(self, model):
         from scripts.amhf_p12.hp_r3_objective import r3_objective
@@ -74,12 +86,12 @@ def prepare_stage(batch, model, indices, device_rows=None):
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
     balance = carrier._r3_balance
-    return PreparedStage(*prepared, balance, balance.anchor(residual))
+    return PreparedStage(*prepared, balance, balance.anchor(residual), batch.family.matrix)
 
 
 @torch.no_grad()
-def screen_stage(stage):
-    closure = stage.closure()
+def screen_stage(stage, checks=None):
+    closure = stage.closure([] if checks is None else checks)
     if not bool(torch.isfinite(closure).all() & (closure < STRICT_LIMIT).all()):
         raise FloatingPointError(f"Unresolved R3 stage or re-anchored teacher closure: {closure.tolist()}")
     return closure

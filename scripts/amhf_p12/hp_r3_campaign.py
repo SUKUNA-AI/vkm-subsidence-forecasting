@@ -150,13 +150,14 @@ def screening(session, job, start, end):
         for i, j, batch, group, indices, rows in stream:
             try:
                 stage = prepare_stage(batch, session.model, indices, rows)
-                closure = screen_stage(stage)
+                checks = []
+                closure = screen_stage(stage, checks)
                 errors = closure.tolist()
                 maximum = max(maximum, float(closure.max()))
                 ranks[group] = [stage.balance.rank, stage.balance.condition]
                 ids = [batch.family.sample_metadata(idx)["recipe_id"] for idx in indices]
                 count += len(ids)
-                traces.write(json.dumps([i, j, group, ids, errors], allow_nan=False)+"\n")
+                traces.write(json.dumps([i, j, group, ids, errors, checks], allow_nan=False)+"\n")
                 if j == len(order[i])-1 and ((i+1) % 32 == 0 or i == start):
                     traces.flush()
                     peak = torch.cuda.max_memory_reserved()

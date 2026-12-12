@@ -954,7 +954,8 @@ class NativeSparseBatch:
             if (state.shape != load.shape or state.dtype != np.float64
                     or not np.isfinite(state).all() or _vector_sha(state) != stage["iterate_sha256"]):
                 raise ValueError(f"{label}: the exact HP iterate differs from its stage certificate")
-            if reconstructed and not _stage_certificate(self.family.matrix, load, solution, state)["resolved"]:
+            if (reconstructed or getattr(self, "r3_enabled", False)) and not _stage_certificate(
+                    self.family.matrix, load, solution, state)["resolved"]:
                 raise ValueError(f"{label}: the reconstructed HP iterate failed original CSR closure")
             baselines.append(state)
         return baselines
