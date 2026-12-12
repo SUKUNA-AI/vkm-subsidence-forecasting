@@ -22,6 +22,7 @@ from scripts.amhf_p12.hp_training_window import MONITOR_SCHEMA, _MetadataFamily,
 from scripts.amhf_p12.sampling import HIERARCHICAL_REVISION, PROTECTED_TRAIN_CARRIERS
 
 MONITOR_SIZE = 6
+PARENT_FILTER = "amhf.r3.parent-filter/1"
 SEED, MONITOR_SEED, MODEL_SEED = 261222, 2026121203, 261221
 
 
@@ -167,19 +168,29 @@ def load_monitor(path, *, monitor_sha256, bank_path, bank_sha256):
     rows = m["monitor_recipes"]
     counts = Counter(r["operator_id"] for r in rows)
     bindings = {r["operator_id"]: r for r in m["fit_bindings"]}
+    rejected = m["excluded_recipe_ids"]
+    expected_links = 22
+    if "parent_filter" in m:
+        pin = m["parent_filter"]
+        filters = _read_pinned(pin["path"], pin["sha256"], "R3 parent filter")
+        require(filters["schema"] == PARENT_FILTER and filters["bank_sha256"] == bank_sha256
+                and filters["fit"] == dict(parents=m["fit_parent_count"], recipes=m["fit_eligible_stage_count"],
+                                           operator_links=m["fit_operator_links"]), "R3 parent filter mismatch")
+        expected_links = filters["fit"]["operator_links"]
+        rejected = sorted(set(rejected).union(filters["rejected_ids"]))
     require(m["revision"] == sampling.REVISION and m["stage_policy"] == "SOLVER_ONLY"
             and len(set(m["excluded_recipe_ids"])) == 2
             and len({r["parent_id"] for r in rows}) == 120
             and len(counts) == m["monitor_operator_links"] == 20 and set(counts.values()) == {MONITOR_SIZE}
             and len(bindings) == len(m["fit_bindings"]) == len(records)
             and all(r["operator_id"] in bindings for r in records)
-            and m["fit_operator_links"] == sum(b["fit_eligible_stages"] > 0 for b in bindings.values()) == 22
+            and m["fit_operator_links"] == sum(b["fit_eligible_stages"] > 0 for b in bindings.values()) == expected_links
             and m["fit_parent_count"] == sum(b["fit_parents"] for b in bindings.values())
             and m["fit_eligible_stage_count"] == sum(b["fit_eligible_stages"] for b in bindings.values()),
             "Invalid R3 monitor population")
     excluded = frozenset((r["operator_id"], r["parent_id"]) for r in m["fit_excluded_parents"])
     for binding in bindings.values():
-        binding["excluded_recipe_ids"] = m["excluded_recipe_ids"]
+        binding["excluded_recipe_ids"] = rejected
     return MonitorDocument(bank_sha256, monitor_sha256, tuple(rows), excluded, bindings,
                            {r["operator_id"]: r for r in records}, m["monitor_seed"])
 
@@ -199,12 +210,13 @@ def bind_monitor(document, batches, bound_plan):
         family, op = batch.family, record["operator_id"]
         require(family.record == record, "Changed native loader order")
         binding = document.fit_bindings[op]
+        rejected = set(binding["excluded_recipe_ids"])
         legal, parents = set(), set()
         for i in family.supervised_indices():
             row = family.sample_metadata(i)
             if row["parent_id"] in excluded:
                 matched.add((op, row["parent_id"]))
-            elif row["stage"] in bank.SOLVER_STAGES and row["recipe_id"] not in binding["excluded_recipe_ids"]:
+            elif row["stage"] in bank.SOLVER_STAGES and row["recipe_id"] not in rejected:
                 legal.add(i)
                 parents.add(row["parent_id"])
         require(len(legal) == binding["fit_eligible_stages"] and len(parents) == binding["fit_parents"],
@@ -214,7 +226,7 @@ def bind_monitor(document, batches, bound_plan):
             i = r["recipe_index"]
             require(i in family.supervised_indices(), "Invalid monitor index")
             native = _stage_metadata(family, i)
-            require(native["stage"] in bank.SOLVER_STAGES and r["recipe_id"] not in binding["excluded_recipe_ids"]
+            require(native["stage"] in bank.SOLVER_STAGES and r["recipe_id"] not in rejected
                     and r["parent_index"] == family.hp_data.recipe(i)[0]
                     and all(native[k] == r[k] for k in IDENTITY_FIELDS), "Changed monitor identity")
         if reserved[op]:
