@@ -4,16 +4,18 @@ The local inverse and both projectors are fixed. The nonlinear NNLS proposal
 is only an initial displacement, never a preconditioner for PCG.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from typing import Callable
 
 import numpy as np
 from scipy import sparse
 
 from .correction_contract import _relative, assess_correction
 from .forecast_learning import best_residual_modes, measure_seed_gain
-from .forecast_runtime import TrialRejected
+from .forecast_runtime import ForecastMode, TrialRejected
 from .global_mechanics import GlobalAction
 from .pse_decoder import sparse_map
+from .pse_features import readonly
 from .solver_capability import iterative_operator, vector
 
 
@@ -124,11 +126,205 @@ class R3Mechanics:
         h_delta = np.zeros_like(r) if delta is None else self.project_fine(vector(delta, n, "delta"))
         fine = local + h_delta
         raw = vector(p + g + fine, n, "raw")
-        update, info = best_residual_modes(a, r, p, (fine, g))
-        guard = vector(p + update, n, "guard")
-        weights = info["fine_weight"], info["coarse_weight"]
+        # A common binary rescaling keeps the existing NNLS norm reductions
+        # in range without changing either coefficient or the physical rays.
+        if np.any(r):
+            exponent = np.frexp(np.max(np.abs(r)))[1]
+            scale = np.ldexp(1., exponent - 1)
+            update, info = best_residual_modes(a, r / scale, p / scale, (fine / scale, g / scale))
+            guard = vector(p + scale * update, n, "guard")
+            weights = info["fine_weight"], info["coarse_weight"]
+        else:
+            guard = p.copy()
+            weights = (0., 0.)
         e_raw = vector(r - a @ raw, n, "raw residual")
         e_guard = vector(r - a @ guard, n, "guard residual")
         return R3Stage(r, p, g, local, h_delta, raw, guard, weights,
                        _ratio(e_raw, r), _ratio(e_guard, r),
                        _ratio(e_raw, b), _ratio(e_guard, b))
+
+
+@dataclass(frozen=True)
+class EnergyCertificate:
+    value: float
+    bound: float
+    anchor_value: float
+    anchor_bound: float
+    against_zero: bool
+    against_anchor: bool
+
+
+def energy_certificate(matrix, r, d, anchor):
+    """Certify d'Ad - 2r'd at fixed FP64 r, including both comparison errors.
+
+    Bound a CSR row followed by the two dot reductions by gamma(k), allowing
+    serial additions and multiplications. Double the bound for evaluating the
+    absolute majorant itself. The additive term covers gradual underflow in
+    the two reductions and row errors amplified by the displacement.
+    """
+    n = matrix.shape[0]
+    r = vector(r, n, "residual")
+    d = vector(d, n, "final increment")
+    anchor = vector(anchor, n, "anchor increment")
+    absolute = abs(matrix)
+    width = int(np.diff(absolute.indptr).max())
+    k = 2 * (n + width + 4)
+    if k * _EPS >= .25:
+        raise ArithmeticError("Unresolved R3 energy reduction")
+    gamma = k * _EPS / (1. - k * _EPS)
+
+    def evaluate(v):
+        if not np.any(v):
+            return 0., 0.
+        magnitude = np.abs(v)
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            value = float(v @ (matrix @ v) - 2. * (r @ v))
+            majorant = float(magnitude @ (absolute @ magnitude + 2. * np.abs(r)))
+            floor = 4. * k * np.nextafter(0., 1.) * (1. + magnitude.sum())
+            bound = float(2. * gamma * majorant + floor)
+        if not np.isfinite(value) or not np.isfinite(bound):
+            raise ArithmeticError("Unresolved R3 energy certificate")
+        return value, bound
+
+    value, bound = evaluate(d)
+    prior, uncertainty = evaluate(anchor)
+    upper = np.nextafter(value + bound, np.inf)
+    lower = np.nextafter(prior - uncertainty, -np.inf)
+    return EnergyCertificate(value, bound, prior, uncertainty,
+                             not np.any(d) or bool(upper < 0.),
+                             np.array_equal(d, anchor) or bool(upper < lower))
+
+
+_FAILURES = (ArithmeticError, RuntimeError, TypeError, ValueError)
+
+
+class R3ForecastAction:
+    """Native (rhs, StepContext) hook. Only a pinned R3 caller can opt in.
+
+    stage(b, context) gives x, propose(r, context) gives additive native delta.
+    By default the energy anchor is the zero-delta guarded step if certified
+    downhill, otherwise the unchanged stage. An external anchor(r, context)
+    supplies an already accepted increment. classic(b) and iterate(b, seed)
+    return full solutions. The latter must be an ordinary fixed solver.
+    """
+
+    def __init__(self, mechanics, *, contract, stage, propose, classic, iterate=None,
+                 reference=None, guard_options=None, anchor=None, min_gain=1e-8):
+        if contract != R3_CONTRACT:
+            raise ValueError("An explicit R3 contract is required")
+        if isinstance(min_gain, bool) or not np.isfinite(min_gain) or not 0 <= min_gain < 1:
+            raise ValueError("Invalid R3 minimum seed gain")
+        self.mechanics = mechanics
+        self.stage = stage
+        self.propose = propose
+        self.classic = classic
+        self.iterate = iterate
+        self.reference = reference
+        self.anchor = anchor
+        self.min_gain = min_gain
+        self.options = dict(guard_options or {})
+        if reference is None and any(self.options.get(k) is not None for k in
+                                     ("goal_absolute_tolerance", "energy_relative_tolerance")):
+            raise ValueError("R3 goal or energy limits need an independent reference")
+        self.witnesses = []
+
+    def __call__(self, rhs, context):
+        m = self.mechanics
+        if context.operator_sha256 != m.operator_sha256:
+            raise ValueError("R3 native operator mismatch")
+        a = m.matrix
+        n = a.shape[0]
+        b = vector(rhs, n, "native load")
+        x = vector(self.stage(b.copy(), context), n, "stage").copy()
+        r = vector(b - a @ x, n, "stage residual")
+        reference = None if self.reference is None else self.reference(b.copy())
+        anchor = (m.decompose(b, x).guard if self.anchor is None else
+                  vector(self.anchor(r.copy(), context), n, "accepted anchor"))
+        base = x + anchor
+        anchor = base - x
+        if not energy_certificate(a, r, anchor, np.zeros_like(r)).against_zero:
+            if self.anchor is not None:
+                raise TrialRejected("R3 external anchor lacks an energy certificate")
+            base, anchor = x, np.zeros_like(r)
+
+        log = dict(context=context.provenance(), contract=R3_CONTRACT, attempts=[],
+                   selected=None, learned_linear=False)
+        self.witnesses.append(log)
+
+        def check(solution, route, learned):
+            y = vector(solution, n, route)
+            # Reconstruct the increment that actually survived addition to x.
+            energy = energy_certificate(a, r, y - x, anchor)
+            assessment = assess_correction(a, b, y, protected_basis=m.protected,
+                                           reference=reference, **self.options)
+            record = dict(route=route, energy=asdict(energy), assessment=asdict(assessment))
+            log["attempts"].append(record)
+            safe = energy.against_zero and energy.against_anchor
+            if safe and assessment.passed and (not learned or not np.array_equal(y, base)):
+                log.update(selected=record, learned_linear=learned)
+                return y
+            return None
+
+        if self.propose is not None and np.any(r) and np.any(b):
+            try:
+                delta = self.propose(r.copy(), context)
+                trial = m.decompose(b, x, delta)
+                log["proposal"] = dict(weights=trial.weights, q_raw=trial.q_raw, q_guard=trial.q_guard,
+                                       R_raw=trial.R_raw, R_guard=trial.R_guard)
+                seed = x + trial.guard
+                gain = measure_seed_gain(a, b, base, seed, min_gain=self.min_gain)
+                log["seed_gain"] = gain
+                if gain["accepted"] and trial.weights[0] > 0. and np.any(trial.h_delta):
+                    selected = check(seed, "SCALED_COMPLEMENT", True)
+                    if selected is not None:
+                        return selected
+                    if self.iterate is not None:
+                        final = self.iterate(b.copy(), seed.copy())
+                        selected = check(final, "WARM_ITERATIVE", True)
+                        if selected is not None:
+                            return selected
+            except _FAILURES as error:
+                log["proposal_error"] = str(error)
+
+        selected = check(base, "R3_CLASSICAL_ANCHOR", False)
+        if selected is not None:
+            return selected
+        try:
+            selected = check(self.classic(b.copy()), "R3_CLASSICAL_FALLBACK", False)
+        except _FAILURES as error:
+            log["fallback_error"] = str(error)
+            raise TrialRejected("R3 classical fallback failed") from error
+        if selected is None:
+            raise TrialRejected("R3 final energy or original numerical gates failed")
+        return selected
+
+
+@dataclass(frozen=True)
+class R3Substep:
+    """PhysicalForecastOperator.substep adapter for timed R3ForecastAction factors.
+
+    The owner supplies the original RHS and constitutive update. Physical
+    pair adjudication and committing the fine endpoint stay in the runtime.
+    A reference retry can use the owner's original substep from the same
+    parent, without calling the R3 stage or learned proposal.
+    """
+
+    load: Callable
+    finish: Callable
+    reference_substep: Callable | None = None
+
+    def __call__(self, context, timed, mode):
+        if context.dt_s != timed.dt_s or context.operator_sha256 != timed.digest:
+            raise TrialRejected("R3 timed context mismatch")
+        if mode is ForecastMode.REFERENCE and self.reference_substep is not None:
+            return self.reference_substep(context, timed, mode)
+        if mode is not ForecastMode.HYBRID or not isinstance(timed.factors, R3ForecastAction):
+            raise TrialRejected("R3 requires an explicitly bound hybrid substep")
+        action = timed.factors
+        solution = action(self.load(context, timed), context)
+        witness = action.witnesses[-1]
+        phase = self.finish(context, timed, readonly(solution))
+        return replace(phase, route=witness["selected"]["route"],
+                       learned_accepted=witness["learned_linear"],
+                       work={**phase.work, "r3_contract": R3_CONTRACT,
+                             "r3_final": witness["selected"]})
