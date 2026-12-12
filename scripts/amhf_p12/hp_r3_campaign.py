@@ -54,9 +54,15 @@ def log_event(**data):
     print(json.dumps(data, allow_nan=False, ensure_ascii=False), flush=True)
 
 
-def validate_lease():
-    lease = json.loads(Path(os.environ["AMHF_R3_LEASE_PATH"]).read_bytes())
-    if (lease["pid"] != os.getppid() or lease["pid"] != int(os.environ["AMHF_R3_LEASE_PID"])
+def validate_lease(provider):
+    import psutil
+    lock = Path(os.environ["AMHF_R3_LEASE_PATH"]).resolve(strict=True)
+    if lock != Path(provider["path"]).resolve().parents[2] / "gpu.lock" or sha(provider["path"]) != provider["sha256"]:
+        raise PermissionError("Unexpected shared GPU lease provider or location")
+    lease = json.loads(lock.read_bytes())
+    # Windows venv python.exe may insert one launcher between parent and worker.
+    chain = psutil.Process().parents()[:2 if os.name == "nt" else 1]
+    if (lease["pid"] not in [p.pid for p in chain] or lease["pid"] != int(os.environ["AMHF_R3_LEASE_PID"])
             or not lease.get("owner_nonce")):
         raise PermissionError("The launch parent does not hold the shared GPU lease")
 
@@ -78,7 +84,7 @@ class Session:
 
 
 def open_session(spec):
-    validate_lease()
+    validate_lease(spec["pins"]["shared_gpu_lock_provider"])
     if spec["schema"] != SCHEMA or git("status", "--porcelain") or git("rev-parse", "HEAD") != spec["head"]:
         raise RuntimeError("The R3 working tree must be clean and match the pinned commit")
     pins = spec["pins"]
