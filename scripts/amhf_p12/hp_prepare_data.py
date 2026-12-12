@@ -17,6 +17,7 @@ from scripts.amhf_p12.hp_training_window import build_window, read_monitor
 
 SCHEMA = "vkm.amhf.hp-data-preparation/1"
 AUDIT_WINDOWS = (64, 128, 256, 512)
+EXCLUSION_SCHEMA = "amhf.r2.recipe-exclusion/1"
 
 
 def audit_plan(plan, window_updates):
@@ -140,8 +141,35 @@ def _validate_resumed_plan(plan, source, checkpoint, goal_pin, ledger_pin, args,
             or plan["focus_request"]["parent_cap"] != args.parent_cap
             or plan.get("monitor") != monitor_pin
             or (plan.get("goal_replay") or {}).get("sha256") != (goal_pin or {}).get("sha256")
-            or (plan.get("previous_coverage_ledger") or {}).get("sha256") != (ledger_pin or {}).get("sha256")):
+            or (plan.get("previous_coverage_ledger") or {}).get("sha256") != (ledger_pin or {}).get("sha256")
+            or plan["focus_request"].get("post_selection_exclusion") != _exclusion_request(getattr(args, "exclusion", None))):
         raise ValueError("Resumed training plan differs from the requested preparation contract")
+
+
+def read_exclusion(path, expected_sha256):
+    """Read a pinned post-selection recipe exclusion document."""
+    from scripts.amhf_p12 import native_bank as bank
+
+    if bool(path) != bool(expected_sha256):
+        raise ValueError("Recipe exclusion and SHA-256 must be supplied together")
+    if path is None:
+        return None
+    pin = bank.pin(path)
+    if pin["sha256"] != expected_sha256:
+        raise ValueError("Recipe exclusion SHA-256 changed")
+    document = bank.read(path)
+    rows = document.get("recipes") if document.get("schema") == EXCLUSION_SCHEMA else None
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) or not isinstance(row.get("recipe_id"), str)
+                   or not isinstance(row.get("reason"), str) or not row["reason"] for row in rows)):
+        raise ValueError("Recipe exclusion requires a reason for every named recipe")
+    return dict(pin=pin, sha256=pin["sha256"], recipe_ids=[row["recipe_id"] for row in rows])
+
+
+def _exclusion_request(exclusion):
+    if exclusion is None:
+        return None
+    return dict(sha256=exclusion["sha256"], recipe_ids=sorted(exclusion["recipe_ids"]))
 
 
 def prepare(args):
@@ -160,6 +188,8 @@ def prepare(args):
     monitor_path = getattr(args, "monitor", None)
     monitor_sha = getattr(args, "monitor_sha256", None)
     monitor_pin, _, _ = read_monitor(monitor_path, monitor_sha, source["sha256"], args.seed)
+    exclusion = read_exclusion(getattr(args, "exclude_recipes", None), getattr(args, "exclude_recipes_sha256", None))
+    args.exclusion = exclusion
     if monitor_pin and args.with_goal:
         raise ValueError("A monitored fit plan can only use an existing pinned goal index")
     if (bool(args.goal_index) != bool(args.goal_index_sha256) or args.with_goal and args.goal_index
@@ -190,6 +220,8 @@ def prepare(args):
                             actual_commit="NOT_PERFORMED_BY_PREPARATION")
     if monitor_pin:
         program_document["monitor"] = monitor_pin
+    if exclusion is not None:
+        program_document["recipe_exclusion"] = exclusion["pin"]
     if program.exists():
         if bank.read(program) != program_document:
             raise ValueError("Resume configuration differs from PROGRAM.json")
@@ -215,7 +247,9 @@ def prepare(args):
                             goal_replay=goal_path, goal_replay_sha256=goal_pin["sha256"] if goal_pin else None,
                             focus_recipes=args.focus_recipes, focus_parent_cap=args.parent_cap,
                             coverage_ledger=prior_path, coverage_ledger_sha256=prior_sha,
-                            monitor=monitor_path, monitor_sha256=monitor_sha)
+                            monitor=monitor_path, monitor_sha256=monitor_sha,
+                            exclusion=None if exclusion is None else dict(sha256=exclusion["sha256"],
+                                                                          recipe_ids=exclusion["recipe_ids"]))
         _publish(plan_path, plan)
     audit = audit_plan(plan, args.window_updates)
     audit["alternative_window_audits"] = {str(size): audit_plan(plan, size)
@@ -223,7 +257,8 @@ def prepare(args):
     if (bank.pin(args.bank) != source or bank.pin(args.checkpoint) != checkpoint
             or goal_pin is not None and bank.pin(goal_path) != goal_pin
             or prior_pin is not None and bank.pin(prior_path) != prior_pin
-            or monitor_pin is not None and bank.pin(monitor_path) != monitor_pin):
+            or monitor_pin is not None and bank.pin(monitor_path) != monitor_pin
+            or exclusion is not None and bank.pin(args.exclude_recipes) != exclusion["pin"]):
         raise ValueError("Preparation inputs changed")
     if audit_path.exists():
         if bank.read(audit_path) != audit:
@@ -250,6 +285,8 @@ def prepare(args):
                   model_difficulty="NOT_MEASURED_BY_PREPARATION", independent_holdout="NOT_CREATED")
     if monitor_pin:
         result.update(monitor=monitor_pin, fit_eligibility=audit["fit_eligibility"], first_4096=audit["first_4096"])
+    if exclusion is not None:
+        result["recipe_exclusion"] = exclusion["pin"]
     _publish(prepared_path, result)
     return result
 
@@ -274,6 +311,9 @@ def main():
     parser.add_argument("--coverage-ledger-sha256")
     parser.add_argument("--monitor", type=Path)
     parser.add_argument("--monitor-sha256")
+    parser.add_argument("--exclude-recipes", type=Path,
+                        help="Pinned post-selection exclusion: selected recipes removed without replacement")
+    parser.add_argument("--exclude-recipes-sha256")
     args = parser.parse_args()
     result = prepare(args)
     print(result["status"], result["selected_recipes"], result["selected_parents"], flush=True)
