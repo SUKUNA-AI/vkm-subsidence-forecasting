@@ -7,7 +7,9 @@ from scripts.amhf_p12 import hp_coverage, hp_r3_runtime as runtime
 SCHEMA = "amhf.r32.solver/1"
 CHECKS = (64, 128, 256, 512)
 STRICT = (256, 512)
-_FATAL_REASONS = frozenset({"UNRESOLVED_ARITHMETIC", "INVALID_VECTOR", "NONFINITE_RESIDUAL"})
+_REFUSALS = frozenset({"INACTIVE_RAY", "NONPOSITIVE_RESIDUAL_SLOPE", "FREE_ENERGY_REJECTED",
+                       "ENERGY_SEARCH_EXHAUSTED", "UNCHANGED_SEED", "NO_RESOLVED_RESIDUAL_GAIN",
+                       "GAIN_BELOW_ROUNDOFF"})
 
 
 def _nonnegative(value):
@@ -68,7 +70,7 @@ def validate_rows(rows, *, historical=False):
             raise ValueError("Invalid R3.2 physical or learned action flags")
         if not historical:
             active = row["learned_used"]
-            if (row["ray_reason"] in _FATAL_REASONS
+            if (row["ray_reason"] not in ({"IMPROVED"} if active else _REFUSALS)
                     or row["ray_policy"] not in (("free", "energy") if active else ("fallback",))
                     or row["alpha"] > row["alpha_r"]
                     or (row["ray_policy"] == "free" and row["alpha"] != row["alpha_r"])):
@@ -157,9 +159,11 @@ def check_update(stats, clip_norm):
                     or sum(counts.values()) != 2):
                 raise ValueError(f"Incomplete R3.2 ray {key}")
             total.update(counts)
+        if (set(batch["reasons"]) - _REFUSALS - {"IMPROVED"}
+                or batch["reasons"].get("IMPROVED", 0) != 2 - batch["policies"].get("fallback", 0)):
+            raise ValueError("Inconsistent R3.2 action and reason")
     policies = totals["policies"]
     if (set(policies) - {"free", "energy", "fallback"} or policies["free"] + policies["energy"] != active
-            or _FATAL_REASONS.intersection(totals["reasons"])
             or any(hp_coverage._encode(stats.get(f"ray_{key}")) != hp_coverage._encode(total)
                    for key, total in totals.items())):
         raise ValueError("Inconsistent or fatal R3.2 group decisions")

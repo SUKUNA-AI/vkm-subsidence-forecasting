@@ -327,3 +327,10 @@ def test_microbatch_receipts(fault):
             batch["reasons"] = {"IMPROVED": 1, "INVALID_VECTOR": 1}
     with pytest.raises(ValueError):
         gates.check_update(stats, .75)
+
+
+def test_contradictory_acceptance_and_refusal():
+    rows = _monitor(1.)
+    rows[0]["ray_reason"] = "FREE_ENERGY_REJECTED"
+    with pytest.raises(ValueError):
+        gates.validate_rows(rows)

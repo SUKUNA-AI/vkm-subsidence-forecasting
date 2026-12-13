@@ -452,6 +452,8 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None, permit=None)
         run.resume(prefix, pilot=True)
     deadline = started + limit - run.prior_seconds
     end = PILOT if pilot else run.checks[-1]
+    if directional:
+        permit.deadline = deadline
     session.model.train()
     run.deadline = deadline
     status = run.check_time()

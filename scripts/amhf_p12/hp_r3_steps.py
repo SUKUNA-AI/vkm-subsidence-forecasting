@@ -66,9 +66,10 @@ class PreparedStage:
             if self.seed is None:
                 raise ValueError("Missing R3.2 classical seed")
             actual = (self.start + d) - self.start
-            images = a(torch.cat((t, actual, t - actual)))
-            image = images.chunk(3)[1]
-            if not bool(((actual == d) & (image == self.seed.image)
+            at, image, rest, start_image = a(torch.cat((t, actual, t - actual, self.start))).chunk(4)
+            images = torch.cat((at, image, rest))
+            if not bool(((self.residual == self.load - start_image)
+                         & (actual == d) & (image == self.seed.image)
                          & (self.residual - image == self.seed.remaining)
                          & torch.isfinite(self.seed.remaining)).all()):
                 raise ArithmeticError("R3.2 rounded anchor image or residual mismatch")

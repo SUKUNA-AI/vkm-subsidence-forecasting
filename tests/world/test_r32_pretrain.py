@@ -131,3 +131,45 @@ def test_partial_group_wrong_batch_lease_loss_and_budget(tmp_path, monkeypatch):
     (tmp_path / "STOP").touch()
     with pytest.raises(PermissionError):
         permit.check_step(session, 0, [])
+
+
+def test_consistent_wrong_residual_and_teacher_cannot_pass():
+    stage = _stage()
+    stage.residual = stage.target = stage.load * 2
+    stage.seed.remaining = stage.residual - stage.seed.image
+    with pytest.raises(ArithmeticError):
+        stage.closure()
+
+
+def test_refusal_cannot_be_relabelled_as_another_physical_defect():
+    rows = [dict(ray_reason="INACTIVE_RAY") for _ in range(120)]
+    with pytest.raises(ValueError):
+        launch.check_rows([dict(ray_reason="FREE_ENERGY_REJECTED")] * 120, rows)
+
+
+def test_trace_requires_exact_finite_teacher_and_full_order(tmp_path):
+    import json
+    from scripts.amhf_p12.hp_r32_evidence import trace
+    order = [[dict(loader=2, recipes=["a", "b"])]]
+    check = [dict(index=i, compensated=[0., 0.]) for i in range(2)]
+    row = [0, 0, 2, ["a", "b"], [[0., 0.], [0., 0.]], check]
+    path = tmp_path / "trace"
+    path.write_text(json.dumps(row))
+    trace(path, order, 0.)
+    for raw in ("", json.dumps(row) + "\n" + json.dumps(row), json.dumps(row).replace('"a"', '"b"'),
+                json.dumps(row).replace("0.0", "1.0")):
+        path.write_text(raw)
+        with pytest.raises(ValueError):
+            trace(path, order, 0.)
+
+
+def test_profile_cannot_hide_gradient_mismatch():
+    from scripts.amhf_p12.hp_r32_evidence import compare
+    with pytest.raises(ValueError):
+        compare(dict(gradient_sha256="b"), dict(gradient_sha256="a"))
+
+
+def test_native_empty_pass_is_not_qualification():
+    from scripts.amhf_p12.hp_r32_evidence import native_interval
+    with pytest.raises(ValueError):
+        native_interval(lambda name: dict(tests=[], status=0), "h")

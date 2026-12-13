@@ -67,7 +67,7 @@ def check_rows(rows, historical):
         raise ValueError("Incomplete TRAIN control")
     for row, ref in zip(rows, historical, strict=True):
         if ref["ray_reason"] == "INACTIVE_RAY":
-            ref = dict(ref, ray_reason=row["ray_reason"])
+            ref = dict(ref, ray_reason="NONPOSITIVE_RESIDUAL_SLOPE")
         _equal(row, ref, "Historical warm baseline mismatch")
 
 
@@ -220,22 +220,12 @@ def evidence(root, head):
     files = {}
     def read(key):
         path = root / key
-        files[key] = c.sha(path)
+        files.setdefault(key, c.sha(path))
         return _pinned(path, files[key])
 
-    for job in ("screen", "calibration", "warm", "native", "fit", "profile", "interval"):
-        receipt = read(job + "/RECEIPT.json")
-        if (receipt["head"] != head or receipt["status"] != "PASS" or receipt["exit_code"] != 0
-                or receipt["no_training"] is not True or receipt["checkpoint_sha256"] != R31_WEIGHTS
-                or c.sha(root / job / "run.log") != receipt["log_sha256"]):
-            raise ValueError(f"Unqualified release: {job}")
-    if (read("interval/interval/receipt.json")["status"] != "PASS_B16_THREE_WAY_PHYSICAL_INTERVAL"
-            or read("native/RESULT.json")["status"] != 0):
-        raise ValueError("Missing B16 or native qualification")
-    for mode in ("fit", "profile"):
-        report = read(mode + "/RESULT.json")
-        if report["optimizer_updates"] != 0:
-            raise ValueError("Unexpected update during diagnostic")
+    from scripts.amhf_p12.hp_r32_evidence import jobs, native_interval
+    jobs(root, read, head, files)
+    native_interval(read, head)
     identity = read("warm/IDENTITY.json")
     if (identity["head"] != head or identity["model_hash"] != WEIGHTS
             or identity["source_checkpoint"] != R31_WEIGHTS):
@@ -273,7 +263,13 @@ def release(root, kit, request_sha):
     if c.git("status", "--porcelain") or head == old["source"]["public_head"]:
         raise ValueError("Expected a clean, requalified release")
     identity, rows, calibration, active, files = evidence(root, head)
+    from scripts.amhf_p12.hp_r32_evidence import probes, trace
+    def read(name):
+        return _pinned(root / name, files[name])
+
     _equal(request, reissue(old, identity, files), "Changed warm request")
+    probes(read, WEIGHTS, order)
+    trace(root / "screen/screen.jsonl", order, read("screen/RESULT.json")["worst_closure"])
     _equal(identity["optimizer"], old["optimizer"], "Changed AdamW")
     for name in ("torch", "cuda", "objective"):
         _equal(identity[name], old["source"][name], "Changed environment or objective")
@@ -348,7 +344,13 @@ def main(argv=None):
     binding = dict(request=args.request_sha256, ready=args.ready_sha256, decision=args.decision_sha256)
     if os.environ.get("AMHF_R32_CHILD") == "1":
         c.validate_lease(provider)
-        return _worker(args, job, binding)
+        try:
+            return _worker(args, job, binding)
+        except Exception as error:
+            if not (job / "FAILURE.json").exists():
+                c.record(job / "FAILURE.json", dict(reason="WORKER_FAILURE", error=type(error).__name__,
+                                                    detail=str(error), pilot_passed=False, resume=False))
+            raise
 
     release(args.release, args.archive, args.request_sha256)
     if c.sha(provider["path"]) != provider["sha256"]:
@@ -384,6 +386,9 @@ def main(argv=None):
             if rc or not (job / "RESULT.json").is_file():
                 raise RuntimeError("Terminal warm pilot failure")
         finally:
+            if (rc != 0 or not (job / "RESULT.json").is_file()) and not (job / "FAILURE.json").exists():
+                c.record(job / "FAILURE.json", dict(reason="SUPERVISOR_OR_WORKER_FAILURE",
+                                                    exit_code=rc, pilot_passed=False, resume=False))
             c.record(job / "TERMINAL.json", dict(exit_code=rc, consumed=True, resume=False,
                                                 result=c.sha(job / "RESULT.json")
                                                 if (job / "RESULT.json").is_file() else None))
