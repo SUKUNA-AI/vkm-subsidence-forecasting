@@ -4,6 +4,7 @@ For nonzero h, the direction loss is the mean of 1-cos(rc, Ah) and
 1-cos(rc, h), scaled by ||rc||²/||r||². The latter cosine is signed work
 normalized by the force and displacement norms. The guarded loss is q² in
 the original Euclidean norm, evaluated after adding the actual rounded step.
+The represented operator can differ from its transpose at FP64 precision.
 """
 
 from dataclasses import dataclass
@@ -16,6 +17,12 @@ from scripts.amhf_p12.hp_r3_objective import _apply, _normalization, _rows
 
 def _dot(left, right):
     return (left * right).sum(1, keepdim=True)
+
+
+def _adjoint(operator, rows):
+    if isinstance(operator, torch.Tensor):
+        return _apply(operator.T, rows)
+    return _apply(operator.transpose, rows)
 
 
 def _peak(rows):
@@ -143,12 +150,15 @@ def _ray(data, direction, choices):
 def _cold_start(data, direction):
     cold, = torch.nonzero(((direction.motion_norm == 0.) & (data.remaining_norm > 0.))[:, 0], as_tuple=True)
     unit = data.remaining_unit[cold]
-    # The reference length is ||rc||/||A rc_hat||. Use the affine
-    # continuation selected at exactly zero, where a cosine has no limit.
-    image = _apply(data.operator, unit) if cold.numel() else unit
-    peak = _peak(image)
+    if not cold.numel():
+        return cold, unit
+    # The affine branch uses ||A rc_hat|| for the reference length
+    # and A.T rc_hat for the slope of the force alignment term.
+    image = _apply(data.operator, unit)
+    adjoint = _adjoint(data.operator, unit)
+    peak = _peak(torch.maximum(image.abs(), adjoint.abs()))
     _, norm = _unit(image / peak)
-    slope = (image / peak) + norm * unit
+    slope = (adjoint / peak) + norm * unit
     slope = ((-.5 * (data.remaining_norm[cold] / data.norm2[cold])) * slope) * (peak / data.peak[cold])
     return cold, slope
 
@@ -226,7 +236,7 @@ def r32_derivative(stage, fine):
         hu, fu = direction.motion_unit[regular], direction.force_unit[regular]
         work_tangent = (unit - _dot(unit, hu) * hu) / direction.motion_norm[regular]
         force_tangent = (unit - _dot(unit, fu) * fu) / direction.force_norm[regular]
-        force_tangent = _apply(data.operator, force_tangent) / direction.force_peak[regular]
+        force_tangent = _adjoint(data.operator, force_tangent) / direction.force_peak[regular]
         gradient = (-.5 * data.weight[regular] * (work_tangent + force_tangent)) / direction.size[regular]
         orient_gradient.index_copy_(0, regular, gradient)
 
@@ -237,11 +247,16 @@ def r32_derivative(stage, fine):
         row = ray.rows
         error = (applied[row] - stage.residual[row]) / data.peak[row]
         dual = 2 * error / data.norm2[row]
-        image_scale = direction.force_peak[row]
-        direct = _apply(data.operator, dual) / image_scale
-        numerator = ray.fraction * data.remaining[row] - 2 * ray.fit * direction.force[row]
-        free_slope = _apply(data.operator, numerator) / image_scale
-        fit_gradient = torch.where(ray.residual_fit, free_slope, numerator) / ray.denominator
+        rc = data.remaining[row]
+        force = direction.force[row]
+        free_dual = ray.fraction * rc - 2 * ray.fit * force
+        ray_dual = torch.where(ray.residual_fit, free_dual, direction.motion[row])
+        direct, ray_adjoint = _adjoint(data.operator, torch.cat((dual, ray_dual))).chunk(2)
+        direct = direct / direction.force_peak[row]
+        ray_adjoint = ray_adjoint / direction.force_peak[row]
+        # d(h.T A h)/dh = (A + A.T) h on the energy face.
+        energy_slope = ray.fraction * rc - ray.fit * (force + ray_adjoint)
+        fit_gradient = torch.where(ray.residual_fit, ray_adjoint, energy_slope) / ray.denominator
         gradient = (ray.selected * direct + _dot(dual, direction.force[row]) * fit_gradient) / direction.size[row]
         guard_gradient.index_copy_(0, row, gradient)
     _check_finite(orient_gradient, guard_gradient)

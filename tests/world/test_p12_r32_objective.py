@@ -19,15 +19,15 @@ def _fp64(rows):
     return torch.tensor(rows, dtype=torch.float64)
 
 
-def _problem():
-    a = _fp64([[1., .25], [.25, 4.]])
+def _problem(*, skew=0.):
+    a = _fp64([[1., .25 + skew], [.25, 4.]])
     h = _fp64([[1., .12], [-.9, 1.], [-1., -.12]])
     dc = _fp64([[.125, .125]]).expand_as(h)
     x = _fp64([[2., -1.]]).expand_as(h)
     rc = torch.ones_like(h)
-    r = rc + dc @ a
+    r = rc + dc @ a.T
     stage = SimpleNamespace(physics=SimpleNamespace(operator=a),
-                            matrix=a.numpy(), residual=r, start=x, load=x @ a + r,
+                            matrix=a.numpy(), residual=r, start=x, load=x @ a.T + r,
                             seed=SimpleNamespace(displacement=dc, remaining=rc))
     return stage, h
 
@@ -107,7 +107,7 @@ def test_free_energy_and_fallback_gradients_and_original_q():
 
 @pytest.mark.parametrize("energy_cap", [False, True])
 def test_controlled_half_backoff_gradients(monkeypatch, energy_cap):
-    stage, h = _problem()
+    stage, h = _problem(skew=2.**-18)
     h = h[1 if energy_cap else 0].expand_as(h).clone()
     live = r32_ray.select_ray
 
@@ -259,16 +259,17 @@ def test_guarded_loss_uses_rounded_native_step(monkeypatch):
                             ((stage.residual[0] - guard @ stage.physics.operator).square().sum() /
                              stage.residual[0].square().sum()).item())
 
+
 def test_sparse_action_matches_dense_forward_and_both_gradients():
     from scipy import sparse
-    from scripts.amhf_p12.deterministic_csr import csr_rows
+
+    from scripts.amhf_p12.sparse_train import CSRAction
 
     stage, h = _problem()
     reference, reference_terms = r32_bundle(stage, h)
     reference_gradients = r32_derivative(stage, h)
-    csr = stage.physics.operator.to_sparse_csr()
-    stage.physics.operator = lambda rows: csr_rows(csr, rows)
     stage.matrix = sparse.csr_matrix(stage.matrix)
+    stage.physics.operator = CSRAction(stage.matrix, "cpu")
     fine = h.requires_grad_()
     result, terms = r32_bundle(stage, fine)
     for expected, actual in zip(reference, result, strict=True):
@@ -279,3 +280,35 @@ def test_sparse_action_matches_dense_forward_and_both_gradients():
         torch.testing.assert_close(term, value)
         torch.testing.assert_close(automatic, expected)
         torch.testing.assert_close(derivative, expected)
+
+
+@pytest.mark.parametrize("backend", ["dense", "csr"])
+def test_nonsymmetric_operator_uses_its_transpose_on_each_gradient_face(backend):
+    from scipy import sparse
+
+    from scripts.amhf_p12.sparse_train import CSRAction
+
+    # Synthetic skew large enough to expose a wrong VJP under the same
+    # derivative tolerances. The symmetric part remains positive definite.
+    stage, h = _problem(skew=2.**-18)
+    a = stage.physics.operator
+    assert not torch.equal(h @ a.T, h @ a)
+    assert [choice.policy for choice in _choices(stage, h)] == ["free", "energy", "fallback"]
+    if backend == "csr":
+        stage.physics.operator = CSRAction(sparse.csr_matrix(stage.matrix), "cpu")
+    _check_components(stage, h)
+
+    zero = torch.zeros_like(h, requires_grad=True)
+    orientation, guarded = component_values(stage, zero)
+    rc = stage.seed.remaining
+    norm = rc.norm(dim=1, keepdim=True)
+    unit = rc / norm
+    normalizer = -.5 * norm / stage.residual.square().sum(1, keepdim=True)
+    expected = normalizer * (unit @ a + (unit @ a.T).norm(dim=1, keepdim=True) * unit)
+    wrong = normalizer * (unit @ a.T + (unit @ a.T).norm(dim=1, keepdim=True) * unit)
+    assert (expected - wrong).abs().max() > 1e-8
+    for term, analytic, reference in zip((orientation, guarded), r32_derivative(stage, zero),
+                                          (expected, torch.zeros_like(zero)), strict=True):
+        automatic, = torch.autograd.grad(term.sum(), zero, retain_graph=True)
+        torch.testing.assert_close(analytic, reference, atol=2e-15, rtol=2e-13)
+        torch.testing.assert_close(automatic, reference, atol=2e-15, rtol=2e-13)
