@@ -140,6 +140,10 @@ def screen_stage(stage, checks=None):
 def loss_components(stage, result):
     loss, raw, guarded, _ = result
     with torch.no_grad():
+        # Keep the historical unscaled training metric for dc+h. For the
+        # certified action, only the increment surviving addition to x counts.
+        if getattr(stage, "r32", False):
+            guarded = (stage.start + guarded) - stage.start
         raw_force, guard_force = stage.physics.operator(torch.cat((raw, guarded))).chunk(2)
         r = stage.residual
         return torch.stack((loss.detach(), relative_norm(raw_force-r, r).square(),

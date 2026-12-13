@@ -72,3 +72,17 @@ def test_bias_corrected_step_is_read_only():
     assert p.grad.tolist() == [3., 4.]
     with pytest.raises(ValueError):
         estimate_step(snaps, 5., float("nan"), .02)
+
+
+def test_certified_log_uses_real_increment_not_unrounded_sum():
+    from scripts.amhf_p12.hp_r3_steps import loss_components
+    # The first requested component disappears upon addition to the stored x.
+    x = torch.tensor([[2.**54, 0.]], dtype=torch.float64)
+    r = torch.tensor([[1., 1.]], dtype=torch.float64)
+    stage = SimpleNamespace(physics=SimpleNamespace(operator=lambda rows: rows),
+                            residual=r, start=x, r32=True)
+    stats = loss_components(stage, (r[:, 0], r, r, None))
+    assert stats[0, 1] == 0.  # historical raw action
+    assert stats[0, 2] == pytest.approx(.5, rel=1e-14, abs=0.)
+    stage.r32 = False
+    assert loss_components(stage, (r[:, 0], r, r, None))[0, 2] == 0.
