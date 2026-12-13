@@ -237,11 +237,49 @@ def _check(payload, projection):
             raise ValueError("Sampler offset differs from completed steps")
     scheduler = _schedule(payload, projection)
     selected = report.get("selected_optimizer_step")
+    if _r32(payload) and (
+            step > 512 or config.get("resume") is not False or report.get("pilot_passed") is not False
+            or report.get("slices_passed") is not (selected is not None)
+            or selected is not None and (selected != step or step != 512)):
+        raise ValueError("Invalid R3.2 pilot or selection boundary")
     if (scheduler.updates != step or scheduler.run_best_update != selected
             or selected is not None and type(selected) is not int
             or payload["best"] != (float("inf") if selected is None else scheduler.run_best)):
         raise ValueError("Scheduler, selection and optimizer boundary disagree")
     return step
+
+
+def _r32(payload):
+    identity = payload["run_config"].get("identity")
+    return isinstance(identity, dict) and identity.get("schema") == "amhf.r32.solver/1"
+
+
+def verify_state(saved, expected, field="checkpoint"):
+    """Compare actual tensors (including moments and RNG), not just summary norms."""
+    import torch
+
+    if type(saved) is not type(expected):
+        raise ValueError(f"Different R3.2 state type at {field}")
+    if isinstance(expected, torch.Tensor):
+        actual = saved.detach().cpu()
+        if (actual.dtype == expected.dtype and actual.shape == expected.shape
+                and (not actual.is_floating_point() or torch.isfinite(actual).all())
+                and torch.equal(actual.reshape(-1).contiguous().view(torch.uint8),
+                                expected.detach().cpu().reshape(-1).contiguous().view(torch.uint8))):
+            return
+    elif isinstance(expected, dict):
+        if saved.keys() == expected.keys():
+            for key, value in expected.items():
+                verify_state(saved[key], value, f"{field}.{key}")
+            return
+    elif isinstance(expected, (list, tuple)):
+        if len(saved) == len(expected):
+            for i, value in enumerate(expected):
+                verify_state(saved[i], value, f"{field}[{i}]")
+            return
+    elif saved == expected:
+        return
+    raise ValueError(f"Different R3.2 state at {field}")
 
 
 def _selection(out, payload, *, verify=False):
@@ -258,6 +296,12 @@ def _selection(out, payload, *, verify=False):
         if path.is_file() and _digest(path) == expected:
             if verify:
                 saved = _load(path)
+                if _r32(payload):
+                    # Only step 512 can select. The two files differ solely by
+                    # the non-self-referential digest in last.pt.
+                    expected_report = report.copy()
+                    del expected_report["selected_checkpoint_sha256"]
+                    verify_state(saved, dict(payload, report=expected_report))
                 if (saved["cursor"]["completed_steps"] != selected
                         or saved["report"]["selected_optimizer_step"] != selected
                         or saved["hp_plan_cursor"]["plan_sha256"] != payload["hp_plan_cursor"]["plan_sha256"]
@@ -303,15 +347,26 @@ def _finish(out, payload, projection, digest, *, recovering=False):
 
 
 def recover_boundary(out, projection):
-    """Recover from the last commit point before resuming; safe to repeat after either publication."""
+    """Recover legacy publications. R3.2 permits verified live readback only."""
     out = Path(out)
     if projection.path.parent.resolve() != out.resolve():
         raise ValueError("R3 coverage belongs to a different output")
     last = out / "last.pt"
+    digest = _digest(last)
     payload = _load(last)
     step = _check(payload, projection)
-    digest = _digest(last)
     ledger = projection._read_projection()
+    if _r32(payload) or getattr(projection, "r32_readback_only", False):
+        # A fresh process has no trusted commit. No repair, resume, or
+        # publication of a speculative selection from an interrupted R3.2 job.
+        if (not _r32(payload) or digest != getattr(projection, "r3_last_sha256", None)
+                or digest != _digest(last) or not projection.path.is_file()
+                or hp_coverage._digest(ledger) != getattr(projection, "r3_ledger_sha256", None)
+                or ledger["progress"]["update_offset"] != step
+                or _digest(Path(projection.bound.plan_path)) != projection.bound.plan_sha256
+                or (out / ".selection_pending.pt").exists()
+                or (out / "selected.pt").exists() != (payload["report"].get("selected_optimizer_step") is not None)):
+            raise ValueError("R3.2 requires the verified live boundary, never a resume")
     expected = _lineage(ledger, payload, projection, digest)
     # The trainer can publish a pristine step-zero checkpoint by directory rename.
     if (step or "r3_boundary" in payload) and payload.get("r3_boundary") != expected:
@@ -330,7 +385,7 @@ def save_boundary(out, payload, projection, *, select=False):
     """Single writer. Stage selection, atomically replace last.pt, then publish its projections.
 
     Pass a fresh trainer payload and a run-local HPCheckpointCoverage. On error
-    stop the writer and call recover_boundary before retrying. The selected file
+    stop the writer. Only legacy routes can recover and retry. The selected file
     records its own step, never a self-referential hash or its predecessor's SHA.
     """
     out = Path(out)
@@ -377,6 +432,10 @@ def save_boundary(out, payload, projection, *, select=False):
     else:
         _selection(out, updated)
     _write(last, updated)
+    if _r32(updated):
+        verify_state(_load(last), updated)
+        if select:
+            _selection(out, updated, verify=True)
     _finish(out, updated, projection, _digest(last))
     payload["report"].update(report)
     return updated
