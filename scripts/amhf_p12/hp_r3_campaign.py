@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PILOT = 512
 SCHEMA = "amhf.r3.solver/1"
 R31_SCHEMA = "amhf.r31.solver/1"
+R32_SCHEMA = "amhf.r32.solver/1"
 
 
 def sha(path):
@@ -88,11 +89,15 @@ class Session:
 
 def open_session(spec):
     validate_lease(spec["pins"]["shared_gpu_lock_provider"])
-    revised = spec["schema"] == R31_SCHEMA
-    if (spec["schema"] not in (SCHEMA, R31_SCHEMA) or git("status", "--porcelain")
+    directional = spec["schema"] == R32_SCHEMA
+    revised = directional or spec["schema"] == R31_SCHEMA
+    if (spec["schema"] not in (SCHEMA, R31_SCHEMA, R32_SCHEMA) or git("status", "--porcelain")
             or git("rev-parse", "HEAD") != spec["head"]):
         raise RuntimeError("The R3 working tree must be clean and match the pinned commit")
-    if revised and spec["authorization"] != "owner_R31_one_test_pilot_only":
+    if directional:
+        from scripts.amhf_p12.hp_r32_verify import check_scope
+        check_scope(spec)
+    elif revised and spec["authorization"] != "owner_R31_one_test_pilot_only":
         raise ValueError("Expected the R3.1 pilot-only scope")
     pins = spec["pins"]
     prepared = read(pins["prepared"])
@@ -130,6 +135,7 @@ def open_session(spec):
     for batch in batches:
         batch.r3_enabled = True
         batch.r31_enabled = revised
+        batch.r32_enabled = directional
         if revised:
             batch.reservation += batch.family.matrix.nnz * 8  # energy majorant with shared CSR pattern
         batch.r3_verifier = verifier
@@ -158,18 +164,26 @@ def open_session(spec):
         for name in ("scripts/amhf_p12/sparse_train.py", "scripts/amhf_p12/hp_schedule.py",
                      "src/vkm_world/representations/world0/r3_physical_interval.py"):
             sources[name] = sha(ROOT/name)
+    if directional:
+        for name in ("src/vkm_world/representations/world0/r32_ray.py",
+                     "src/vkm_world/representations/world0/r32_pcg.py",
+                     "scripts/amhf_p12/optimizer.py", "scripts/amhf_p11/train_residual_pse.py"):
+            sources[name] = sha(ROOT/name)
     route = dict(graph=spec["graph"], sources=sources, lower_level=route_identity(),
                  git_tree=git("rev-parse", "HEAD^{tree}"), binaries={
                      k:pins[k]["sha256"] for k in ("native_library", "normalization", "verifier",
                                                     "graph_kernel") if k in pins})
     route["revision"] = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
     config["clip_norm"] = "bound_by_calibration_q90"
+    if directional:
+        config["clip_norm"] = "active_64_q90_pending_owner_approval"
     identity = training.plain_metadata(dict(
         schema=spec["schema"], head=spec["head"], route=route, pins=pins,
         plan_sha256=bound.plan_sha256, monitor_sha256=mp["sha256"], model_hash=model_hash,
         signature=model.signature, optimizer=config, torch=str(torch.__version__),
         device=torch.cuda.get_device_name(), cuda=str(torch.version.cuda),
-        objective=("post_anchor_half_log1p_raw_q2_plus_half_ray_q2" if revised else
+        objective=(spec["objective"] if directional else
+                   "post_anchor_half_log1p_raw_q2_plus_half_ray_q2" if revised else
                    "half_raw_plus_half_nnls_stage_q_squared"), batch_size=2, accumulation=4,
         coarse="energy_scaled_protected_plus_connected_unity32", local="fp64_native_partition"))
     return Session(model, batches, bound, monitor, optimizer, config, device, identity)
@@ -241,6 +255,8 @@ def main():
     parser.add_argument("--pilot-sha256")
     args = parser.parse_args()
     spec = read(dict(path=str(args.spec), sha256=args.digest))
+    if spec["schema"] == R32_SCHEMA and args.action != "screen":
+        raise PermissionError("R3.2 diagnostics only. A pilot requires a new owner authorization.")
     if spec["schema"] == R31_SCHEMA and args.action not in {"screen", "qualify", "pilot"}:
         raise ValueError("This R3.1 program does not authorize main training")
     started = time.monotonic()

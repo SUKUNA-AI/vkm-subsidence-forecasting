@@ -129,3 +129,21 @@ def test_gradient_diagnostics_and_inactive_convention():
     inactive = _component_stats([[a], [b*0.]])
     assert inactive["cosine"] is None
     _check_components(dict(components=inactive, alpha_positive=0), cold=True)
+
+
+def test_r32_single_packing_live_cold_signal_and_separate_historical_raw():
+    batch, _ = toy()
+    batch.r32_enabled = True
+    model = Model()
+    stage = prepare_stage(batch, model, [1])
+    _, (loss, raw, guard, scales) = stage.evaluate(model)
+    assert torch.equal(raw, guard) and torch.equal(raw, stage.seed.displacement)
+    assert scales[0, 0] == 0.
+    loss.sum().backward()
+    assert model.delta.grad[0, 2] < 0 and torch.isfinite(model.delta.grad).all()
+    with torch.no_grad():
+        model.delta[0, 2] = .25
+    row, = monitor_rows(SimpleNamespace(batches=[(batch, [{"recipe_index": 1}])]), model)
+    assert row["physical_ok"] and row["learned_used"] and row["ray_policy"] == "free"
+    assert row["alpha"] == 8. and row["q_guarded"] == row["q_standalone"] == 0.
+    assert row["q_raw"] == pytest.approx(7. / np.sqrt(84.), rel=1e-14, abs=0.)

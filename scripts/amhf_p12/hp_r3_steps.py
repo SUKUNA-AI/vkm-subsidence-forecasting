@@ -50,6 +50,8 @@ class PreparedStage:
     matrix: object
     verifier: object = None
     seed: object = None
+    r32: bool = False
+    objective_terms: tuple | None = None
 
     def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
@@ -90,8 +92,13 @@ class PreparedStage:
         if self.seed is not None:
             from scripts.amhf_p12.hp_r31_objective import r31_objective
             fine = self.balance.complement(delta)
-            result = r31_objective(self.physics.operator, self.residual,
-                                   self.seed.displacement, fine, self.seed.remaining)
+            if self.r32:
+                from scripts.amhf_p12.hp_r32_objective import r32_bundle
+                result, terms = r32_bundle(self, fine)
+                self.objective_terms = terms
+            else:
+                result = r31_objective(self.physics.operator, self.residual,
+                                       self.seed.displacement, fine, self.seed.remaining)
             return (fine, result, delta) if return_delta else (fine, result)
         fine = self.anchor.local + self.balance.complement(delta)
         result = r3_objective(self.physics.operator, self.residual, self.anchor.protected,
@@ -111,7 +118,8 @@ def prepare_stage(batch, model, indices, device_rows=None):
         seed = classical_seed(balance, residual, start, anchor)
         packed = carrier.pack_device(frames, seed.remaining)
         return PreparedStage(carrier, packed, target, load, start, residual, physics, balance,
-                             anchor, batch.family.matrix, batch.r3_verifier, seed)
+                             anchor, batch.family.matrix, batch.r3_verifier, seed,
+                             r32=getattr(batch, "r32_enabled", False))
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
     balance = carrier._r3_balance
@@ -195,7 +203,10 @@ def monitor_rows(bound, model):
                 chunk = recipes[first:first+2]
                 stage = prepare_stage(batch, model, [row["recipe_index"] for row in chunk])
                 screen_stage(stage)
-                _, (_, raw, guarded, scales) = stage.evaluate(model)
+                fine, (_, raw, guarded, scales) = stage.evaluate(model)
+                if stage.r32:
+                    from scripts.amhf_p12.hp_r32_objective import standalone_action
+                    standalone = (stage.seed.displacement + standalone_action(stage, fine)).cpu().numpy()
                 a = stage.anchor
                 if stage.seed is None:
                     _, _, classic, _ = r3_objective(stage.physics.operator, stage.residual,
@@ -213,6 +224,20 @@ def monitor_rows(bound, model):
                         from vkm_world.representations.world0.r3_mechanics import energy_certificate
                         if not energy_certificate(batch.family.matrix, r, dc, np.zeros_like(r)).against_zero:
                             raise ArithmeticError("Device seed not certified by the CPU monitor")
+                        if stage.r32:
+                            from vkm_world.representations.world0.r32_ray import select_ray
+                            ray = select_ray(batch.family.matrix, b, x, r, dc,
+                                             stage.seed.remaining[j].cpu().numpy(), fine[j].cpu().numpy())
+                            if (not np.array_equal(ray.guard, inputs[5]) or ray.alpha != inputs[8][0]
+                                    or metrics["learned_used"] != (ray.alpha > 0)):
+                                raise ArithmeticError("R3.2 direction decision changed during monitor replay")
+                            # Keep the R3.1 raw action (dc+h) intact. This is a separate proposal.
+                            error = r - stage.matrix @ ((x + standalone[j]) - x)
+                            metrics["q_standalone"] = float(np.linalg.norm(error) / np.linalg.norm(r))
+                            if not math.isfinite(metrics["q_standalone"]):
+                                raise FloatingPointError("Invalid standalone action")
+                            metrics.update(alpha_r=ray.alpha_r, work=ray.work, curvature=ray.curvature,
+                                           ray_policy=ray.policy, ray_reason=ray.reason)
                         metrics["alpha"] = metrics.pop("lambda_local")
                         del metrics["lambda_global"]
                         metrics.update(r_norm=float(np.linalg.norm(r)), b_norm=float(np.linalg.norm(b)),

@@ -43,8 +43,12 @@ def _reference(stage, batch, fine, output, delta, parameters, weight, components
     if stage.seed is None:
         gf, _ = r3_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
     else:
-        from scripts.amhf_p12.hp_r31_objective import r31_derivative
-        terms = r31_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
+        if stage.r32:
+            from scripts.amhf_p12.hp_r32_objective import r32_derivative
+            terms = r32_derivative(stage, fine)
+        else:
+            from scripts.amhf_p12.hp_r31_objective import r31_derivative
+            terms = r31_derivative(stage.physics.operator, stage.residual, raw, guard, scales)
         gf = .5 * (terms[0] + terms[1])
         for grads, term in zip(components, terms, strict=True):
             part = torch.autograd.grad(fine, parameters, grad_outputs=term * weight,
@@ -52,6 +56,10 @@ def _reference(stage, batch, fine, output, delta, parameters, weight, components
             _accumulate(grads, part)
     direct, = torch.autograd.grad(loss.sum(), fine, retain_graph=True)
     modal_error = _relative(direct, gf)
+    if stage.r32:
+        for value, analytical in zip(stage.objective_terms, terms, strict=True):
+            actual, = torch.autograd.grad(value.sum(), fine, retain_graph=True)
+            modal_error = max(modal_error, _relative(actual, analytical))
     refs = torch.autograd.grad(fine, parameters, grad_outputs=gf * weight,
                                allow_unused=True, retain_graph=True)
     blocks = stage.carrier.blocks
@@ -66,14 +74,25 @@ def _reference(stage, batch, fine, output, delta, parameters, weight, components
                                         addition, residual=r)
             cpu_errors.append(_relative(stage.seed.displacement[j].cpu(), torch.from_numpy(cpu.anchor.copy())))
             cpu_errors.append(_relative(stage.seed.remaining[j].cpu(), torch.from_numpy(cpu.remaining.copy())))
-        for test, ref in ((raw[j], cpu.raw), (guard[j], cpu.guard)):
+        reference_guard = cpu.guard
+        if stage.r32:
+            from vkm_world.representations.world0.r32_ray import select_ray
+            ray = select_ray(stage.matrix, stage.load[j].cpu().numpy(), stage.start[j].cpu().numpy(),
+                             r, cpu.anchor, cpu.remaining, cpu.h_delta)
+            if (ray.alpha > 0) != bool(scales[j, 0] > 0):
+                raise ArithmeticError("R3.2 host/device active set mismatch")
+            reference_guard = ray.guard
+        for test, ref in ((raw[j], cpu.raw), (guard[j], reference_guard)):
             cpu_errors.append(_relative(test.detach().cpu(), torch.from_numpy(ref.copy())))
     return refs, modal_error, max(cpu_errors)
 
 
 def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
     """Yield only complete groups. With clip_norm=None no parameter is modified."""
+    directional = getattr(session, "identity", {}).get("schema") == "amhf.r32.solver/1"
     step = clip_norm is not None
+    if step and directional:
+        raise PermissionError("R3.2 has no authorized weight update")
     if step and (not math.isfinite(clip_norm) or clip_norm <= 0 or projection is None):
         raise ValueError("An optimizer update needs calibrated clipping and an actual ledger")
     if step and witnesses:
@@ -110,7 +129,11 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
                 # Do not keep activations alive across microbatches.
                 parts = loss_components(stage, output)
                 revised = stage.seed is not None
-                if revised:
+                if directional:
+                    if not stage.r32 or stage.objective_terms is None:
+                        raise RuntimeError("Missing R3.2 objective components")
+                    parts = torch.column_stack((parts, *stage.objective_terms, scales[:, 0]))
+                elif revised:
                     # log1p is applied before taking the mean over the group.
                     parts = torch.column_stack((parts, torch.log1p(parts[:, 1]), scales[:, 0]))
                 metrics.append(parts)
@@ -123,7 +146,13 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
             total, raw2, guarded2, *extra = all_values.mean(0).tolist()
             norm = clip_fp64_gradients(model, clip_norm if step else math.inf)
             details = {}
-            if revised:
+            if directional:
+                details.update(orientation=extra[0], certified=extra[1], alpha_mean=extra[2],
+                               alpha_positive=int(torch.count_nonzero(all_values[:, 5])))
+                if not torch.allclose(all_values[:, 0], .5 * (all_values[:, 3] + all_values[:, 4]),
+                                      rtol=1e-12, atol=0.):
+                    raise ArithmeticError("Inconsistent R3.2 group loss")
+            elif revised:
                 details.update(raw_log=extra[0], alpha_mean=extra[1],
                                alpha_positive=int(torch.count_nonzero(all_values[:, 4])))
                 if not math.isclose(total, .5 * (extra[0] + guarded2), rel_tol=1e-10):
@@ -144,7 +173,11 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
                     if revised:
                         if any((a is None) != (b is None) for a, b in zip(*components, strict=True)):
                             raise ValueError("Inconsistent R3.1 component support")
-                        details["components"] = _component_stats(components)
+                        report = _component_stats(components)
+                        if directional:
+                            report["orientation_norm"] = report.pop("raw_log_norm")
+                            report["certified_norm"] = report.pop("trial_norm")
+                        details["components"] = report
             else:
                 optimizer.step()
                 if not bool(torch.stack([torch.isfinite(p).all() for p in params]).all()):

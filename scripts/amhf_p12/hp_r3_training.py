@@ -287,6 +287,8 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None):
     """Consume only updates yielded after a successful AdamW step and actual coverage capture."""
     from scripts.amhf_p12.hp_r3_update import groups
 
+    if spec.get("schema") == "amhf.r32.solver/1":
+        raise PermissionError("R3.2 pilot requires separate authorization")
     pilot = args.action == "pilot"
     if args.action not in ("pilot", "continue") or pilot != (prefix is None):
         raise ValueError("Only continuation takes a successful pilot prefix")
