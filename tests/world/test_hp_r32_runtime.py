@@ -28,6 +28,13 @@ def _monitor(value, *, historical=False):
     return rows
 
 
+def _diagnostics():
+    return dict(orientation=.75, certified=.25, alpha_mean=.25, alpha_positive=4,
+                ray_reasons={"IMPROVED": 4, "INACTIVE_RAY": 4}, ray_policies={"free": 4, "fallback": 4},
+                ray_microbatches=[dict(micro=i, reasons={"IMPROVED": 1, "INACTIVE_RAY": 1},
+                                       policies={"free": 1, "fallback": 1}) for i in range(4)])
+
+
 @pytest.fixture
 def pilot(case, monkeypatch):
     state = case.control
@@ -55,7 +62,7 @@ def pilot(case, monkeypatch):
         require_permit(permit, s)
         assert state.begin == 1
         for offset, stats in case.groups(s, offsets, clip_norm=clip_norm, projection=projection):
-            stats.update(orientation=.75, certified=.25, alpha_mean=.25, alpha_positive=4)
+            stats.update(_diagnostics())
             yield offset, stats
 
     def observe(monitor, model):
@@ -298,3 +305,25 @@ def test_invalid_ray_is_not_a_valid_fallback(fault):
         rows[0]["alpha_r"] = .9
     with pytest.raises(ValueError, match="ray"):
         gates.validate_rows(rows)
+
+@pytest.mark.parametrize("fault", ["absent", "missing", "order", "counts", "fatal", "active"])
+def test_microbatch_receipts(fault):
+    stats = dict(loss=.5, grad_norm=.1, raw_q2=.75, guard_q2=.25, clipped=False, elapsed_s=.01,
+                 **_diagnostics())
+    gates.check_update(stats, .75)
+    if fault == "absent":
+        del stats["ray_microbatches"]
+    elif fault == "missing":
+        stats["ray_microbatches"][0]["policies"] = {"free": 1}
+    elif fault == "order":
+        stats["ray_microbatches"].reverse()
+    elif fault == "counts":
+        stats["ray_reasons"]["IMPROVED"] = 3
+    elif fault == "active":
+        stats["alpha_positive"] = 3
+    else:
+        stats["ray_reasons"] = {"IMPROVED": 4, "INVALID_VECTOR": 4}
+        for batch in stats["ray_microbatches"]:
+            batch["reasons"] = {"IMPROVED": 1, "INVALID_VECTOR": 1}
+    with pytest.raises(ValueError):
+        gates.check_update(stats, .75)

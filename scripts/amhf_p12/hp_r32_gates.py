@@ -1,5 +1,5 @@
 """Frozen R3.2 pilot checks. Both references are TRAIN controls, only warm supplies rank."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import fsum, isclose, isfinite
 
 from scripts.amhf_p12 import hp_coverage, hp_r3_runtime as runtime
@@ -7,6 +7,7 @@ from scripts.amhf_p12 import hp_coverage, hp_r3_runtime as runtime
 SCHEMA = "amhf.r32.solver/1"
 CHECKS = (64, 128, 256, 512)
 STRICT = (256, 512)
+_FATAL_REASONS = frozenset({"UNRESOLVED_ARITHMETIC", "INVALID_VECTOR", "NONFINITE_RESIDUAL"})
 
 
 def _nonnegative(value):
@@ -67,7 +68,7 @@ def validate_rows(rows, *, historical=False):
             raise ValueError("Invalid R3.2 physical or learned action flags")
         if not historical:
             active = row["learned_used"]
-            if (row["ray_reason"] == "UNRESOLVED_ARITHMETIC"
+            if (row["ray_reason"] in _FATAL_REASONS
                     or row["ray_policy"] not in (("free", "energy") if active else ("fallback",))
                     or row["alpha"] > row["alpha_r"]
                     or (row["ray_policy"] == "free" and row["alpha"] != row["alpha_r"])):
@@ -141,3 +142,24 @@ def check_update(stats, clip_norm):
             or stats.get("clipped") is not (stats["grad_norm"] > clip_norm)
             or not isclose(stats["loss"], .5 * (stats["orientation"] + stats["certified"]), rel_tol=1e-12)):
         raise FloatingPointError("Inconsistent R3.2 update metrics")
+
+    batches = stats.get("ray_microbatches")
+    if type(batches) is not list or len(batches) != 4:
+        raise ValueError("Missing R3.2 ray microbatches")
+    totals = {"policies": Counter(), "reasons": Counter()}
+    for index, batch in enumerate(batches):
+        if type(batch.get("micro")) is not int or batch["micro"] != index:
+            raise ValueError("Out-of-order R3.2 ray diagnostics")
+        for key, total in totals.items():
+            counts = batch.get(key)
+            if (type(counts) is not dict or any(type(label) is not str or not label.strip()
+                                               or type(n) is not int or n <= 0 for label, n in counts.items())
+                    or sum(counts.values()) != 2):
+                raise ValueError(f"Incomplete R3.2 ray {key}")
+            total.update(counts)
+    policies = totals["policies"]
+    if (set(policies) - {"free", "energy", "fallback"} or policies["free"] + policies["energy"] != active
+            or _FATAL_REASONS.intersection(totals["reasons"])
+            or any(hp_coverage._encode(stats.get(f"ray_{key}")) != hp_coverage._encode(total)
+                   for key, total in totals.items())):
+        raise ValueError("Inconsistent or fatal R3.2 group decisions")
