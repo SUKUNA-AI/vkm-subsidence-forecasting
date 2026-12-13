@@ -5,6 +5,7 @@ is only an initial displacement, never a preconditioner for PCG.
 """
 
 from dataclasses import asdict, dataclass, replace
+import re
 from typing import Callable
 
 import numpy as np
@@ -234,40 +235,91 @@ def energy_certificate(matrix, r, d, anchor):
     absolute majorant itself. The additive term covers gradual underflow in
     the two reductions and row errors amplified by the displacement.
     """
+    return _energy_comparison(matrix, r, anchor)(d)
+
+
+def _energy_comparison(matrix, r, anchor, *, remaining=None):
+    """Prepare a comparison for one call with fixed operator, r and anchor.
+
+    At fixed r put S=(A+A.T)/2, c=anchor and t=d-c (exact differences).
+    E(d)-E(c) = t.S.t - 2 (r-S.c).t
+              = t.A.t - 2 (r-A.c).t + t.(A.T-A).c.
+    Thus the original residual is not generally the energy gradient. The
+    local formula is diagnostic only. Certify the two full energies including
+    their separate rounding errors, without trusting subtraction or r-A.c.
+    """
     n = matrix.shape[0]
     r = vector(r, n, "residual")
-    d = vector(d, n, "final increment")
     anchor = vector(anchor, n, "anchor increment")
-    absolute = abs(matrix)
+    # Only the coefficients need storage. Borrow canonical CSR structure
+    # read-only for this comparison, never across calls or operators.
+    if sparse.isspmatrix_csr(matrix) and matrix.has_canonical_format:
+        absolute = sparse.csr_matrix((np.abs(matrix.data), matrix.indices, matrix.indptr),
+                                     shape=matrix.shape, copy=False)
+    else:
+        absolute = abs(matrix)
     width = int(np.diff(absolute.indptr).max())
     k = 2 * (n + width + 4)
     if k * _EPS >= .25:
         raise ArithmeticError("Unresolved R3 energy reduction")
     gamma = k * _EPS / (1. - k * _EPS)
+    force = np.abs(r)
+    tiny = np.finfo(float).smallest_subnormal
 
-    def evaluate(v):
+    def evaluate(v, rc=None):
         if not np.any(v):
+            if rc is not None and not np.array_equal(rc, r):
+                raise ValueError("Inconsistent remaining residual at zero anchor")
             return 0., 0.
         magnitude = np.abs(v)
         with np.errstate(over="raise", invalid="raise", under="ignore"):
-            value = float(v @ (matrix @ v) - 2. * (r @ v))
-            majorant = float(magnitude @ (absolute @ magnitude + 2. * np.abs(r)))
-            floor = 4. * k * np.nextafter(0., 1.) * (1. + magnitude.sum())
+            image = matrix @ v
+            envelope = absolute @ magnitude
+            value = float(v @ image - 2. * (r @ v))
+            majorant = float(magnitude @ (envelope + 2. * force))
+            floor = 4. * k * tiny * (1. + magnitude.sum())
             bound = float(2. * gamma * majorant + floor)
+            if rc is not None:
+                # Two independently rounded FP64 CSR rows and subtractions,
+                # allowing different reduction orders and a rounded envelope.
+                depth = 2 * (width + 1)
+                scale = depth * _EPS
+                error = 4. * (scale / (1. - scale) * (force + envelope) + depth * tiny)
+                if np.any(np.abs(rc - (r - image)) > error):
+                    raise ValueError("Inconsistent remaining residual at rounded anchor")
         if not np.isfinite(value) or not np.isfinite(bound):
             raise ArithmeticError("Unresolved R3 energy certificate")
         return value, bound
 
-    value, bound = evaluate(d)
-    prior, uncertainty = evaluate(anchor)
-    upper = np.nextafter(value + bound, np.inf)
+    prior, uncertainty = evaluate(anchor, remaining)
+    if remaining is not None and np.any(anchor) and np.nextafter(prior + uncertainty, np.inf) >= 0.:
+        raise ValueError("Uncertified rounded R3.2 anchor")
     lower = np.nextafter(prior - uncertainty, -np.inf)
-    return EnergyCertificate(value, bound, prior, uncertainty,
-                             not np.any(d) or bool(upper < 0.),
-                             np.array_equal(d, anchor) or bool(upper < lower))
+
+    def compare(d):
+        d = vector(d, n, "final increment")
+        value, bound = evaluate(d)
+        upper = np.nextafter(value + bound, np.inf)
+        return EnergyCertificate(value, bound, prior, uncertainty,
+                                 not np.any(d) or bool(upper < 0.),
+                                 np.array_equal(d, anchor) or bool(upper < lower))
+
+    return compare
 
 
 _FAILURES = (ArithmeticError, RuntimeError, TypeError, ValueError)
+
+
+def _iteration_refused(error):
+    """Only explicit rejection and finite PCG tolerance/iteration limits permit retry."""
+    if isinstance(error, TrialRejected):
+        return True
+    # The current fixed PCG API signals non-convergence with a ValueError.
+    # Negative status (breakdown) and nonfinite residuals must propagate.
+    return type(error) is ValueError and re.fullmatch(
+        r"R3[.]2 PCG did not converge: status=[0-9]+, true residual=[0-9][.][0-9]{3}e[+-][0-9]{2,3}",
+        str(error),
+    ) is not None
 
 
 class R3ForecastAction:
@@ -353,12 +405,20 @@ class R3ForecastAction:
                                            reference=reference, **self.options)
             record = dict(route=route, energy=asdict(energy), assessment=asdict(assessment))
             log["attempts"].append(record)
+            if r32 and any(value is not None and not np.isfinite(value) for value in (
+                    assessment.relative_residual, assessment.protected_residual,
+                    assessment.goal_error, assessment.relative_energy_error)):
+                raise ArithmeticError("Nonfinite R3.2 final assessment")
             safe = energy.against_zero and energy.against_anchor
             if (r31 or r32) and learned:
                 # Refinement can lose a gain that the original seed had.
                 gain = (log["seed_gain"] if r31 and route == "SCALED_COMPLEMENT" else
                         measure_seed_gain(a, b, base, y, min_gain=self.min_gain))
                 record["gain"] = gain
+                if r32:
+                    from .r32_ray import is_fatal_ray_reason
+                    if is_fatal_ray_reason(gain["reason"]):
+                        raise ArithmeticError(gain["reason"])
                 safe = safe and gain["accepted"] and not np.array_equal(y - x, certified_anchor)
             if safe and assessment.passed and (not learned or not np.array_equal(y, base)):
                 log.update(selected=record, learned_linear=learned)
@@ -404,22 +464,27 @@ class R3ForecastAction:
             selected = check(self.classic(b.copy()), "R3_CLASSICAL_FALLBACK", False)
         except _FAILURES as error:
             log["fallback_error"] = str(error)
+            if r32:
+                raise
             raise TrialRejected("R3 classical fallback failed") from error
         if selected is None:
             raise TrialRejected("R3 final energy or original numerical gates failed")
         return selected
 
     def _iterate32(self, b, x, r, anchor, remaining, base, context, log, check):
-        from .r32_ray import select_ray
+        from .r32_ray import is_fatal_ray_reason, select_ray
 
         matrix = self.mechanics.matrix
 
         def finish(seed, route, learned):
             try:
-                return check(self.iterate(b.copy(), seed.copy(), context), route, learned)
+                result = self.iterate(b.copy(), seed.copy(), context)
             except _FAILURES as error:
-                log["attempts"].append(dict(route=route, error=str(error)))
-                return None
+                log["attempts"].append(dict(route=route, error=str(error), error_type=type(error).__name__))
+                if _iteration_refused(error):
+                    return None
+                raise
+            return check(result, route, learned)
 
         if self.propose is not None and np.any(r) and np.any(b) and np.any(remaining):
             try:
@@ -436,6 +501,8 @@ class R3ForecastAction:
                                   and np.isfinite(ray.alpha_energy) else None),
                 )
                 log["seed_gain"] = ray.gain
+                if is_fatal_ray_reason(ray.reason):
+                    raise ArithmeticError(ray.reason)
                 if ray.alpha > 0.:
                     # The ray admitted the actual rounded seed against both
                     # energy baselines and the full-load residual.
@@ -448,6 +515,7 @@ class R3ForecastAction:
                         return selected
             except _FAILURES as error:
                 log["proposal_error"] = str(error)
+                raise
 
         if self.iterate is not None:
             return finish(base, "R32_CLASSICAL_ITERATIVE", False)

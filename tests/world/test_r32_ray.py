@@ -209,3 +209,79 @@ def test_rejected_warm_final_tries_classical_iteration_then_independent_reserve(
     with pytest.raises(TrialRejected, match="final energy"):
         bad(b, context)
     assert bad.witnesses[-1]["selected"] is None
+
+
+@pytest.mark.parametrize("stage", ["proposal", "iterate", "final_gain", "ray"])
+def test_program_or_arithmetic_errors_never_enable_reserve(forecast, monkeypatch, stage):
+    from vkm_world.representations.world0 import r3_mechanics, r32_ray
+
+    b, context, _, solve, action = forecast
+    calls = []
+
+    def propose(rc, ctx):
+        if stage == "proposal":
+            raise ValueError("proposal defect")
+        return solve(rc)
+
+    def iterate(rhs, seed, ctx):
+        calls.append("iterate")
+        if stage == "iterate":
+            raise RuntimeError("solver defect")
+        return solve(rhs)
+
+    def fatal_gain(*args, **kwargs):
+        return dict(accepted=False, reason="UNRESOLVED_ARITHMETIC")
+
+    if stage == "final_gain":
+        monkeypatch.setattr(r3_mechanics, "measure_seed_gain", fatal_gain)
+    if stage == "ray":
+        monkeypatch.setattr(r32_ray, "measure_seed_gain", fatal_gain)
+    hook = action(propose, iterate, classic=lambda rhs: pytest.fail("unexpected reserve"))
+    with pytest.raises((ArithmeticError, ValueError, RuntimeError), match="defect|UNRESOLVED_ARITHMETIC"):
+        hook(b, context)
+    assert calls == (["iterate"] if stage in ("iterate", "final_gain") else [])
+    assert hook.witnesses[-1]["selected"] is None
+
+
+def test_nonzero_stage_and_anchor_enter_the_warm_seed_once(forecast):
+    b, context, _, solve, action = forecast
+    x = np.array([-.25, .75, .125, -.25, 0., .5])
+    observed = []
+
+    def propose(rc, ctx):
+        observed.append(rc.copy())
+        return solve(rc)
+
+    def iterate(rhs, seed, ctx):
+        observed.append(seed.copy())
+        return solve(rhs)
+
+    hook = action(propose, iterate)
+    hook.stage = lambda rhs, ctx: x.copy()
+    a = hook.mechanics.matrix
+    r = b - a @ x
+    c = hook.mechanics.decompose31(b, x).anchor
+    rc = r - a @ ((x + c) - x)
+    assert np.any(c) and np.any(rc)
+    assert_allclose(hook(b, context), solve(b))
+    seen_rc, seed = observed
+    assert_array_equal(seen_rc, rc)
+    assert_allclose(seed, solve(b), atol=1e-14)
+    assert hook.witnesses[-1]["selected"]["route"] == "WARM_ITERATIVE"
+
+
+@pytest.mark.parametrize("reason", [
+    "status=-1, true residual=2.000e-01",
+    "status=0, true residual=nan",
+    "status=1, true residual=inf",
+])
+def test_pcg_breakdown_and_nonfinite_residual_are_not_exhaustion(forecast, reason):
+    b, context, _, _, action = forecast
+
+    def broken(rhs, seed, ctx):
+        raise ValueError(f"R3.2 PCG did not converge: {reason}")
+
+    hook = action(None, broken, classic=lambda rhs: pytest.fail("unexpected reserve"))
+    with pytest.raises(ValueError, match="PCG did not converge"):
+        hook(b, context)
+    assert hook.witnesses[-1]["selected"] is None
