@@ -77,9 +77,11 @@ def _reference(stage, batch, fine, output, delta, parameters, weight, components
             cpu_errors.append(_relative(stage.seed.remaining[j].cpu(), torch.from_numpy(cpu.remaining.copy())))
         reference_guard = cpu.guard
         if stage.r32:
-            from vkm_world.representations.world0.r32_ray import select_ray
+            from vkm_world.representations.world0.r32_ray import is_fatal_ray_reason, select_ray
             ray = select_ray(stage.matrix, stage.load[j].cpu().numpy(), stage.start[j].cpu().numpy(),
                              r, cpu.anchor, cpu.remaining, cpu.h_delta)
+            if is_fatal_ray_reason(ray.reason):
+                raise ArithmeticError(f"Unresolved R3.2 host witness: {ray.reason}")
             if (ray.alpha > 0) != bool(scales[j, 0] > 0):
                 raise ArithmeticError("R3.2 host/device active set mismatch")
             reference_guard = ray.guard

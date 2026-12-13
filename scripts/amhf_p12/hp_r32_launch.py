@@ -278,6 +278,8 @@ def release(root, kit, request_sha):
     for name in ("torch", "cuda", "objective"):
         _equal(identity[name], old["source"][name], "Changed environment or objective")
     _equal(identity["route"]["binaries"], old["source"]["native"], "Changed native library")
+    if identity["route"]["git_tree"] != c.git("rev-parse", "HEAD^{tree}"):
+        raise ValueError("Stale tree")
     check_rows(rows, warm)
     dry = _pinned(root / "warm/RESULT.json", files["warm/RESULT.json"])
     _equal(dry["scheduler"], old["scheduler"], "Changed fresh schedule")
@@ -317,6 +319,15 @@ def _worker(args, job, binding):
         try:
             result = train(session, run_args, budgets(), baseline=checked.rows, clip_norm=_ACTIVE.clip,
                            permit=_ACTIVE)
+        except Exception as error:
+            reason = ("UNRESOLVED_ARITHMETIC" if "UNRESOLVED_ARITHMETIC" in str(error)
+                      else "NUMERICAL_FAILURE" if isinstance(error, ArithmeticError)
+                      else "INTERRUPTION_OR_AUTHORITY" if isinstance(error, PermissionError)
+                      else "CONTRACT_OR_PROGRAM_FAILURE")
+            c.record(job / "FAILURE.json", dict(reason=reason, error=type(error).__name__,
+                                                detail=str(error), next_position=_ACTIVE.position,
+                                                pilot_passed=False, resume=False))
+            raise
         finally:
             _ACTIVE = None
     c.record(job / "RESULT.json", result)
