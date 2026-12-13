@@ -257,3 +257,50 @@ def test_nonzero_rc_with_unrepresentable_weight_is_not_a_solved_anchor():
     with pytest.raises(FloatingPointError, match="weight"):
         obj.r32_bundle(stage, h, decisions=decisions, amplitude=CONFIG)
     assert not decisions
+
+
+@pytest.mark.parametrize("a,rc,h", [
+    (2.**-850, 2.**-42, 2.**-192),   # w * share underflows before division by size
+    (1., 2.**-450, -2.**-650),       # w * z underflows, even in the explicit gradient
+    (2.**800, 2.**-50, -2.**-1050),  # dividing by the force peak first loses the VJP
+])
+def test_representable_gradient_after_extreme_intermediate_scaling(a, rc, h):
+    stage, fine = _problem([[a, 0.], [0., 1.]], [[rc, 1.]], [[h, 0.]], anchor=[[0., 1.]])
+    decisions = []
+    config = (S0, 1.)
+    result, terms = obj.r32_bundle(stage, fine, decisions=decisions, amplitude=config)
+    if h > 0.:
+        assert decisions[0].reason == "IMPROVED" and decisions[0].alpha == 2.**1000
+    else:
+        assert decisions[0].reason == "NONPOSITIVE_RESIDUAL_SLOPE"
+    loss, diag, gradient = _check(stage, fine, decisions, S0, precision=650)
+    assert gradient[0, 0] < 0. and gradient[0, 1] == 0.
+    if h > 0.:
+        assert diag["s"].item() == 2.**-1000 and diag["w"].item() == 2.**-84
+        total, = torch.autograd.grad(result[0].sum(), fine, retain_graph=True)
+        torch.testing.assert_close(total, gradient, rtol=1e-14, atol=0.)
+    torch.testing.assert_close(terms[2], loss, rtol=0., atol=0.)
+    auto, = torch.autograd.grad(terms[2].sum(), fine)
+    explicit = obj.r32_derivative(stage, fine, decisions=decisions, amplitude=config)[2]
+    for candidate in (auto, explicit):
+        torch.testing.assert_close(candidate, gradient, rtol=8e-13, atol=0.)
+
+
+def test_lossy_work_normalization_masks_only_ambiguous_label():
+    stage, h = _problem([[1., 0., 0.], [0., 4., 0.], [0., 0., 1.]], [[-2., 1., 0.]] * 2,
+                        [[1., 1., 2.**-1074], [1., 1., 0.]])
+    decisions = []
+    legacy, old = obj.r32_bundle(stage, h)
+    result, terms = obj.r32_bundle(stage, h, decisions=decisions, amplitude=CONFIG)
+    assert [c.reason for c in decisions] == ["FREE_ENERGY_REJECTED"] * 2
+    torch.testing.assert_close((result[1:], terms[:2]), (legacy[1:], old), atol=0., rtol=0.)
+    loss, diag = obj.amplitude_terms(stage, h, decisions, S0)
+    assert diag["mask"].tolist() == [False, True] and loss[0] == 0. < loss[1]
+    auto, = torch.autograd.grad(terms[2].sum(), h)
+    explicit = obj.r32_derivative(stage, h, decisions=decisions, amplitude=CONFIG)[2]
+    assert not auto[0].any() and auto[1].any()
+    torch.testing.assert_close(auto, explicit)
+    for reason in r32_ray.FATAL_RAY_REASONS:
+        broken = [replace(decisions[0], reason=reason), decisions[1]]
+        with pytest.raises(ArithmeticError, match=reason):
+            obj.amplitude_terms(stage, h, broken, S0)

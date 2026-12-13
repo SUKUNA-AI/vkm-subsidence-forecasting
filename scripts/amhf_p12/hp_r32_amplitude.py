@@ -56,9 +56,12 @@ def _negative_work(stage, fine, i):
     anchor = (x + stage.seed.displacement[i]) - x
     h, r, c = torch.stack((fine[i], stage.residual[i], anchor)).detach().cpu().numpy()
     exponent = int(np.frexp(np.max(abs(h)))[1])
-    scaled = np.ldexp(h, -exponent)
+    with np.errstate(under="ignore"):
+        scaled = np.ldexp(h, -exponent)
     if not np.array_equal(h, np.ldexp(scaled, exponent)):
-        raise FloatingPointError("Unresolved R3.2 work normalization")
+        # This optional sign check cannot certify the original direction.
+        # Fatal selector reasons have already been rejected by check_choices.
+        return False
     h = scaled
     # h.(r-S c) = h.r - (h.A c + c.A h)/2, S=(A+A.T)/2.
     with np.errstate(over="raise", invalid="raise", under="ignore"):
@@ -131,6 +134,41 @@ def _labels(stage, fine, direction, choices, s0):
     return dict(s=s, target=target, mask=mask, z=z, share=share, solved=solved)
 
 
+@torch.no_grad()
+def extreme_rows(direction, fields):
+    """Reserve exponent headroom for w, slope, share and the force conversion."""
+    z = fields["z"]
+    factors = torch.stack((fields["w"], z.abs(), fields["share"],
+                           direction.force_peak[:, 0], direction.size[:, 0]))
+    # Four factors of 2**192 leave room for the norm and row reductions.
+    extreme = ((factors < 2.**-192) | (factors > 2.**192)).any(0)
+    return torch.nonzero(fields["mask"] & (z != 0.) & extreme, as_tuple=True)[0]
+
+
+@torch.no_grad()
+def extreme_scale(direction, fields, rows, s0):
+    """Return a lifted force unit and the signed multiplier of A.T @ unit.
+
+    Collect exponents before multiplying. Even w*z or share/size alone
+    may be outside FP64 when the final gradient is representable.
+    """
+    z = fields["z"][rows, None]
+    s = fields["s"][rows, None]
+    scale = s.clamp_min(s0)
+    denom = s / scale + torch.full_like(s, s0) / scale
+    lift = 1. if direction.lift is None else direction.lift[rows]
+    unit = direction.force_unit[rows] * lift
+    w, we = torch.frexp(fields["w"][rows, None])
+    slope, ze = torch.frexp(z / torch.sqrt(1. + z.square()))
+    sm, se = torch.frexp(s)
+    ref, re = torch.frexp(scale)
+    size, he = torch.frexp(direction.size[rows])
+    peak, pe = torch.frexp(direction.force_peak[rows] * lift)
+    value = (w * slope * sm) / (ref * denom * size * peak * direction.force_norm[rows])
+    mantissa, shift = torch.frexp(value)
+    return unit, mantissa, shift + we + ze + se - re - he - pe
+
+
 def amplitude_face(stage, fine, direction, choices, s0, weight):
     """w times unit pseudo-Huber. Keep masked rows in the batch denominator."""
     fields = _labels(stage, fine, direction, choices, s0)
@@ -142,17 +180,6 @@ def amplitude_face(stage, fine, direction, choices, s0, weight):
     # exactly zero. For any nearby h' on this fixed normalization it equals
     # log((s0+s(h'))/(s0+s(h))), including its full nonradial differential.
     change = share * ((norm - norm.detach()) / base)
-    if fine.requires_grad and torch.is_grad_enabled():
-        # If both h and s are tiny, backpropagating via h/size could lose
-        # share * z to underflow before division by size. Scale at input.
-        tiny = (share < 2.**-450) & (direction.size < 2.**-450)
-        rows, = torch.nonzero(tiny[:, 0], as_tuple=True)
-        if rows.numel():
-            delta = (fine[rows] - fine[rows].detach()) * (share[rows] / direction.size[rows])
-            lift = 1. if direction.lift is None else direction.lift[rows]
-            image = _apply(stage.physics.operator, delta * lift) / (direction.force_peak[rows] * lift)
-            slope = (direction.force_unit[rows].detach() * image).sum(1, keepdim=True)
-            change = change.index_copy(0, rows, slope / base[rows])
     z = fields["z"] + torch.log1p(change)
     square = torch.where(fields["mask"], z, 0.).square()
     loss = weight * (square / (torch.sqrt(1. + square) + 1.))
@@ -160,4 +187,21 @@ def amplitude_face(stage, fine, direction, choices, s0, weight):
     if not bool(valid.all()):
         raise FloatingPointError("Unrepresentable R3.2 amplitude weight or loss")
     fields["z"] = z
-    return loss[:, 0], {key: value[:, 0] for key, value in fields.items()}
+    fields = {key: value[:, 0] for key, value in fields.items()}
+    if fine.requires_grad and torch.is_grad_enabled():
+        rows = extreme_rows(direction, fields)
+        if rows.numel():
+            # Keep the original value and replay its first differential.
+            # Scale at the input, so backward applies A.T before any small
+            # scalar. Eight power-of-two pieces cover the combined exponent
+            # of six FP64 factors without materializing a zero or infinite ratio.
+            unit, mantissa, shift = extreme_scale(direction, fields, rows, s0)
+            part = torch.div(shift, 8, rounding_mode="trunc")
+            power = torch.ldexp(torch.ones_like(mantissa), part)
+            delta = (fine[rows] - fine[rows].detach()) * torch.ldexp(mantissa, shift - 7 * part)
+            for _ in range(7):
+                delta = delta * power
+            image = _apply(stage.physics.operator, delta)
+            increment = (unit * image).sum(1, keepdim=True)
+            loss = loss.index_copy(0, rows, loss[rows].detach() + increment)
+    return loss[:, 0], fields

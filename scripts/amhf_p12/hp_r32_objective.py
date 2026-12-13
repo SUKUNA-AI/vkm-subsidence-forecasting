@@ -22,7 +22,9 @@ import numpy as np
 import torch
 
 from scripts.amhf_p12.hp_r3_objective import _apply, _normalization, _rows
-from scripts.amhf_p12.hp_r32_amplitude import amplitude_config, amplitude_face, check_choices
+from scripts.amhf_p12.hp_r32_amplitude import (
+    amplitude_config, amplitude_face, check_choices, extreme_rows, extreme_scale,
+)
 
 
 def _dot(left, right):
@@ -281,8 +283,15 @@ def _amplitude_gradient(stage, fine, direction, choices, s0, weight):
     # Factor out the force peak as in the angular derivative. The remaining
     # scalar is (s/(s+s0)) / (||force|| * ||h||_inf).
     _, diag = amplitude_face(stage, fine, direction, choices, s0, weight)
-    rows, = torch.nonzero(diag["mask"] & (diag["z"] != 0.), as_tuple=True)
     gradient = torch.zeros_like(fine)
+    active = diag["mask"] & (diag["z"] != 0.)
+    extreme = extreme_rows(direction, diag)
+    if extreme.numel():
+        unit, mantissa, shift = extreme_scale(direction, diag, extreme, s0)
+        dual, exponent = torch.frexp(_adjoint(stage.physics.operator, unit))
+        gradient[extreme] = torch.ldexp(dual * mantissa, exponent + shift)
+        active[extreme] = False
+    rows, = torch.nonzero(active, as_tuple=True)
     if rows.numel():
         z = diag["z"][rows, None]
         slope = weight[rows] * (z / torch.sqrt(1. + z.square()))
