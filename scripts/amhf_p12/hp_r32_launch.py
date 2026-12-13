@@ -28,8 +28,8 @@ from scripts.amhf_p12.hp_r32_verify import R31_SPEC, R31_WEIGHTS, diagnostic_ses
 PREDECESSOR = "b6b71146d16266cda762d58dbd0ef2c0c12bbecc54091056103f3b5f83be6a4c"
 ARCHIVE = "2c8f1732b20b1ab1cb00d9ccc42ba584a8e9b26b4132cfcd489f4a7b0ada0508"
 WEIGHTS = "5362312db67e293e876ea7477e16514b10f27fa3f017d8984100cda6da1363ff"
-ACTION = "AUTHORIZE_ONE_FRESH_R32_WARM_PILOT"
-RUN = "amhf-r32-warm-512-once"
+ACTION = "AUTHORIZE_ONE_R32_AMPLITUDE_WARM_PILOT"
+RUN = "amhf-r32-amplitude-warm-512-once"
 _ACTIVE = None
 
 
@@ -210,7 +210,7 @@ def reissue(old, identity, pins):
                 predecessor_sha256=PREDECESSOR, predecessor_manifest_sha256=ARCHIVE,
                 predecessor_spec_sha256=R31_SPEC, runtime_evidence=pins,
                 run=dict(old["run"], screen_sha256=pins["screen/screen.jsonl"],
-                         preallocated_run_directory=RUN),
+                         preallocated_run_directory="amhf-r32-warm-512-once"),
                 clipping=dict(old["clipping"], gradient_sha256=pins["calibration/ACTIVE.json"]),
                 restrictions=[old["restrictions"][0], "Separate accepted release and owner decision required.",
                               *old["restrictions"][-2:]])
@@ -262,45 +262,13 @@ def evidence(root, head):
 
 
 def release(root, kit, request_sha):
-    from scripts.amhf_p12.hp_r3_fit import calibration_groups
-
+    from scripts.amhf_p12.hp_r32_amp_evidence import qualify
     request = _pinned(root / "WARM_REQUEST.json", request_sha)
-    old, order, warm, original = archive(kit)
-    head = c.git("rev-parse", "HEAD")
-    if c.git("status", "--porcelain") or head == old["source"]["public_head"]:
-        raise ValueError("Expected a clean, requalified release")
-    identity, rows, calibration, active, files = evidence(root, head)
-    from scripts.amhf_p12.hp_r32_evidence import probes, trace
-    def read(name):
-        return _pinned(root / name, files[name])
-
-    _equal(request, reissue(old, identity, files), "Changed warm request")
-    probes(read, WEIGHTS, order)
-    trace(root / "screen/screen.jsonl", order, read("screen/RESULT.json")["worst_closure"])
-    _equal(identity["optimizer"], old["optimizer"], "Changed AdamW")
-    for name in ("torch", "cuda", "objective"):
-        _equal(identity[name], old["source"][name], "Changed environment or objective")
-    _equal(identity["route"]["binaries"], old["source"]["native"], "Changed native library")
-    if identity["route"]["git_tree"] != c.git("rev-parse", "HEAD^{tree}"):
-        raise ValueError("Stale tree")
-    check_rows(rows, warm)
-    dry = _pinned(root / "warm/RESULT.json", files["warm/RESULT.json"])
-    from scripts.amhf_p12.hp_r32_gates import check_slice
-    gate = check_slice(rows, rows, original)
-    _equal(read("warm/GATE.json"), gate, "Unverified warm control")
-    _equal(dry["checks"], gate["checks"], "Inconsistent warm vetoes")
-    _equal(dry["standalone"], gate["standalone"], "Inconsistent standalone")
-    _equal(dry["scheduler"], old["scheduler"], "Changed fresh schedule")
-    _equal(dry["checks"]["original"], old["controls"]["initial_legacy_vetoes"], "Changed raw vetoes")
-    offsets, witnesses = calibration_groups([[(m["loader"], m["indices"]) for m in g] for g in order])
-    norms = [active[str(i)]["grad_norm"] for i in offsets]
-    clip = float(np.quantile(norms, .9, method="linear"))
-    if (clip != old["optimizer"]["clip_norm"] or clip != calibration["clip_q90"]
-            or calibration["witnesses"] != list(witnesses) or not all(0 < x < float("inf") for x in norms)
-            or sum(v["alpha_positive"] for v in active.values()) != old["clipping"]["active_rows"]
-            or sum(x > clip for x in norms) != old["clipping"]["would_clip"]):
-        raise ValueError("New calibration requires separate contract review")
-    return SimpleNamespace(request=request, identity=identity, order=order, rows=rows, original=original)
+    if request.get("schema") != "amhf.r32.warm-request/3":
+        raise PermissionError("Earlier warm requests cannot authorize amplitude training")
+    checked = qualify(root, kit)
+    _equal(request, checked.request, "Changed warm request")
+    return checked
 
 
 def _authorize(args):
@@ -317,7 +285,8 @@ def _worker(args, job, binding):
     _equal(json.loads((job / "CONSUMED.json").read_bytes()), binding, "Different launch supervisor")
     c.record(job / "WORKER.json", dict(pid=os.getpid(), **binding))
     checked = release(args.release, args.archive, args.request_sha256)
-    session = prepare(args.spec, checked.request, checked.order)
+    from scripts.amhf_p12 import hp_r32_amp_contract
+    session = hp_r32_amp_contract.prepare(args.spec, checked.request, checked.order)
     _equal(session.identity, checked.identity, "Live identity differs from zero-step proof")
     c.record(job / "IDENTITY.json", session.identity)
     _authorize(args)
