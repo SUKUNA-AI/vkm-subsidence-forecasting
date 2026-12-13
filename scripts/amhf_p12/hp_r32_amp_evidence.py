@@ -2,6 +2,7 @@
 import csv
 import math
 from pathlib import Path
+from statistics import median
 from types import SimpleNamespace
 
 import numpy as np
@@ -57,8 +58,8 @@ def _check_jobs(root, head, files):
             raise ValueError(f"Unqualified diagnostic driver {name}")
         files[name] = digest
     for job, mode in (("old42", "prior"), ("scale03", "scale"), ("cal64", "cal"),
-                      ("probe", "probe"), ("bounded64", "cal"), ("check42", "probe"), ("warm", "dry")):
-        supervisor = "verify_final.py" if job in {"bounded64", "check42", "warm"} else "verify.py"
+                      ("probe", "probe"), ("bounded64", "cal"), ("check42", "probe"), ("zero", "dry")):
+        supervisor = "verify_final.py" if job in {"bounded64", "check42", "zero"} else "verify.py"
         driver = ("final_" if job in {"bounded64", "check42"} else "") + mode + ".py"
         folder = root / job
         for key in ("PROGRAM.json", "RECEIPT.json", "run.log"):
@@ -233,6 +234,26 @@ def _links(files, folder, trial, calibration, replay):
                   "Incorrect AdamW tables")
 
 
+def _initial_rates(prior_rates, estimates, offsets):
+    """Keep the schedule, recompute all first-step projections on the released objective."""
+    roles = [item["role"] for item in prior_rates]
+    if (len(roles) != 6 or len(set(roles)) != 6 or len(estimates) != 64
+            or set(estimates) != set(map(str, offsets))):
+        raise ValueError("Incomplete AdamW projection")
+    values = {role: [] for role in roles}
+    for group in estimates.values():
+        for phase, key in (("initial", "first_lr"), ("peak", "peak_lr")):
+            if [r["role"] for r in group[phase]] != roles:
+                raise ValueError("Unexpected AdamW role order")
+            for rate, row in zip(prior_rates, group[phase], strict=True):
+                value = row["relative_step"]
+                if (type(value) is not float or not 0 <= value < math.inf or row["lr"] != rate[key]):
+                    raise ValueError("Invalid projected AdamW rate or step")
+                if phase == "initial":
+                    values[row["role"]].append(value)
+    return [dict(rate, predicted_first_relative_median=median(values[rate["role"]])) for rate in prior_rates]
+
+
 def qualify(root, kit):
     """Derive the only admissible request. This function grants no permission."""
     head = _live_tree()
@@ -260,7 +281,7 @@ def qualify(root, kit):
     cal = _calibration(read, order, (s0, weight))
     _links(files, "bounded64", "check42", cal, read("check42/RESULT.json"))
     optimizer = dict(old["optimizer"], clip_norm=cal["clip_q90"])
-    ident = read("warm/IDENTITY.json")
+    ident = read("zero/IDENTITY.json")
     expected = read("reference/warm/IDENTITY.json")
     for key in ("graph", "lower_level", "binaries"):
         launch._equal(ident["route"][key], expected["route"][key], "Changed mechanics or library")
@@ -288,18 +309,18 @@ def qualify(root, kit):
             pair = dict(amplitude, lambda_amp=initial)
         launch._equal(diag, dict(ident, amplitude=pair, optimizer=config, head=FIT_HEAD,
                                  route=read("cal64/IDENTITY.json")["route"]), "Unbound FIT identity")
-    rows = read("warm/ROWS.json")
+    rows = read("zero/ROWS.json")
     launch.check_rows(rows, warm)
     launch._equal(rows, read("reference/warm/ROWS.json"), "Changed historical control")
-    dry = read("warm/RESULT.json")
+    dry = read("zero/RESULT.json")
     gate = gates.check_slice(rows, rows, historical)
-    launch._equal(read("warm/GATE.json"), gate, "Unverified warm control")
+    launch._equal(read("zero/GATE.json"), gate, "Unverified warm control")
     launch._equal(dry["checks"], gate["checks"], "Inconsistent warm vetoes")
     launch._equal(dry["standalone"], gate["standalone"], "Inconsistent standalone")
     launch._equal(dry["scheduler"], prior["scheduler"], "Changed fresh schedule")
     launch._equal(dry["checks"]["original"], prior["controls"]["initial_legacy_vetoes"], "Changed vetoes")
     if (dry["status"] != "VERIFIED_ZERO_UPDATES" or dry["authorization"] is not False
-            or dry["check_zero_repeat"] is not True or dry["rows_sha256"] != files["warm/ROWS.json"]
+            or dry["check_zero_repeat"] is not True or dry["rows_sha256"] != files["zero/ROWS.json"]
             or dry["same_warm"] != 120 or dry["rows"] != 120 or dry["source_sha256"] != launch.R31_WEIGHTS):
         raise ValueError("Invalid warm preflight")
     source = dict(prior["source"], public_head=head, source_tree=ident["route"]["git_tree"],
@@ -309,9 +330,10 @@ def qualify(root, kit):
                     limit=cal["clip_q90"], active_rows=cal["active_rows"], would_clip=cal["would_clip"])
     run = {k: v for k, v in prior["run"].items() if k != "evidence_sha256"}
     run.update(preallocated_run_directory=launch.RUN, screen_sha256=files["reference/screen/screen.jsonl"])
-    controls = dict(prior["controls"], warm_baseline_sha256=files["warm/ROWS.json"],
-                    rank_reference_sha256=files["warm/ROWS.json"])
-    request = dict(prior, schema=SCHEMA, amplitude=amplitude, optimizer=optimizer, source=source,
+    controls = dict(prior["controls"], warm_baseline_sha256=files["zero/ROWS.json"],
+                    rank_reference_sha256=files["zero/ROWS.json"])
+    rates = _initial_rates(prior["actual_initial_rates"], read("bounded64/ADAMW.json"), cal["offsets"])
+    request = dict(prior, actual_initial_rates=rates, schema=SCHEMA, amplitude=amplitude, optimizer=optimizer, source=source,
                    predecessor_sha256=PRIOR_REQUEST, predecessor_manifest_sha256=PRIOR_MANIFEST,
                    archive_sha256=launch.ARCHIVE, runtime_evidence=files, clipping=clipping,
                    controls=controls, run=run, required_owner_action=launch.ACTION,

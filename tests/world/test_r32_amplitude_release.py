@@ -97,3 +97,24 @@ def test_old_and_new_weights_have_a_single_scale_source(folder, trial):
         _links(files, folder, trial, cal, dict(probe, tables={}))
     with pytest.raises(ValueError):
         _links(files, folder, trial, dict(cal, evidence={}), probe)
+
+
+def test_recompute_first_step_medians_for_every_role():
+    from scripts.amhf_p12.hp_r32_amp_evidence import _initial_rates
+    rates = [dict(role=str(i), first_lr=1.e-5, peak_lr=2.e-4,
+                  predicted_first_relative_median=-1.) for i in range(6)]
+    sample = {str(j): {phase: [dict(role=r["role"], lr=r[key], relative_step=float(i+j))
+                               for i, r in enumerate(rates)]
+                       for phase, key in (("initial", "first_lr"), ("peak", "peak_lr"))} for j in range(64)}
+    actual = _initial_rates(rates, sample, range(64))
+    assert [r["predicted_first_relative_median"] for r in actual] == [31.5+i for i in range(6)]
+    assert rates[0]["predicted_first_relative_median"] == -1.
+    with pytest.raises(ValueError):
+        _initial_rates(rates, sample, range(63))
+    sample["42"]["peak"][1]["lr"] = 0.
+    with pytest.raises(ValueError):
+        _initial_rates(rates, sample, range(64))
+    sample["42"]["peak"][1]["lr"] = 2.e-4
+    sample["42"]["initial"][0]["relative_step"] = float("nan")
+    with pytest.raises(ValueError):
+        _initial_rates(rates, sample, range(64))
