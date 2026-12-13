@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from scripts.amhf_p12.hp_r3_action import relative_norm
+from scripts.amhf_p12.hp_r32_gates import validate_amplitude
 from scripts.amhf_p12.hp_storage import STRICT_LIMIT
 from scripts.amhf_p12.sparse_train import NativeBatchPipeline
 
@@ -53,6 +54,7 @@ class PreparedStage:
     r32: bool = False
     objective_terms: tuple | None = None
     decisions: tuple = ()
+    amplitude: tuple[float, float] | None = None
 
     def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
@@ -109,7 +111,8 @@ class PreparedStage:
             if self.r32:
                 from scripts.amhf_p12.hp_r32_objective import r32_bundle
                 decisions = []
-                result, terms = r32_bundle(self, fine, decisions=decisions)
+                options = {} if self.amplitude is None else {"amplitude": self.amplitude}
+                result, terms = r32_bundle(self, fine, decisions=decisions, **options)
                 self.decisions = tuple(decisions)
                 self.objective_terms = terms
             else:
@@ -125,6 +128,11 @@ class PreparedStage:
 def prepare_stage(batch, model, indices, device_rows=None):
     if not getattr(batch, "r3_enabled", False) or getattr(batch, "r3_verifier", None) is None:
         raise ValueError("An unbound R3 workset is not an implicit R2 fallback")
+    amplitude = getattr(batch, "r32_amplitude", None)
+    if amplitude is not None:
+        validate_amplitude(amplitude)
+        if not (getattr(batch, "r31_enabled", False) and getattr(batch, "r32_enabled", False)):
+            raise PermissionError("Amplitude requires a bound R3.2 stage")
     if getattr(batch, "r31_enabled", False):
         from scripts.amhf_p12.hp_r31_anchor import classical_seed
         carrier, _, target, load, start, residual, physics, frames = batch.prepare(
@@ -135,7 +143,7 @@ def prepare_stage(batch, model, indices, device_rows=None):
         packed = carrier.pack_device(frames, seed.remaining)
         return PreparedStage(carrier, packed, target, load, start, residual, physics, balance,
                              anchor, batch.family.matrix, batch.r3_verifier, seed,
-                             r32=getattr(batch, "r32_enabled", False))
+                             r32=getattr(batch, "r32_enabled", False), amplitude=amplitude)
     prepared = batch.prepare(model, indices, epoch=0, device_rows=device_rows)
     carrier, _, _, _, _, residual, _ = prepared
     balance = carrier._r3_balance

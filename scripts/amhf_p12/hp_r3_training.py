@@ -92,12 +92,15 @@ def _directional(session, spec):
     directional = spec.get("schema") == r32.SCHEMA
     if directional != (session.identity.get("schema") == r32.SCHEMA):
         raise PermissionError("Mismatched R3.2 session and specification")
+    if spec.get("objective") == r32.AMPLITUDE_OBJECTIVE and "amplitude" not in session.identity:
+        raise PermissionError("Amplitude objective requires an explicit R3.2 amplitude identity")
     return directional
 
 
 class _Run:
     def __init__(self, session, args, spec, baseline, clip_norm, *, original_baseline=None):
         self.r32 = _directional(session, spec)
+        self.amplitude = r32.session_amplitude(session)
         self.original = original_baseline
         self.interrupted = None
         self.deadline = None
@@ -156,6 +159,8 @@ class _Run:
                     entry = json.loads(line)
                     if name == "monitor.jsonl":
                         r32.validate_rows(entry["rows"])
+                    elif name == "updates.jsonl":
+                        r32.check_update(entry["stats"], self.config["clip_norm"], amplitude=self.amplitude)
                     if hp_coverage._digest(entry) != digest:
                         raise ValueError(f"R3.2 journal changed: {name}")
         if (len(self.journals.get("updates.jsonl", ())) != self.step
@@ -468,13 +473,15 @@ def train(session, args, spec, *, baseline, clip_norm, prefix=None, permit=None)
             if target <= run.step:
                 continue
             offsets = range(run.step, target)
+            if directional and r32.session_amplitude(session) != run.amplitude:
+                raise PermissionError("R3.2 amplitude changed between pilot slices")
             with closing(groups(session, offsets, clip_norm=clip_norm, projection=run.projection,
                                 **options)) as iterator:
                 for expected, (offset, stats) in zip(offsets, iterator, strict=True):
                     if type(offset) is not int or offset != expected:
                         raise ValueError("Out-of-order R3 update")
                     if directional:
-                        r32.check_update(stats, clip_norm)
+                        r32.check_update(stats, clip_norm, amplitude=run.amplitude)
                     elif (type(stats["clipped"]) is not bool or any(
                             not isfinite(stats[k]) or stats[k] < 0
                             for k in ("loss", "raw_q2", "guard_q2", "grad_norm", "elapsed_s"))):

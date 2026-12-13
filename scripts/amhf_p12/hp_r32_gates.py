@@ -5,6 +5,7 @@ from math import fsum, isclose, isfinite
 from scripts.amhf_p12 import hp_coverage, hp_r3_runtime as runtime
 
 SCHEMA = "amhf.r32.solver/1"
+AMPLITUDE_OBJECTIVE = "r32_energy_orientation_certified_amplitude_v2"
 CHECKS = (64, 128, 256, 512)
 STRICT = (256, 512)
 _REFUSALS = frozenset({"INACTIVE_RAY", "NONPOSITIVE_RESIDUAL_SLOPE", "FREE_ENERGY_REJECTED",
@@ -133,16 +134,60 @@ def check_plan(projection, warm):
         raise ValueError("Wrong R3.2 operator support or TRAIN monitor overlap")
 
 
-def check_update(stats, clip_norm):
+def validate_amplitude(pair):
+    if (type(pair) is not tuple or len(pair) != 2
+            or any(type(x) is not float or not isfinite(x) or x <= 0 for x in pair)):
+        raise ValueError("Expected finite positive R3.2 amplitude (s0, lambda_amp)")
+    return pair
+
+
+def session_amplitude(session):
+    """Bind the optional objective to every loader, including unsampled groups."""
+    identity = getattr(session, "identity", {})
+    batches = getattr(session, "batches", ())
+    expected = None
+    if identity.get("objective") == AMPLITUDE_OBJECTIVE and "amplitude" not in identity:
+        raise PermissionError("Missing R3.2 amplitude identity")
+    if "amplitude" in identity:
+        cfg = identity["amplitude"]
+        if (identity.get("schema") != SCHEMA or type(cfg) is not dict
+                or set(cfg) != {"s0", "lambda_amp"} or not batches):
+            raise PermissionError("Invalid R3.2 amplitude identity or missing loaders")
+        expected = validate_amplitude((cfg["s0"], cfg["lambda_amp"]))
+    for batch in batches:
+        pair = getattr(batch, "r32_amplitude", None)
+        if pair is not None:
+            validate_amplitude(pair)
+        if pair != expected or (pair is not None and not getattr(batch, "r32_enabled", False)):
+            raise PermissionError("R3.2 batch and amplitude identity disagree")
+    return expected
+
+
+_AUTO = object()
+
+
+def check_update(stats, clip_norm, *, amplitude=_AUTO):
     for key in ("loss", "raw_q2", "guard_q2", "grad_norm", "elapsed_s",
                 "orientation", "certified", "alpha_mean"):
         if not _nonnegative(stats.get(key)):
             raise FloatingPointError(f"Missing or invalid R3.2 metric {key}")
+    expected = .5 * (stats["orientation"] + stats["certified"])
+    pair = None
+    if any(key in stats for key in ("amp", "lambda_amp", "s0")):
+        pair = validate_amplitude((stats.get("s0"), stats.get("lambda_amp")))
+        if not _nonnegative(stats.get("amp")):
+            raise FloatingPointError("Missing or invalid R3.2 amplitude loss")
+        expected += pair[1] * stats["amp"]
+    if amplitude is not _AUTO:
+        if amplitude is not None:
+            validate_amplitude(amplitude)
+        if pair != amplitude:
+            raise ValueError("R3.2 update and amplitude identity disagree")
     active = stats.get("alpha_positive")
     if (type(active) is not int or not 0 <= active <= 8
             or (stats["alpha_mean"] > 0) != (active > 0)
             or stats.get("clipped") is not (stats["grad_norm"] > clip_norm)
-            or not isclose(stats["loss"], .5 * (stats["orientation"] + stats["certified"]), rel_tol=1e-12)):
+            or not isclose(stats["loss"], expected, rel_tol=1e-12)):
         raise FloatingPointError("Inconsistent R3.2 update metrics")
 
     batches = stats.get("ray_microbatches")
