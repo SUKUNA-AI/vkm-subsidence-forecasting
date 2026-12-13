@@ -35,6 +35,22 @@ def _unit(bounded):
     return bounded / torch.where(norm > 0., norm, 1.), norm
 
 
+def _rescale(value, numerator, denominator, *, ordinary=False):
+    """Multiply by a detached ratio, even when only the product fits FP64."""
+    ratio = numerator / denominator
+    if ordinary:
+        return value * ratio
+    regular = torch.isfinite(ratio) & (ratio >= torch.finfo(ratio.dtype).tiny)
+    # Split the exponent so that zero increments stay zero and gradients
+    # through the ordinary rows never encounter an infinite multiplier.
+    n, ne = torch.frexp(numerator)
+    d, de = torch.frexp(denominator)
+    shift = (ne - de) // 2
+    first = torch.where(regular, 1., torch.ldexp(n / d, shift))
+    second = torch.where(regular, ratio, torch.ldexp(torch.ones_like(d), ne - de - shift))
+    return (value * first) * second
+
+
 @dataclass(frozen=True)
 class _Stage:
     operator: object
@@ -73,6 +89,36 @@ class _Direction:
     force_unit: torch.Tensor
     motion_norm: torch.Tensor
     force_norm: torch.Tensor
+    lift: torch.Tensor | None
+
+    def adjoint(self, operator, dual, rows):
+        peak = self.force_peak[rows]
+        if self.lift is None:
+            return _adjoint(operator, dual) / peak
+        lift = self.lift[rows]
+        return _adjoint(operator, dual * lift) / (peak * lift)
+
+    def native_increment(self, data, fine, rows, alpha, ray=None):
+        """First differential of alpha*h when the physical unit ratio overflows.
+
+        Insert alpha at the input, so the reverse pass never propagates
+        ||r||_inf / ||A motion||_inf as a standalone multiplier.
+        """
+        h = fine[rows]
+        delta = (h - h.detach()) * alpha
+        lift = self.lift[rows]
+        image = _apply(data.operator, delta * lift) / (self.force_peak[rows] * lift)
+        motion, force = self.motion[rows].detach(), self.force[rows].detach()
+        if ray is None:
+            relative = -_dot(force, image) / _dot(force, force)
+        else:
+            # Differentiate numerator and denominator on the chosen face.
+            test = torch.where(ray.residual_fit, force, motion)
+            change = torch.where(ray.residual_fit, image, delta)
+            dn = _dot(data.remaining[rows], change)
+            dd = _dot(test, image) + _dot(force, change)
+            relative = (ray.fraction * dn - ray.fit.detach() * dd) / ray.denominator.detach() / ray.selected
+        return delta + motion * relative
 
 
 def _direction(data, fine):
@@ -85,9 +131,25 @@ def _direction(data, fine):
     force = image / force_peak
     motion_unit, motion_norm = _unit(motion)
     force_unit, force_norm = _unit(force)
-    if not bool((torch.isfinite(force_norm) & ((force_norm > 0.) | (motion_norm == 0.))).all()):
-        raise FloatingPointError("Unresolved R3.2 image of a nonzero direction")
-    return _Direction(size, motion, force_peak, force, motion_unit, force_unit, motion_norm, force_norm)
+    valid = torch.isfinite(force_norm) & ((force_norm > 0.) | (motion_norm == 0.))
+    # Check both conversion factors at the existing validation barrier.
+    # Backprop divides by force_peak before applying A.T, while the
+    # independent adjoint multiplies first. Leave headroom for both.
+    ratio = force_peak / data.peak
+    tiny = torch.finfo(ratio.dtype).tiny
+    ordinary = (ratio >= tiny) & (ratio <= 1. / tiny) & (force_peak >= 2.**-900) & (force_peak <= 2.**900)
+    lift = None
+    if not bool((valid & ordinary).all()):
+        if not bool(valid.all()):
+            raise FloatingPointError("Unresolved R3.2 image of a nonzero direction")
+        lift = torch.ones_like(force_peak)
+        lift[force_peak < 2.**-900] = 2.**512
+        lift[force_peak > 2.**900] = 2.**-512
+        force = _apply(data.operator, motion * lift) / (force_peak * lift)
+        force_unit, force_norm = _unit(force)
+        if not bool((torch.isfinite(force_norm) & ((force_norm > 0.) | (motion_norm == 0.))).all()):
+            raise FloatingPointError("Unresolved scaled R3.2 image")
+    return _Direction(size, motion, force_peak, force, motion_unit, force_unit, motion_norm, force_norm, lift)
 
 
 def standalone_action(stage, fine):
@@ -100,9 +162,13 @@ def standalone_action(stage, fine):
     active, = torch.nonzero(((direction.force_norm > 0.) & (data.remaining_norm > 0.))[:, 0], as_tuple=True)
     result = fine * 0.
     if active.numel():
-        size = data.peak[active] / direction.force_peak[active]
         length = data.remaining_norm[active] / direction.force_norm[active]
-        result = result.index_copy(0, active, (direction.motion[active] * length) * size)
+        action = _rescale(direction.motion[active] * length, data.peak[active], direction.force_peak[active],
+                          ordinary=direction.lift is None)
+        if direction.lift is not None and action.requires_grad:
+            alpha = action.detach().abs().amax(1, keepdim=True) / direction.size[active]
+            action = action.detach() + direction.native_increment(data, fine, active, alpha)
+        result = result.index_copy(0, active, action)
     if not bool(torch.isfinite(result).all()):
         raise FloatingPointError("Unrepresentable R3.2 standalone action")
     return result
@@ -110,11 +176,17 @@ def standalone_action(stage, fine):
 
 @torch.no_grad()
 def _select(stage, fine):
-    from vkm_world.representations.world0.r32_ray import select_ray
+    from vkm_world.representations.world0.r32_ray import is_fatal_ray_reason, select_ray
 
     args = (stage.load, stage.start, stage.residual, stage.seed.displacement, stage.seed.remaining, fine)
     host_rows = torch.stack(args).detach().cpu().numpy()
-    return [select_ray(stage.matrix, *row) for row in host_rows.transpose(1, 0, 2)]
+    choices = []
+    for i, row in enumerate(host_rows.transpose(1, 0, 2)):
+        choice = select_ray(stage.matrix, *row)
+        if is_fatal_ray_reason(getattr(choice, "reason", "")):
+            raise ArithmeticError(f"Fatal R3.2 ray at row {i}: {choice.reason}")
+        choices.append(choice)
+    return choices
 
 
 @dataclass(frozen=True)
@@ -125,6 +197,7 @@ class _Ray:
     denominator: torch.Tensor
     fit: torch.Tensor
     selected: torch.Tensor
+    alpha: torch.Tensor
 
 
 def _ray(data, direction, choices):
@@ -134,7 +207,12 @@ def _ray(data, direction, choices):
     selected = [choices[i] for i in indices]
     rows = torch.tensor(indices, device=direction.motion.device, dtype=torch.long)
     # A1 can back off from min(alpha_r, w/k) after a free-energy veto.
-    residual_fit = [choice.alpha == choice.fraction * choice.alpha_r for choice in selected]
+    # Compare before backoff. Distinct subnormal caps may round to the same
+    # fraction. A tie belongs to alpha_r, the first operand of min().
+    residual_fit = [
+        choice.alpha_r <= choice.alpha_energy if getattr(choice, "alpha_energy", None) is not None
+        else choice.alpha == choice.fraction * choice.alpha_r for choice in selected
+    ]
     free = torch.tensor(residual_fit, device=rows.device)[:, None]
     fraction = direction.motion.new_tensor([choice.fraction for choice in selected])[:, None]
     alpha = direction.motion.new_tensor([choice.alpha for choice in selected])[:, None]
@@ -142,8 +220,9 @@ def _ray(data, direction, choices):
     numerator = torch.where(free, _dot(rc, force), _dot(rc, motion))
     denominator = torch.where(free, _dot(force, force), _dot(motion, force))
     fit = fraction * (numerator / denominator)
-    coefficient = (alpha * direction.size[rows]) * (direction.force_peak[rows] / data.peak[rows])
-    return _Ray(rows, free, fraction, denominator, fit, coefficient)
+    coefficient = _rescale(alpha * direction.size[rows], direction.force_peak[rows], data.peak[rows],
+                           ordinary=direction.lift is None)
+    return _Ray(rows, free, fraction, denominator, fit, coefficient, alpha)
 
 
 @torch.no_grad()
@@ -159,7 +238,7 @@ def _cold_start(data, direction):
     peak = _peak(torch.maximum(image.abs(), adjoint.abs()))
     _, norm = _unit(image / peak)
     slope = (adjoint / peak) + norm * unit
-    slope = ((-.5 * (data.remaining_norm[cold] / data.norm2[cold])) * slope) * (peak / data.peak[cold])
+    slope = _rescale((-.5 * (data.remaining_norm[cold] / data.norm2[cold])) * slope, peak, data.peak[cold])
     return cold, slope
 
 
@@ -174,8 +253,10 @@ def _check_finite(*rows):
         raise FloatingPointError("Nonfinite R3.2 motion, objective or derivative")
 
 
-def r32_bundle(stage, fine):
-    """Return (result, terms) from a single detached ray selection per row."""
+def r32_bundle(stage, fine, *, decisions=None):
+    """Return (result, terms), optionally appending the actual row selections."""
+    if decisions is not None and not isinstance(decisions, list):
+        raise TypeError("decisions must be a list or None")
     data = _inputs(stage, fine)
     direction = _direction(data, fine)
     choices = _select(stage, fine)
@@ -196,16 +277,21 @@ def r32_bundle(stage, fine):
         row = ray.rows
         scale = ray.selected + (ray.fit - ray.fit.detach())
         force = scale * direction.force[row]
-        motion = scale * direction.motion[row]
         # Snap the forward values to the A1 decision. The replay holds
         # discrete branch decisions and rounding fixed for differentiation.
         error = error.index_add(0, row, force - force.detach())
-        increment = (motion - motion.detach()) * (data.peak[row] / direction.force_peak[row])
+        if direction.lift is None:
+            motion = scale * direction.motion[row]
+            increment = (motion - motion.detach()) * (data.peak[row] / direction.force_peak[row])
+        else:
+            increment = direction.native_increment(data, fine, row, ray.alpha, ray)
         guard = guard.index_add(0, row, increment)
     residual = _dot(error, error) / data.norm2 + fine[:, :1] * 0.
     guard = guard + fine * 0.
     scales = fine.new_tensor([(choice.alpha, 1.) for choice in choices])
     _check_finite(orientation, residual, raw, guard, scales)
+    if decisions is not None:
+        decisions.extend(choices)
     terms = orientation[:, 0], residual[:, 0]
     return (.5 * (terms[0] + terms[1]), raw, guard, scales), terms
 
@@ -236,7 +322,7 @@ def r32_derivative(stage, fine):
         hu, fu = direction.motion_unit[regular], direction.force_unit[regular]
         work_tangent = (unit - _dot(unit, hu) * hu) / direction.motion_norm[regular]
         force_tangent = (unit - _dot(unit, fu) * fu) / direction.force_norm[regular]
-        force_tangent = _adjoint(data.operator, force_tangent) / direction.force_peak[regular]
+        force_tangent = direction.adjoint(data.operator, force_tangent, regular)
         gradient = (-.5 * data.weight[regular] * (work_tangent + force_tangent)) / direction.size[regular]
         orient_gradient.index_copy_(0, regular, gradient)
 
@@ -251,9 +337,8 @@ def r32_derivative(stage, fine):
         force = direction.force[row]
         free_dual = ray.fraction * rc - 2 * ray.fit * force
         ray_dual = torch.where(ray.residual_fit, free_dual, direction.motion[row])
-        direct, ray_adjoint = _adjoint(data.operator, torch.cat((dual, ray_dual))).chunk(2)
-        direct = direct / direction.force_peak[row]
-        ray_adjoint = ray_adjoint / direction.force_peak[row]
+        direct, ray_adjoint = direction.adjoint(
+            data.operator, torch.cat((dual, ray_dual)), row.repeat(2)).chunk(2)
         # d(h.T A h)/dh = (A + A.T) h on the energy face.
         energy_slope = ray.fraction * rc - ray.fit * (force + ray_adjoint)
         fit_gradient = torch.where(ray.residual_fit, ray_adjoint, energy_slope) / ray.denominator
