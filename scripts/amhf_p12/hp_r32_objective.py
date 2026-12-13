@@ -5,6 +5,15 @@ For nonzero h, the direction loss is the mean of 1-cos(rc, Ah) and
 normalized by the force and displacement norms. The guarded loss is q² in
 the original Euclidean norm, evaluated after adding the actual rounded step.
 The represented operator can differ from its transpose at FP64 precision.
+
+With amplitude=(s0, lambda_amp), the third component is
+w * z²/(sqrt(1+z²)+1), w=||rc||²/||r||². For s=||Ah||/||rc||,
+z=log1p(s/s0)-log1p(t/s0), t=stop_gradient(alpha*s). On a fixed
+teaching face with y=Ah nonzero, its fine gradient is
+w * z/sqrt(1+z²) * A.T (y/||y||) / (||y|| + s0 ||rc||).
+Its inner product with h is w * z/sqrt(1+z²) * s/(s+s0).
+The selected target is held fixed only here. The certified component
+still differentiates the selected coefficient and its backoff.
 """
 
 from dataclasses import dataclass
@@ -13,6 +22,7 @@ import numpy as np
 import torch
 
 from scripts.amhf_p12.hp_r3_objective import _apply, _normalization, _rows
+from scripts.amhf_p12.hp_r32_amplitude import amplitude_config, amplitude_face, check_choices
 
 
 def _dot(left, right):
@@ -253,10 +263,41 @@ def _check_finite(*rows):
         raise FloatingPointError("Nonfinite R3.2 motion, objective or derivative")
 
 
-def r32_bundle(stage, fine, *, decisions=None):
+def amplitude_terms(stage, fine, choices, s0):
+    """Rows include ||rc||²/||r||², without lambda_amp. Reuse supplied decisions."""
+    data = _inputs(stage, fine)
+    return amplitude_face(stage, fine, _direction(data, fine), choices, s0, data.weight)
+
+
+@torch.no_grad()
+def amplitude_derivative(stage, fine, choices, s0):
+    """Explicit gradient including w, excluding lambda_amp. Hold the target fixed."""
+    data = _inputs(stage, fine)
+    return _amplitude_gradient(stage, fine, _direction(data, fine), choices, s0, data.weight)
+
+
+def _amplitude_gradient(stage, fine, direction, choices, s0, weight):
+    # y = Ah, s = ||y||/||rc||. For fixed t, dz/dh = A.T y_hat / (||y|| + s0 ||rc||).
+    # Factor out the force peak as in the angular derivative. The remaining
+    # scalar is (s/(s+s0)) / (||force|| * ||h||_inf).
+    _, diag = amplitude_face(stage, fine, direction, choices, s0, weight)
+    rows, = torch.nonzero(diag["mask"] & (diag["z"] != 0.), as_tuple=True)
+    gradient = torch.zeros_like(fine)
+    if rows.numel():
+        z = diag["z"][rows, None]
+        slope = weight[rows] * (z / torch.sqrt(1. + z.square()))
+        dual = direction.adjoint(stage.physics.operator, direction.force_unit[rows], rows)
+        factor = diag["share"][rows, None] / direction.force_norm[rows]
+        gradient[rows] = _rescale(dual * slope, factor, direction.size[rows])
+    _check_finite(gradient)
+    return gradient
+
+
+def r32_bundle(stage, fine, *, decisions=None, amplitude=None):
     """Return (result, terms), optionally appending the actual row selections."""
     if decisions is not None and not isinstance(decisions, list):
         raise TypeError("decisions must be a list or None")
+    amplitude_config(amplitude)
     data = _inputs(stage, fine)
     direction = _direction(data, fine)
     choices = _select(stage, fine)
@@ -290,10 +331,17 @@ def r32_bundle(stage, fine, *, decisions=None):
     guard = guard + fine * 0.
     scales = fine.new_tensor([(choice.alpha, 1.) for choice in choices])
     _check_finite(orientation, residual, raw, guard, scales)
+    terms = orientation[:, 0], residual[:, 0]
+    total = .5 * (terms[0] + terms[1])
+    if amplitude is not None:
+        s0, weight = amplitude
+        amp, _ = amplitude_face(stage, fine, direction, choices, s0, data.weight)
+        terms += (amp,)
+        total = total + weight * amp
+        _check_finite(total)
     if decisions is not None:
         decisions.extend(choices)
-    terms = orientation[:, 0], residual[:, 0]
-    return (.5 * (terms[0] + terms[1]), raw, guard, scales), terms
+    return (total, raw, guard, scales), terms
 
 
 def r32_objective(stage, fine):
@@ -309,11 +357,14 @@ def component_values(stage, fine):
 
 
 @torch.no_grad()
-def r32_derivative(stage, fine):
-    """Return explicit fine gradients, holding discrete ray and rounding faces fixed."""
+def r32_derivative(stage, fine, *, decisions=None, amplitude=None):
+    """Unweighted fine gradients. Pass the bundle's choices to avoid reselecting."""
+    amplitude_config(amplitude)
     data = _inputs(stage, fine)
     direction = _direction(data, fine)
-    choices = _select(stage, fine)
+    choices = _select(stage, fine) if decisions is None else decisions
+    if decisions is not None:
+        check_choices(choices, len(fine))
     cold, slope = _cold_start(data, direction)
     orient_gradient = torch.zeros_like(fine).index_copy_(0, cold, slope)
     regular, = torch.nonzero(((direction.motion_norm > 0.) & (data.remaining_norm > 0.))[:, 0], as_tuple=True)
@@ -345,4 +396,7 @@ def r32_derivative(stage, fine):
         gradient = (ray.selected * direct + _dot(dual, direction.force[row]) * fit_gradient) / direction.size[row]
         guard_gradient.index_copy_(0, row, gradient)
     _check_finite(orient_gradient, guard_gradient)
-    return orient_gradient, guard_gradient
+    terms = orient_gradient, guard_gradient
+    if amplitude is not None:
+        terms += (_amplitude_gradient(stage, fine, direction, choices, amplitude[0], data.weight),)
+    return terms
