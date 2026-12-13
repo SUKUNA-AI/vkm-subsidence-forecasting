@@ -59,3 +59,22 @@ def test_amplitude_binding_reaches_every_batch():
     session.optimizer.state[1] = {"step": 512}
     with pytest.raises(PermissionError):
         contract.configure(session, 1.25)
+
+
+def test_fit64_envelope_cannot_be_bypassed_by_the_four_witnesses():
+    from scripts.amhf_p12.hp_r32_amp_evidence import bound_weight
+    rows = {str(i): {"components": dict(base_norm=5., amp_norm=1.)} for i in range(64)}
+    rows["1"]["components"]["amp_norm"] = 0.
+    rows["21"]["components"]["amp_norm"] = 100.
+    assert bound_weight(1.25, rows) == .025
+    assert bound_weight(.01, rows) == .01
+    with pytest.raises(ValueError):
+        bound_weight(1., {})
+    with pytest.raises(ValueError):
+        bound_weight(float("nan"), rows)
+    rows["21"]["components"]["base_norm"] = 0.
+    with pytest.raises(ArithmeticError):
+        bound_weight(1.25, rows)
+    rows["21"]["components"]["amp_norm"] = float("nan")
+    with pytest.raises(ValueError):
+        bound_weight(1.25, rows)

@@ -15,13 +15,16 @@ from scripts.amhf_p12.hp_r3_fit import calibration_groups, _check
 
 DRIVERS = {
     "verify.py": "b076574e73aa94f2fcd5b961620e89aa863d28a2c142e290ef0a5d87ad86ef90",
+    "verify_final.py": "336714924a5ec8cd941db0b9f5fcea1df41020d628af7442d8b3c5507c5642cc",
     "nonlinear.py": "53a72d460505a88e8d5072a31388d9d0f170a9dce20d8b50aaa5dc231837530b",
     "prior.py": "01bb012d165a0ff65283e511147b591e94f16d586ec7a7f97b00c09d6b4d228a",
     "common.py": "2362b9840d7d31b4a602d25a87c6b618f3661556855110a9a9dba52b73da17e7",
     "scale.py": "0392e4f5b039656197156a5c421b4899f7e17f75a16be15b0d5e47c97475e547",
     "cal.py": "fbed2abc244222a36a73a28c3baf477244a66599f9af0ccf2eccfcff3d731468",
     "probe.py": "653a4a97b51787f22bd91aaab9dea4c5b5a9b67501ae67f17a07519c7d5c85cc",
-    "dry.py": "13c381fc0965f6fd204490181ce911593513089586b0b9c715e07b983849a091"
+    "dry.py": "0c52da6db98ba5e22f602a246bdf9069fbc214c8f743bbe35048ecaf5791d726",
+    "final_cal.py": "168d30928e2c81ba8da35a0dcb1b49fc4394afe6348b62c38acd63c654c7563b",
+    "final_probe.py": "5970521bd3959a4a3e898f1883e752b85be4d757337678975ebafab3ddbef05b"
 }
 FIT_HEAD = "3d5f1e8fd7db94afb05e139bef322cc33bfe6ece"
 
@@ -54,7 +57,9 @@ def _check_jobs(root, head, files):
             raise ValueError(f"Unqualified diagnostic driver {name}")
         files[name] = digest
     for job, mode in (("old42", "prior"), ("scale03", "scale"), ("cal64", "cal"),
-                      ("probe", "probe"), ("warm", "dry")):
+                      ("probe", "probe"), ("bounded64", "cal"), ("check42", "probe"), ("warm", "dry")):
+        supervisor = "verify_final.py" if job in {"bounded64", "check42", "warm"} else "verify.py"
+        driver = ("final_" if job in {"bounded64", "check42"} else "") + mode + ".py"
         folder = root / job
         for key in ("PROGRAM.json", "RECEIPT.json", "run.log"):
             files[job + "/" + key] = c.sha(folder / key)
@@ -67,9 +72,9 @@ def _check_jobs(root, head, files):
                 or receipt["schema"] != "amhf.r32.verify/1" or receipt["no_training"] is not True
                 or receipt["old_state"] != "read_only" or receipt["gpu"]["vram_free_mib"] < 9216
                 or receipt["checkpoint_sha256"] != launch.R31_WEIGHTS
-                or receipt["launcher_sha256"] != DRIVERS["verify.py"]
-                or receipt["driver_sha256"] != DRIVERS[mode + ".py"]
-                or Path(argv[5]).resolve() != (root / (mode + ".py")).resolve()
+                or receipt["launcher_sha256"] != DRIVERS[supervisor]
+                or receipt["driver_sha256"] != DRIVERS[driver]
+                or Path(argv[5]).resolve() != (root / driver).resolve()
                 or Path(argv[6]).resolve() != folder.resolve() or argv[8] != launch.R31_SPEC
                 or receipt["log_sha256"] != files[job + "/run.log"]):
             raise ValueError(f"Invalid amplitude diagnostics: {job}")
@@ -135,10 +140,31 @@ def _scale(root, read, s0):
     return weight
 
 
-def _calibration(read, order, amplitude):
-    active = read("cal64/ACTIVE.json")
-    cal = read("cal64/RESULT.json")
-    probe = read("probe/RESULT.json")
+def bound_weight(initial, active):
+    """Expand the half-norm ceiling to the full FIT sample, ignoring zero contributions."""
+    if len(active) != 64 or type(initial) is not float or not 0 < initial < math.inf:
+        raise ValueError("Incomplete FIT gradient envelope")
+    weight = initial
+    nonzero = False
+    for row in active.values():
+        comp = row["components"]
+        base, amp = comp["base_norm"], comp["amp_norm"]
+        if not (type(base) is float and type(amp) is float and 0 <= base < math.inf and 0 <= amp < math.inf):
+            raise ValueError("Invalid FIT gradient norm")
+        if amp > 0:
+            nonzero = True
+            weight = min(weight, .5 * (base / amp))
+    if not nonzero or not weight > 0:
+        raise ArithmeticError("Cannot identify a non-dominating weight")
+    return weight
+
+
+def _calibration(read, order, amplitude, *, final=True):
+    folder, trial = ("bounded64", "check42") if final else ("cal64", "probe")
+    active = read(folder + "/ACTIVE.json")
+    cal = read(folder + "/RESULT.json")
+    probe = read(trial + "/RESULT.json")
+    initial = read("cal64/ACTIVE.json")
     fit = read("scale03/RESULT.json")
     offsets, witnesses = calibration_groups([[(m["loader"], m["indices"]) for m in g] for g in order])
     if (set(active) != set(map(str, offsets)) or len(active) != 64 or cal["active_groups"] != 64
@@ -150,6 +176,16 @@ def _calibration(read, order, amplitude):
     for pos, row in active.items():
         gates.check_update(row, math.inf, amplitude=amplitude)
         comp = row["components"]
+        if final:
+            def isolated(entry):
+                return {k: v for k, v in entry["components"].items() if k != "reconstruction_error"}
+
+            launch._equal(isolated(row), isolated(initial[pos]), "Changed isolated component derivatives")
+            for field in ("orientation", "certified", "amp", "alpha_positive",
+                          "ray_microbatches", "raw_q2", "guard_q2"):
+                launch._equal(row[field], initial[pos][field], f"FIT drift: {field}")
+            if comp["amp_norm"] > 0 and amplitude[1] > .5 * (comp["base_norm"] / comp["amp_norm"]):
+                raise ArithmeticError("Amplitude dominates FIT")
         if (not 0 < row["grad_norm"] < math.inf or not 0 <= comp["reconstruction_error"] < 5e-6
                 or not all(0 <= comp[k] < math.inf for k in ("orientation_norm", "certified_norm", "amp_norm"))):
             raise ValueError("Invalid component reconstruction")
@@ -203,11 +239,15 @@ def qualify(root, kit):
         raise ValueError("Incorrect historical release")
     read = _check_jobs(root, head, files)
     trace(reference / "screen/screen.jsonl", order, read("reference/screen/RESULT.json")["worst_closure"])
-    weight = _scale(root, read, s0)
+    initial = _scale(root, read, s0)
+    _calibration(read, order, (s0, initial), final=False)
+    weight = bound_weight(initial, read("cal64/ACTIVE.json"))
     amplitude = dict(s0=s0, lambda_amp=weight)
     cal = _calibration(read, order, (s0, weight))
     if (cal["scale_sha256"] != files["scale03/RESULT.json"]
-            or read("probe/RESULT.json")["calibration_sha256"] != files["cal64/RESULT.json"]):
+            or read("probe/RESULT.json")["calibration_sha256"] != files["cal64/RESULT.json"]
+            or cal["fit64_sha256"] != files["cal64/ACTIVE.json"]
+            or read("check42/RESULT.json")["calibration_sha256"] != files["bounded64/RESULT.json"]):
         raise ValueError("Broken amplitude evidence chain")
     optimizer = dict(old["optimizer"], clip_norm=cal["clip_q90"])
     ident = read("warm/IDENTITY.json")
@@ -226,10 +266,16 @@ def qualify(root, kit):
     for name, digest in fit_route["sources"].items():
         if name != "scripts/amhf_p12/hp_r32_launch.py" and ident["route"]["sources"].get(name) != digest:
             raise ValueError(f"Unverified runtime dependency {name}")
-    for task in ("scale03", "cal64", "probe"):
+    for task in ("scale03", "cal64", "probe", "bounded64", "check42"):
         diag = read(task + "/IDENTITY.json")
-        config = optimizer if task == "probe" else dict(optimizer, clip_norm="UNCALIBRATED_NO_UPDATE")
+        config = dict(optimizer, clip_norm="UNCALIBRATED_NO_UPDATE")
+        if task == "probe":
+            config = dict(optimizer, clip_norm=read("cal64/RESULT.json")["clip_q90"])
+        if task == "check42":
+            config = optimizer
         pair = amplitude if task != "scale03" else dict(amplitude, lambda_amp=1.)
+        if task in ("cal64", "probe"):
+            pair = dict(amplitude, lambda_amp=initial)
         launch._equal(diag, dict(ident, amplitude=pair, optimizer=config, head=FIT_HEAD,
                                  route=read("cal64/IDENTITY.json")["route"]), "Unbound FIT identity")
     rows = read("warm/ROWS.json")
@@ -249,7 +295,7 @@ def qualify(root, kit):
     source = dict(prior["source"], public_head=head, source_tree=ident["route"]["git_tree"],
                   route_revision=ident["route"]["revision"], objective=OBJECTIVE, term_weights=[.5, .5, weight],
                   terms=["orientation", "certified", "amplitude"])
-    clipping = dict(prior["clipping"], gradient_sha256=files["cal64/ACTIVE.json"],
+    clipping = dict(prior["clipping"], gradient_sha256=files["bounded64/ACTIVE.json"],
                     limit=cal["clip_q90"], active_rows=cal["active_rows"], would_clip=cal["would_clip"])
     run = {k: v for k, v in prior["run"].items() if k != "evidence_sha256"}
     run.update(preallocated_run_directory=launch.RUN, screen_sha256=files["reference/screen/screen.jsonl"])
@@ -260,6 +306,6 @@ def qualify(root, kit):
                    archive_sha256=launch.ARCHIVE, runtime_evidence=files, clipping=clipping,
                    controls=controls, run=run, required_owner_action=launch.ACTION,
                    teacher="frozen alpha*s, resolved inactive zero, ambiguous excluded, fatal stops",
-                   weight_rule="min(0.25 median,0.5 minimum) of four FIT base/amp parameter gradient ratios",
+                   weight_rule="min(0.25 median of 4, 0.5 minimum over 64) of FIT base/amp parameter gradient norm ratios",
                    calibration_head=FIT_HEAD)
     return SimpleNamespace(request=request, identity=ident, order=order, rows=rows, original=historical)
