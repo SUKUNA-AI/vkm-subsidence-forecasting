@@ -1,5 +1,6 @@
 """R3.2 uses standard PCG with immutable SPD inputs and full native acceptance."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +17,7 @@ from vkm_world.representations.world0.pse_block import PackedBlockMechanics
 from vkm_world.representations.world0.pse_decoder import PhysicalDecoder
 from vkm_world.representations.world0.pse_features import FiberLayout
 from vkm_world.representations.world0.r3_physical_interval import build_r3_interval
-from vkm_world.representations.world0.solver_capability import classify
+from vkm_world.representations.world0.solver_capability import CholeskyBinding, classify, matrix_fingerprint
 
 
 def tangent(diagonal):
@@ -63,12 +64,77 @@ def test_pcg_rejects_nonspd_mismatched_tangent_and_mismatched_context():
         r32_pcg.R32PCG(indefinite, classify(indefinite))
     a = tangent(np.arange(3., 11.))
     cap = classify(a)
-    with pytest.raises(ValueError, match="qualified symmetric"):
+    with pytest.raises(ValueError, match="not bound to this exact operator"):
         r32_pcg.R32PCG(a + sparse.eye(8), cap)
     pcg = r32_pcg.R32PCG(a, cap)
     with pytest.raises(ValueError, match="context"):
         pcg(np.ones(8), np.zeros(8), SimpleNamespace(operator_sha256="b" * 64), runs=[])
 
+
+def qualify_roundoff(matrix):
+    digest = matrix_fingerprint(matrix)
+    witness = CholeskyBinding(digest, "1" * 64, "2" * 64, "3" * 64, 4,
+                              matrix.shape, 1e-4, 0., 1e-12)
+    return classify(matrix, cholesky=witness, dt_s=4)
+
+
+def test_pcg_accepts_certified_roundoff_and_uses_immutable_symmetric_part(monkeypatch):
+    symmetric = tangent(np.arange(3., 11.))
+    original = symmetric.tolil()
+    original[0, 1] = -1. + 2.**-48
+    original[1, 0] = -1. - 2.**-48
+    original = original.tocsr()
+    cap = qualify_roundoff(original)
+    assert 0 < cap.symmetric_part_defect <= 32 * np.finfo(float).eps
+    assert (original - original.T).nnz and matrix_fingerprint(symmetric) != cap.matrix_sha256
+    context = SimpleNamespace(operator_sha256=cap.matrix_sha256)
+
+    def verify_symmetric(matrix, rhs, **kwargs):
+        assert not (matrix - matrix.T).nnz and not matrix.data.flags.writeable
+        np.testing.assert_array_equal(matrix.toarray(), symmetric.toarray())
+        np.testing.assert_array_equal(kwargs["M"] @ np.ones(8), 1. / symmetric.diagonal())
+        return scipy_cg(matrix, rhs, **kwargs)
+
+    monkeypatch.setattr(r32_pcg, "cg", verify_symmetric)
+    pcg = r32_pcg.R32PCG(original, cap)
+    rhs = np.arange(1., 9.)
+    records = []
+    actual = pcg(rhs, np.zeros(8), context, runs=records)
+    np.testing.assert_allclose(original @ actual, rhs, rtol=2e-12, atol=1e-14)
+    assert matrix_fingerprint(original) == cap.matrix_sha256
+    assert records[0]["operator_sha256"] == cap.matrix_sha256
+    assert records[0]["symmetric_part_defect"] == cap.symmetric_part_defect
+    with pytest.raises(ValueError, match="requires the qualified symmetric"):
+        r32_pcg.R32PCG(original, replace(cap, symmetric_part_defect=0.))
+    with pytest.raises(ValueError, match="symmetry defect exceeds roundoff"):
+        r32_pcg.R32PCG(original, replace(cap, symmetric_part_defect=64 * np.finfo(float).eps))
+
+
+def test_scipy_success_on_symmetric_part_triggers_one_true_residual_correction():
+    cross = 1. - 2.**-14
+    skew = 2.**-49
+    original = sparse.csr_matrix([[1., cross + skew], [cross - skew, 1.]])
+    cap = qualify_roundoff(original)
+    rhs = np.array([1., -1.])
+    seed = rhs * 2.**14
+    work = (original + original.T) * .5
+    np.testing.assert_array_equal(work @ seed, rhs)
+    assert cap.system_class == "SPD" and cap.symmetric_part_defect > 0
+    assert np.linalg.norm(original @ seed - rhs) / np.linalg.norm(rhs) > 2e-12
+
+    records = []
+    context = SimpleNamespace(operator_sha256=cap.matrix_sha256)
+    actual = r32_pcg.R32PCG(original, cap)(rhs, seed, context, runs=records)
+    evidence, = records
+    initial, correction = evidence["series"]
+    assert evidence["status"] == 0 and evidence["converged"]
+    assert initial["status"] == 0 and initial["iterations"] == 0
+    assert initial["true_relative_residual"] == evidence["seed_relative_residual"] > 2e-12
+    assert correction["phase"] == "true_residual_correction" and correction["iterations"] > 0
+    assert correction["status"] == 0 and correction["rtol"] == 0. < correction["atol"]
+    assert evidence["iterations"] == initial["iterations"] + correction["iterations"]
+    assert evidence["relative_residual"] == correction["true_relative_residual"] <= 2e-12
+    np.testing.assert_allclose(original @ actual, rhs, rtol=2e-12, atol=0.)
 
 def interval(mode, make_path, *, maxiter=32, broken_fallback=False, reject_pair=False):
     a = {dt: tangent(np.linspace(3. + dt / 10., 9., 8)) for dt in (2, 4)}
