@@ -220,6 +220,19 @@ def _calibration(read, order, amplitude, *, final=True):
     return cal
 
 
+def _links(files, folder, trial, calibration, replay):
+    """Both the rejected and the effective weight must point to the same FIT evidence."""
+    if (calibration["scale_sha256"] != files["scale03/RESULT.json"]
+            or replay["calibration_sha256"] != files[folder + "/RESULT.json"]
+            or (folder == "bounded64" and calibration["fit64_sha256"] != files["cal64/ACTIVE.json"])):
+        raise ValueError(f"Broken amplitude evidence chain: {folder}")
+    launch._equal(calibration["evidence"], {key: files[folder + "/" + key]
+                                           for key in ("ACTIVE.json", "ADAMW.json", "blocks.csv")},
+                  "Incorrect calibration tables")
+    launch._equal(replay["tables"], {key: files[trial + "/" + key] for key in ("tensors.csv", "roles.csv")},
+                  "Incorrect AdamW tables")
+
+
 def qualify(root, kit):
     """Derive the only admissible request. This function grants no permission."""
     head = _live_tree()
@@ -240,15 +253,12 @@ def qualify(root, kit):
     read = _check_jobs(root, head, files)
     trace(reference / "screen/screen.jsonl", order, read("reference/screen/RESULT.json")["worst_closure"])
     initial = _scale(root, read, s0)
-    _calibration(read, order, (s0, initial), final=False)
+    tentative = _calibration(read, order, (s0, initial), final=False)
+    _links(files, "cal64", "probe", tentative, read("probe/RESULT.json"))
     weight = bound_weight(initial, read("cal64/ACTIVE.json"))
     amplitude = dict(s0=s0, lambda_amp=weight)
     cal = _calibration(read, order, (s0, weight))
-    if (cal["scale_sha256"] != files["scale03/RESULT.json"]
-            or read("probe/RESULT.json")["calibration_sha256"] != files["cal64/RESULT.json"]
-            or cal["fit64_sha256"] != files["cal64/ACTIVE.json"]
-            or read("check42/RESULT.json")["calibration_sha256"] != files["bounded64/RESULT.json"]):
-        raise ValueError("Broken amplitude evidence chain")
+    _links(files, "bounded64", "check42", cal, read("check42/RESULT.json"))
     optimizer = dict(old["optimizer"], clip_norm=cal["clip_q90"])
     ident = read("warm/IDENTITY.json")
     expected = read("reference/warm/IDENTITY.json")

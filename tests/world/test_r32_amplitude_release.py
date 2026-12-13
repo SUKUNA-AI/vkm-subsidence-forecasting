@@ -78,3 +78,22 @@ def test_fit64_envelope_cannot_be_bypassed_by_the_four_witnesses():
     rows["21"]["components"]["amp_norm"] = float("nan")
     with pytest.raises(ValueError):
         bound_weight(1.25, rows)
+
+
+@pytest.mark.parametrize("folder,trial", [("cal64", "probe"), ("bounded64", "check42")])
+def test_old_and_new_weights_have_a_single_scale_source(folder, trial):
+    from scripts.amhf_p12.hp_r32_amp_evidence import _links
+    tables = {"tensors.csv": "t", "roles.csv": "r"}
+    evidence = {"ACTIVE.json": "a", "ADAMW.json": "u", "blocks.csv": "b"}
+    files = {"scale03/RESULT.json": "s", "cal64/ACTIVE.json": "a", folder + "/RESULT.json": "q"}
+    files.update({folder + "/" + k: v for k, v in evidence.items()})
+    files.update({trial + "/" + k: v for k, v in tables.items()})
+    cal = dict(scale_sha256="s", fit64_sha256="a", evidence=evidence)
+    probe = dict(calibration_sha256="q", tables=tables)
+    _links(files, folder, trial, cal, probe)
+    with pytest.raises(ValueError):
+        _links(files, folder, trial, dict(cal, scale_sha256="0" * 64), probe)
+    with pytest.raises(ValueError):
+        _links(files, folder, trial, cal, dict(probe, tables={}))
+    with pytest.raises(ValueError):
+        _links(files, folder, trial, dict(cal, evidence={}), probe)
