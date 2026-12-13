@@ -1,7 +1,7 @@
 """Read-only R3.2 gradient calibration and first-step AdamW estimates.
 
-The active model is a diagnostic copy. A future short pilot would start
-from the untrained model, with new moments. No optimizer step is taken.
+The active model is a diagnostic copy of the proposed step-512 warm start.
+Cold probes are controls only. No optimizer step is taken.
 """
 import math
 import time

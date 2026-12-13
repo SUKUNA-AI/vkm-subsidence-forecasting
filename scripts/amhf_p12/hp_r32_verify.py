@@ -33,7 +33,7 @@ def _compatibility(old, current):
         if old["route"][key] != current["route"][key]:
             raise ValueError(f"Different R3.1 representation: {key}")
     changed = {"hp_r3_steps.py", "hp_r3_update.py", "hp_r3_campaign.py", "hp_r3_forecast.py",
-               "hp_r3_training.py", "hp_r3_fit.py", "r3_mechanics.py", "r3_physical_interval.py"}
+               "hp_r3_training.py", "hp_r3_runtime.py", "hp_r3_fit.py", "r3_mechanics.py", "r3_physical_interval.py"}
     for path, digest in old["route"]["sources"].items():
         if Path(path).name not in changed and current["route"]["sources"].get(path) != digest:
             raise ValueError(f"Unexpected dependency change: {path}")

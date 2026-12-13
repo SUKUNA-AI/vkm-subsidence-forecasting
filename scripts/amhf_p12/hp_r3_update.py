@@ -1,4 +1,5 @@
 """One execution of the bound R3 group. Calibration has no optimizer step."""
+from collections import Counter
 import math
 import time
 
@@ -87,12 +88,16 @@ def _reference(stage, batch, fine, output, delta, parameters, weight, components
     return refs, modal_error, max(cpu_errors)
 
 
-def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
+def groups(session, offsets, *, clip_norm, projection=None, witnesses=(), permit=None):
     """Yield only complete groups. With clip_norm=None no parameter is modified."""
     directional = getattr(session, "identity", {}).get("schema") == "amhf.r32.solver/1"
     step = clip_norm is not None
-    if step and directional:
-        raise PermissionError("R3.2 has no authorized weight update")
+    if directional and step:
+        from scripts.amhf_p12.hp_r32_launch import require_permit
+        require_permit(permit, session)
+    if not directional and (permit is not None or any(getattr(b, "r32_enabled", False)
+                                                    for b in getattr(session, "batches", ()))):
+        raise PermissionError("R3.2 workset and route disagree")
     if step and (not math.isfinite(clip_norm) or clip_norm <= 0 or projection is None):
         raise ValueError("An optimizer update needs calibrated clipping and an actual ledger")
     if step and witnesses:
@@ -104,22 +109,34 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
     stream = ((i, order[i]) for i in offsets)
     with ordered_inputs(session.batches, stream, session.device) as batches:
         for i, j, batch, group, indices, rows in batches:
+            if directional and step:
+                permit.check_micro(session, i, j, group, indices, batch)
             if j == 0:
                 started = time.monotonic()
                 optimizer.zero_grad(set_to_none=True)
                 count = sum(len(ix) for _, ix in order[i])
-                actual, metrics = [], []
+                actual, metrics, decisions = [], [], []
                 analytic = [None] * len(params)
                 components = [[None] * len(params) for _ in range(2)] if i in witnesses else None
                 modal, mechanical = 0., 0.
             if projection is not None:
                 actual.append(projection.observe_microbatch(i, j, group, list(indices), batch.family))
             stage = prepare_stage(batch, model, indices, rows)
+            if bool(getattr(stage, "r32", False)) != directional:
+                raise PermissionError("Stage and solver identity disagree")
             screen_stage(stage)
             fine, output, delta = stage.evaluate(model, return_delta=True)
             loss, raw, guard, scales = output
             if len(loss) != len(indices):
                 raise ValueError("Unexpected R3 microbatch size")
+            if directional:
+                from vkm_world.representations.world0.r32_ray import is_fatal_ray_reason
+                if len(stage.decisions) != len(indices):
+                    raise ValueError("Incomplete R3.2 direction diagnostics")
+                if any(is_fatal_ray_reason(row.reason) for row in stage.decisions):
+                    raise ArithmeticError("Fatal R3.2 direction failure")
+                decisions.append(dict(micro=j, reasons=dict(Counter(d.reason for d in stage.decisions)),
+                                      policies=dict(Counter(d.policy for d in stage.decisions))))
             if i in witnesses:
                 refs, em, ec = _reference(stage, batch, fine, output, delta, params, 1./count, components)
                 _accumulate(analytic, refs)
@@ -147,6 +164,9 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
             norm = clip_fp64_gradients(model, clip_norm if step else math.inf)
             details = {}
             if directional:
+                details.update(ray_microbatches=decisions,
+                               ray_reasons=dict(sum((Counter(d["reasons"]) for d in decisions), Counter())),
+                               ray_policies=dict(sum((Counter(d["policies"]) for d in decisions), Counter())))
                 details.update(orientation=extra[0], certified=extra[1], alpha_mean=extra[2],
                                alpha_positive=int(torch.count_nonzero(all_values[:, 5])))
                 if not torch.allclose(all_values[:, 0], .5 * (all_values[:, 3] + all_values[:, 4]),
@@ -179,6 +199,13 @@ def groups(session, offsets, *, clip_norm, projection=None, witnesses=()):
                             report["certified_norm"] = report.pop("trial_norm")
                         details["components"] = report
             else:
+                if directional:
+                    from scripts.amhf_p12.hp_r32_gates import check_update
+                    check_update(dict(grad_norm=norm, clipped=norm > clip_norm, loss=total, raw_q2=raw2,
+                                      guard_q2=guarded2, elapsed_s=time.monotonic()-started, **details),
+                                 clip_norm)
+                    require_permit(permit, session)
+                    permit.check_step(session, i, actual)
                 optimizer.step()
                 if not bool(torch.stack([torch.isfinite(p).all() for p in params]).all()):
                     raise FloatingPointError("Nonfinite AdamW parameter")

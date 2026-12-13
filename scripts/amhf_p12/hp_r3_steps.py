@@ -52,6 +52,7 @@ class PreparedStage:
     seed: object = None
     r32: bool = False
     objective_terms: tuple | None = None
+    decisions: tuple = ()
 
     def closure(self, checks=None):
         # The reconstruction certificate lives on the original stage. Also
@@ -59,7 +60,19 @@ class PreparedStage:
         a = self.physics.operator
         t = self.target - self.start
         d = self.anchor.total if self.seed is None else self.seed.displacement
-        if self.seed is None:
+        if self.r32:
+            # Trust neither the cached image nor the packed residual. Reapply the
+            # original operator to the increment representable at the stage.
+            if self.seed is None:
+                raise ValueError("Missing R3.2 classical seed")
+            actual = (self.start + d) - self.start
+            images = a(torch.cat((t, actual, t - actual)))
+            image = images.chunk(3)[1]
+            if not bool(((actual == d) & (image == self.seed.image)
+                         & (self.residual - image == self.seed.remaining)
+                         & torch.isfinite(self.seed.remaining)).all()):
+                raise ArithmeticError("R3.2 rounded anchor image or residual mismatch")
+        elif self.seed is None:
             images = a(torch.cat((t, d, t - d)))
         else:
             at, arem = a(torch.cat((t, t - d))).chunk(2)
@@ -94,7 +107,9 @@ class PreparedStage:
             fine = self.balance.complement(delta)
             if self.r32:
                 from scripts.amhf_p12.hp_r32_objective import r32_bundle
-                result, terms = r32_bundle(self, fine)
+                decisions = []
+                result, terms = r32_bundle(self, fine, decisions=decisions)
+                self.decisions = tuple(decisions)
                 self.objective_terms = terms
             else:
                 result = r31_objective(self.physics.operator, self.residual,
@@ -229,10 +244,12 @@ def monitor_rows(bound, model):
                         if not energy_certificate(batch.family.matrix, r, dc, np.zeros_like(r)).against_zero:
                             raise ArithmeticError("Device seed not certified by the CPU monitor")
                         if stage.r32:
-                            from vkm_world.representations.world0.r32_ray import select_ray
+                            from vkm_world.representations.world0.r32_ray import is_fatal_ray_reason, select_ray
                             ray = select_ray(batch.family.matrix, b, x, r, dc,
                                              stage.seed.remaining[j].cpu().numpy(), fine[j].cpu().numpy())
-                            if (not np.array_equal(ray.guard, inputs[5]) or ray.alpha != inputs[8][0]
+                            if (is_fatal_ray_reason(ray.reason) or ray.reason != stage.decisions[j].reason
+                                    or ray.policy != stage.decisions[j].policy
+                                    or not np.array_equal(ray.guard, inputs[5]) or ray.alpha != inputs[8][0]
                                     or metrics["learned_used"] != (ray.alpha > 0)):
                                 raise ArithmeticError("R3.2 direction decision changed during monitor replay")
                             # Keep the R3.1 raw action (dc+h) intact. This is a separate proposal.
