@@ -21,6 +21,7 @@ from .solver_capability import iterative_operator, vector
 
 R3_CONTRACT = "AMHF_R3_BALANCED_NATIVE_NNLS_V1"
 R31_CONTRACT = "AMHF_R31_CLASSICAL_ANCHOR_NATIVE_RAY_V1"
+R32_CONTRACT = "AMHF_R32_CLASSICAL_ANCHOR_ENERGY_RAY_PCG_V1"
 _MAX_COLUMNS = 256
 _EPS = np.finfo(float).eps
 
@@ -273,19 +274,22 @@ class R3ForecastAction:
     """Native (rhs, StepContext) hook. Only a pinned R3 caller can opt in.
 
     stage(b, context) gives x. The proposal consumes r in R3 and the remaining
-    residual after the certified classical anchor in R3.1.
+    residual after the certified classical anchor in R3.1 and R3.2.
     By default the energy anchor is the zero-delta guarded step if certified
     downhill, otherwise the unchanged stage. An external anchor(r, context)
     supplies an already accepted increment. classic(b) and iterate(b, seed)
-    return full solutions. The latter must be an ordinary fixed solver.
+    return full solutions. In R3.2 the fixed solver instead takes
+    iterate(b, seed, context), and propose=None starts from the classical anchor.
     """
 
     def __init__(self, mechanics, *, contract, stage, propose, classic, iterate=None,
                  reference=None, guard_options=None, anchor=None, min_gain=1e-8):
-        if contract not in (R3_CONTRACT, R31_CONTRACT):
+        if contract not in (R3_CONTRACT, R31_CONTRACT, R32_CONTRACT):
             raise ValueError("An explicit R3 contract is required")
         if contract == R31_CONTRACT and anchor is not None:
             raise ValueError("R3.1 requires its own rounded classical anchor")
+        if contract == R32_CONTRACT and anchor is not None:
+            raise ValueError("R3.2 requires its own rounded classical anchor")
         if isinstance(min_gain, bool) or not np.isfinite(min_gain) or not 0 <= min_gain < 1:
             raise ValueError("Invalid R3 minimum seed gain")
         self.contract = contract
@@ -314,9 +318,17 @@ class R3ForecastAction:
         r = vector(b - a @ x, n, "stage residual")
         reference = None if self.reference is None else self.reference(b.copy())
         r31 = self.contract == R31_CONTRACT
-        if r31:
+        r32 = self.contract == R32_CONTRACT
+        if r31 or r32:
             anchor, remaining = m._anchor31(b, x, r)
             base = x + anchor
+            if r32:
+                rounded_anchor = base - x
+                if not np.array_equal(rounded_anchor, anchor):
+                    if not energy_certificate(a, r, rounded_anchor, np.zeros_like(r)).against_zero:
+                        base, anchor = x, np.zeros_like(r)
+                        rounded_anchor = anchor
+                    remaining = vector(r - a @ rounded_anchor, n, "remaining residual")
         else:
             remaining = r
             anchor = (m.decompose(b, x).guard if self.anchor is None else
@@ -328,6 +340,7 @@ class R3ForecastAction:
                     raise TrialRejected("R3 external anchor lacks an energy certificate")
                 base, anchor = x, np.zeros_like(r)
 
+        certified_anchor = rounded_anchor if r32 else anchor
         log = dict(context=context.provenance(), contract=self.contract, attempts=[],
                    selected=None, learned_linear=False)
         self.witnesses.append(log)
@@ -335,24 +348,28 @@ class R3ForecastAction:
         def check(solution, route, learned):
             y = vector(solution, n, route)
             # Reconstruct the increment that actually survived addition to x.
-            energy = energy_certificate(a, r, y - x, anchor)
+            energy = energy_certificate(a, r, y - x, certified_anchor)
             assessment = assess_correction(a, b, y, protected_basis=m.protected,
                                            reference=reference, **self.options)
             record = dict(route=route, energy=asdict(energy), assessment=asdict(assessment))
             log["attempts"].append(record)
             safe = energy.against_zero and energy.against_anchor
-            if r31 and learned:
+            if (r31 or r32) and learned:
                 # Refinement can lose a gain that the original seed had.
-                gain = (log["seed_gain"] if route == "SCALED_COMPLEMENT" else
+                gain = (log["seed_gain"] if r31 and route == "SCALED_COMPLEMENT" else
                         measure_seed_gain(a, b, base, y, min_gain=self.min_gain))
                 record["gain"] = gain
-                safe = safe and gain["accepted"] and not np.array_equal(y - x, anchor)
+                safe = safe and gain["accepted"] and not np.array_equal(y - x, certified_anchor)
             if safe and assessment.passed and (not learned or not np.array_equal(y, base)):
                 log.update(selected=record, learned_linear=learned)
                 return y
             return None
 
-        if self.propose is not None and np.any(r) and np.any(b) and np.any(remaining):
+        if r32:
+            selected = self._iterate32(b, x, r, anchor, remaining, base, context, log, check)
+            if selected is not None:
+                return selected
+        elif self.propose is not None and np.any(r) and np.any(b) and np.any(remaining):
             try:
                 delta = self.propose(remaining.copy(), context)
                 if r31:
@@ -391,6 +408,50 @@ class R3ForecastAction:
         if selected is None:
             raise TrialRejected("R3 final energy or original numerical gates failed")
         return selected
+
+    def _iterate32(self, b, x, r, anchor, remaining, base, context, log, check):
+        from .r32_ray import select_ray
+
+        matrix = self.mechanics.matrix
+
+        def finish(seed, route, learned):
+            try:
+                return check(self.iterate(b.copy(), seed.copy(), context), route, learned)
+            except _FAILURES as error:
+                log["attempts"].append(dict(route=route, error=str(error)))
+                return None
+
+        if self.propose is not None and np.any(r) and np.any(b) and np.any(remaining):
+            try:
+                delta = self.propose(remaining.copy(), context)
+                h = (np.zeros_like(r) if delta is None else
+                     self.mechanics.project_fine(vector(delta, len(r), "delta")))
+                ray = select_ray(matrix, b, x, r, anchor, remaining, h, min_gain=self.min_gain)
+                log["proposal"] = dict(
+                    alpha=ray.alpha, alpha_r=ray.alpha_r, policy=ray.policy,
+                    fraction=ray.fraction, reason=ray.reason, free_energy_ok=ray.free_energy_ok,
+                    work=ray.work if np.isfinite(ray.work) else None,
+                    curvature=ray.curvature if np.isfinite(ray.curvature) else None,
+                    alpha_energy=(ray.alpha_energy if ray.alpha_energy is not None
+                                  and np.isfinite(ray.alpha_energy) else None),
+                )
+                log["seed_gain"] = ray.gain
+                if ray.alpha > 0.:
+                    # The ray admitted the actual rounded seed against both
+                    # energy baselines and the full-load residual.
+                    seed = x + ray.guard
+                    if self.iterate is None:
+                        selected = check(seed, "SCALED_COMPLEMENT", True)
+                    else:
+                        selected = finish(seed, "WARM_ITERATIVE", True)
+                    if selected is not None:
+                        return selected
+            except _FAILURES as error:
+                log["proposal_error"] = str(error)
+
+        if self.iterate is not None:
+            return finish(base, "R32_CLASSICAL_ITERATIVE", False)
+        return None
 
 
 @dataclass(frozen=True)
