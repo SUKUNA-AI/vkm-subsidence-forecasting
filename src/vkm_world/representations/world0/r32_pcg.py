@@ -10,6 +10,9 @@ from .pse_decoder import sparse_map
 from .solver_capability import fixed_jacobi, iterative_operator, vector
 
 
+_FAILURES = (ArithmeticError, RuntimeError, TypeError, ValueError)
+
+
 class R32PCG:
     """One fixed operator and preconditioner for all seeds in a timed binding.
 
@@ -46,35 +49,54 @@ class R32PCG:
                    operator_sha256=self.operator_sha256, maxiter=self.maxiter,
                    symmetric_part_defect=self.symmetric_part_defect,
                    iterations=0, status=None, seed_relative_residual=None,
-                   relative_residual=None, converged=False, series=[])
+                   relative_residual=None, converged=False, outcome=None, failure_reason=None, series=[])
         runs.append(run)
 
-        def solve(load, seed, *, phase, rtol, atol):
+        def solve(load, seed, *, phase, rtol, atol, base=None):
             count_before = run["iterations"]
             series_started = perf_counter()
             series = dict(phase=phase, rtol=rtol, atol=atol, status=None,
-                          true_relative_residual=None)
+                          outcome=None, true_relative_residual=None)
             run["series"].append(series)
+            # A new series owns the aggregate status and residual even if CG
+            # or its post-check raises before returning a result.
+            run.update(status=None, relative_residual=None)
 
             def count(_):
                 run["iterations"] += 1
 
             try:
-                result, status = cg(self._matrix, load, x0=seed, M=self._inverse.operator,
-                                    rtol=rtol, atol=atol, maxiter=self.maxiter - count_before,
-                                    callback=count)
-                run["status"] = series["status"] = int(status)
-                return result, status
-            finally:
-                series.update(iterations=run["iterations"] - count_before,
-                              seconds=perf_counter() - series_started)
-
-        def measure(answer):
-            remainder = b - original @ answer
-            residual = _relative(remainder, b)
-            reportable = residual if np.isfinite(residual) else None
-            run["relative_residual"] = run["series"][-1]["true_relative_residual"] = reportable
-            return remainder, residual
+                try:
+                    result, status = cg(self._matrix, load, x0=seed,
+                                        M=self._inverse.operator, rtol=rtol, atol=atol,
+                                        maxiter=self.maxiter - count_before, callback=count)
+                    series["status"] = int(status)
+                finally:
+                    series.update(iterations=run["iterations"] - count_before,
+                                  seconds=perf_counter() - series_started)
+                candidate = np.ldexp(result, exponent)
+                if base is not None:
+                    candidate = base + candidate
+                answer = vector(candidate, n, "PCG solution")
+                remainder = b - original @ answer
+                residual = _relative(remainder, b)
+                reportable = residual if np.isfinite(residual) else None
+                run.update(status=series["status"], relative_residual=reportable)
+                series["true_relative_residual"] = reportable
+                if status < 0:
+                    series["outcome"] = "solver_breakdown"
+                elif status > 0:
+                    series["outcome"] = "iteration_limit"
+                elif reportable is None:
+                    series["outcome"] = "nonfinite_true_residual"
+                elif residual > self.rtol:
+                    series["outcome"] = "true_residual_limit"
+                else:
+                    series["outcome"] = "converged"
+                return answer, remainder, residual
+            except _FAILURES as error:
+                series.update(outcome="exception", error_type=type(error).__name__, error=str(error))
+                raise
 
         try:
             b = vector(rhs, n, "PCG load")
@@ -85,26 +107,28 @@ class R32PCG:
             exponent = int(np.frexp(np.max(np.abs(b)))[1])
             with np.errstate(over="raise", invalid="raise"):
                 load = np.ldexp(b, -exponent)
-                scaled, status = solve(load, np.ldexp(x, -exponent), phase="initial",
-                                       rtol=self.rtol / 2, atol=0.)
-                answer = vector(np.ldexp(scaled, exponent), n, "PCG solution")
-                remainder, residual = measure(answer)
-                if (status == 0 and np.isfinite(residual) and residual > self.rtol
+                answer, remainder, residual = solve(
+                    load, np.ldexp(x, -exponent), phase="initial", rtol=self.rtol / 2, atol=0.)
+                if (run["series"][-1]["outcome"] == "true_residual_limit"
                         and run["iterations"] < self.maxiter):
                     # CG's recursive residual can fall below the tolerance
                     # while the original system retains a measurable defect.
                     # One correction solves for that true residual with the
                     # same fixed SPD operator, M and remaining iteration cap.
                     target = float((self.rtol / 2) * np.linalg.norm(load))
-                    delta, status = solve(np.ldexp(remainder, -exponent), None,
-                                          phase="true_residual_correction", rtol=0., atol=target)
-                    answer = vector(answer + np.ldexp(delta, exponent), n, "Corrected PCG solution")
-                    _, residual = measure(answer)
-            if status != 0 or not np.isfinite(residual) or residual > self.rtol:
-                raise ValueError(f"R3.2 PCG did not converge: status={status}, true residual={residual:.3e}")
-            run["converged"] = True
+                    answer, _, residual = solve(np.ldexp(remainder, -exponent), None,
+                                                phase="true_residual_correction", rtol=0.,
+                                                atol=target, base=answer)
+            outcome = run["series"][-1]["outcome"]
+            if outcome != "converged":
+                run.update(outcome="not_converged", failure_reason=outcome)
+                raise ValueError(f"R3.2 PCG did not converge: status={run['status']}, true residual={residual:.3e}")
+            run.update(converged=True, outcome="converged")
             return answer
-        except (ArithmeticError, RuntimeError, TypeError, ValueError) as error:
+        except _FAILURES as error:
+            if run["outcome"] is None:
+                run.update(status=None, relative_residual=None, outcome="exception",
+                           failure_reason="exception", error_type=type(error).__name__)
             run["error"] = str(error)
             # Native receipts must remain JSON even for failed arithmetic.
             for key in ("seed_relative_residual", "relative_residual"):

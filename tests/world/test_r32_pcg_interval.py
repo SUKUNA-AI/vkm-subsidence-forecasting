@@ -110,13 +110,16 @@ def test_pcg_accepts_certified_roundoff_and_uses_immutable_symmetric_part(monkey
         r32_pcg.R32PCG(original, replace(cap, symmetric_part_defect=64 * np.finfo(float).eps))
 
 
-def test_scipy_success_on_symmetric_part_triggers_one_true_residual_correction():
+def roundoff_system():
     cross = 1. - 2.**-14
     skew = 2.**-49
     original = sparse.csr_matrix([[1., cross + skew], [cross - skew, 1.]])
-    cap = qualify_roundoff(original)
     rhs = np.array([1., -1.])
-    seed = rhs * 2.**14
+    return original, qualify_roundoff(original), rhs, rhs * 2.**14
+
+
+def test_scipy_success_on_symmetric_part_triggers_one_true_residual_correction():
+    original, cap, rhs, seed = roundoff_system()
     work = (original + original.T) * .5
     np.testing.assert_array_equal(work @ seed, rhs)
     assert cap.system_class == "SPD" and cap.symmetric_part_defect > 0
@@ -128,6 +131,8 @@ def test_scipy_success_on_symmetric_part_triggers_one_true_residual_correction()
     evidence, = records
     initial, correction = evidence["series"]
     assert evidence["status"] == 0 and evidence["converged"]
+    assert evidence["outcome"] == "converged" and evidence["failure_reason"] is None
+    assert initial["outcome"] == "true_residual_limit" and correction["outcome"] == "converged"
     assert initial["status"] == 0 and initial["iterations"] == 0
     assert initial["true_relative_residual"] == evidence["seed_relative_residual"] > 2e-12
     assert correction["phase"] == "true_residual_correction" and correction["iterations"] > 0
@@ -135,6 +140,36 @@ def test_scipy_success_on_symmetric_part_triggers_one_true_residual_correction()
     assert evidence["iterations"] == initial["iterations"] + correction["iterations"]
     assert evidence["relative_residual"] == correction["true_relative_residual"] <= 2e-12
     np.testing.assert_allclose(original @ actual, rhs, rtol=2e-12, atol=0.)
+
+def test_exception_during_correction_can_never_inherit_success(monkeypatch):
+    original, cap, rhs, seed = roundoff_system()
+
+    def fail_correction(matrix, load, **kwargs):
+        if kwargs["x0"] is None:
+            count = kwargs["callback"]
+
+            def fail(value):
+                count(value)
+                raise RuntimeError("controlled failure after starting correction")
+
+            kwargs["callback"] = fail
+        return scipy_cg(matrix, load, **kwargs)
+
+    monkeypatch.setattr(r32_pcg, "cg", fail_correction)
+    records = []
+    context = SimpleNamespace(operator_sha256=cap.matrix_sha256)
+    with pytest.raises(RuntimeError, match="controlled failure"):
+        r32_pcg.R32PCG(original, cap)(rhs, seed, context, runs=records)
+    evidence, = records
+    initial, correction = evidence["series"]
+    assert initial["status"] == 0 and initial["outcome"] == "true_residual_limit"
+    assert correction["status"] is None and correction["outcome"] == "exception"
+    assert correction["iterations"] == 1 and correction["error_type"] == "RuntimeError"
+    assert evidence["error"] == correction["error"]
+    assert evidence["status"] is None and evidence["relative_residual"] is None
+    assert evidence["outcome"] == evidence["failure_reason"] == "exception"
+    assert not evidence["converged"] and evidence["iterations"] == 1
+
 
 def interval(mode, make_path, *, maxiter=32, broken_fallback=False, reject_pair=False):
     a = {dt: tangent(np.linspace(3. + dt / 10., 9., 8)) for dt in (2, 4)}
@@ -249,6 +284,8 @@ def test_real_pcg_iteration_exhaustion_uses_checked_schur(tmp_path, mode, attemp
         pcg = row["work"]["r32_pcg"]
         assert len(pcg) == attempts
         assert all(r["iterations"] == r["status"] == 1 and not r["converged"] for r in pcg)
+        assert all(r["outcome"] == "not_converged" and r["failure_reason"] == "iteration_limit" for r in pcg)
+        assert all(r["series"][0]["outcome"] == "iteration_limit" and "error_type" not in r for r in pcg)
 
 
 @pytest.mark.parametrize("mode,broken_fallback,reject_pair", [
