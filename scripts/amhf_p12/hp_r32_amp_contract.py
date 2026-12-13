@@ -1,21 +1,14 @@
 """Owner-gated R3.2 amplitude correction. Shared by no-step probes and warm runtime."""
 import csv
-import hashlib
-import json
 import math
-from pathlib import Path
 from statistics import median
-from types import SimpleNamespace
-
-import numpy as np
 
 from scripts.amhf_p12 import hp_r3_campaign as c, hp_r32_launch as launch
-from scripts.amhf_p12.hp_r32_gates import session_amplitude
+from scripts.amhf_p12.hp_r32_gates import AMPLITUDE_OBJECTIVE as OBJECTIVE, session_amplitude
 
 BASE = "aef23c69e6a63e5808adffa15e09af16c9b4b144"
 PRIOR_MANIFEST = "7346298175e728b410a54eef7cbefb1e2569d9307346ce770528ae6f96638a3f"
 PRIOR_REQUEST = "1ba732b1ed82bee256d72313ea4e6e62beb77a53a1502746ec7a3cd06bab5829"
-OBJECTIVE = "r32_energy_orientation_certified_amplitude_v2"
 SCHEMA = "amhf.r32.warm-request/3"
 WITNESSES = (0, 42, 70, 126)
 S0 = 0.8148148742128007
