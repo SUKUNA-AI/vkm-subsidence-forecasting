@@ -1,11 +1,10 @@
 """R3.2 amplitude supervision on a fixed ray. No selection or solver updates."""
 
+from decimal import Decimal, localcontext
 import math
 
 import numpy as np
 import torch
-
-from scripts.amhf_p12.hp_r3_objective import _apply
 
 
 _ZERO = {"INACTIVE_RAY", "NONPOSITIVE_RESIDUAL_SLOPE"}
@@ -131,47 +130,89 @@ def _labels(stage, fine, direction, choices, s0):
     z = torch.sign(1. - alpha) * magnitude
     scale = s.clamp_min(s0)
     share = (s / scale) / (s / scale + s0 / scale)
-    return dict(s=s, target=target, mask=mask, z=z, share=share, solved=solved)
+    return dict(s=s, target=target, mask=mask, z=z, share=share, solved=solved), alpha
 
 
-@torch.no_grad()
-def extreme_rows(direction, fields):
-    """Reserve exponent headroom for w, slope, share and the force conversion."""
-    z = fields["z"]
-    factors = torch.stack((fields["w"], z.abs(), fields["share"],
-                           direction.force_peak[:, 0], direction.size[:, 0]))
-    # Four factors of 2**192 leave room for the norm and row reductions.
-    extreme = ((factors < 2.**-192) | (factors > 2.**192)).any(0)
-    return torch.nonzero(fields["mask"] & (z != 0.) & extreme, as_tuple=True)[0]
+def _binary_integer(value):
+    """Exact binary64 coefficient in units of 2**-1074."""
+    numerator, denominator = float(value).as_integer_ratio()
+    return numerator << (1075 - denominator.bit_length())
 
 
-@torch.no_grad()
-def extreme_scale(direction, fields, rows, s0):
-    """Return a lifted force unit and the signed multiplier of A.T @ unit.
+def _exact_row(matrix, h, r, rc, alpha, s0):
+    """Exact integer CSR products, then a wide-exponent scalar evaluation.
 
-    Collect exponents before multiplying. Even w*z or share/size alone
-    may be outside FP64 when the final gradient is representable.
+    In units B=2**1074, inputs are scaled by B, Ah by B² and A.T Ah
+    by B³. Neither a normalized direction nor an intermediate adjoint
+    needs to be representable. Store only one sparse row and O(n) vectors.
     """
-    z = fields["z"][rows, None]
-    s = fields["s"][rows, None]
-    scale = s.clamp_min(s0)
-    denom = s / scale + torch.full_like(s, s0) / scale
-    lift = 1. if direction.lift is None else direction.lift[rows]
-    unit = direction.force_unit[rows] * lift
-    w, we = torch.frexp(fields["w"][rows, None])
-    slope, ze = torch.frexp(z / torch.sqrt(1. + z.square()))
-    sm, se = torch.frexp(s)
-    ref, re = torch.frexp(scale)
-    size, he = torch.frexp(direction.size[rows])
-    peak, pe = torch.frexp(direction.force_peak[rows] * lift)
-    value = (w * slope * sm) / (ref * denom * size * peak * direction.force_norm[rows])
-    mantissa, shift = torch.frexp(value)
-    return unit, mantissa, shift + we + ze + se - re - he - pe
+    h = list(map(_binary_integer, h))
+    adjoint = [0] * len(h)
+    image2 = 0
+    for i in range(len(h)):
+        start, stop = matrix.indptr[i:i + 2]
+        columns = matrix.indices[start:stop]
+        entries = [_binary_integer(v) for v in matrix.data[start:stop]]
+        y = sum(a * h[j] for j, a in zip(columns, entries, strict=True))
+        if y:
+            image2 += y * y
+            for j, a in zip(columns, entries, strict=True):
+                adjoint[j] += a * y
+    if not image2:
+        raise FloatingPointError("Unresolved exact R3.2 amplitude image")
+    rc2 = sum(_binary_integer(x)**2 for x in rc)
+    r2 = sum(_binary_integer(x)**2 for x in r)
+    with localcontext() as ctx:
+        ctx.prec = 100
+        unit = Decimal(1 << 1074)
+        yn = Decimal(image2).sqrt() / (unit * unit)
+        rn = Decimal(rc2).sqrt() / unit
+        w = Decimal(rc2) / Decimal(r2)
+        s = yn / rn
+        alpha, s0 = Decimal(float(alpha)), Decimal(float(s0))
+        target = alpha * s
+        gap = abs(1 - alpha) * s / (s0 + min(s, target))
+        # log1p(gap) differs from gap by less than gap²/2. Keep the
+        # exponent for tiny arguments until after the transpose product.
+        magnitude = gap if gap < Decimal("1e-45") else (1 + gap).ln()
+        z = magnitude if alpha <= 1 else -magnitude
+        root = (1 + z*z).sqrt()
+        loss = w * z*z / (1 + root)
+        factor = w * z / (root * yn * (yn + s0 * rn) * unit**3)
+        gradient = [float(factor * a) for a in adjoint]
+        values = [float(v) for v in (s, target, w, z, s / (s0 + s), loss)]
+    if (not all(map(math.isfinite, values)) or not all(map(math.isfinite, gradient))
+            or values[0] <= 0. or values[2] <= 0. or (alpha > 0 and values[1] <= 0.)):
+        raise FloatingPointError("Unrepresentable exact R3.2 amplitude or gradient")
+    return values, gradient
 
 
-def amplitude_face(stage, fine, direction, choices, s0, weight):
+@torch.no_grad()
+def _exceptional(stage, fine, direction, fields, alpha, s0):
+    from scipy.sparse import csr_matrix
+
+    factors = torch.stack((fields["w"], fields["z"].abs(), fields["s"], fields["share"],
+                           direction.force_peak[:, 0], direction.size[:, 0]))
+    extreme = ((factors < 2.**-192) | (factors > 2.**192)).any(0)
+    # A rounded zero z is not evidence that the gradient vanishes.
+    active = fields["mask"] & (fields["s"] > 0.) & (alpha[:, 0] != 1.)
+    rows, = torch.nonzero(active & extreme, as_tuple=True)
+    if not rows.numel():
+        return rows, None, None
+    matrix = csr_matrix(stage.matrix, dtype=np.float64, copy=False)
+    if not matrix.has_canonical_format:
+        matrix = matrix.copy()
+        matrix.sum_duplicates()
+    inputs = torch.stack((fine[rows], stage.residual[rows], stage.seed.remaining[rows]), 1).cpu().numpy()
+    results = [_exact_row(matrix, *vectors, coefficient, s0)
+               for vectors, coefficient in zip(inputs, alpha[rows, 0].tolist(), strict=True)]
+    values, gradients = map(fine.new_tensor, zip(*results, strict=True))
+    return rows, values, gradients
+
+
+def amplitude_face(stage, fine, direction, choices, s0, weight, *, return_extreme=False):
     """w times unit pseudo-Huber. Keep masked rows in the batch denominator."""
-    fields = _labels(stage, fine, direction, choices, s0)
+    fields, alpha = _labels(stage, fine, direction, choices, s0)
     fields["w"] = weight
     norm = direction.force_norm
     base = torch.where(norm.detach() > 0., norm.detach(), 1.)
@@ -188,20 +229,15 @@ def amplitude_face(stage, fine, direction, choices, s0, weight):
         raise FloatingPointError("Unrepresentable R3.2 amplitude weight or loss")
     fields["z"] = z
     fields = {key: value[:, 0] for key, value in fields.items()}
-    if fine.requires_grad and torch.is_grad_enabled():
-        rows = extreme_rows(direction, fields)
-        if rows.numel():
-            # Keep the original value and replay its first differential.
-            # Scale at the input, so backward applies A.T before any small
-            # scalar. Eight power-of-two pieces cover the combined exponent
-            # of six FP64 factors without materializing a zero or infinite ratio.
-            unit, mantissa, shift = extreme_scale(direction, fields, rows, s0)
-            part = torch.div(shift, 8, rounding_mode="trunc")
-            power = torch.ldexp(torch.ones_like(mantissa), part)
-            delta = (fine[rows] - fine[rows].detach()) * torch.ldexp(mantissa, shift - 7 * part)
-            for _ in range(7):
-                delta = delta * power
-            image = _apply(stage.physics.operator, delta)
-            increment = (unit * image).sum(1, keepdim=True)
-            loss = loss.index_copy(0, rows, loss[rows].detach() + increment)
+    rows, values, gradient = _exceptional(stage, fine, direction, fields, alpha, s0)
+    if rows.numel():
+        for i, key in enumerate(("s", "target", "w", "z", "share")):
+            fields[key] = fields[key].index_copy(0, rows, values[:, i])
+        # Replay the first differential only. The exact action has already
+        # accounted for the full transpose, including off-direction columns.
+        delta = fine[rows] - fine[rows].detach()
+        replay = values[:, -1:] + (gradient * delta).sum(1, keepdim=True)
+        loss = loss.index_copy(0, rows, replay)
+    if return_extreme:
+        return loss[:, 0], fields, rows, gradient
     return loss[:, 0], fields

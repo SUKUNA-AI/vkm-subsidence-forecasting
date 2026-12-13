@@ -304,3 +304,57 @@ def test_lossy_work_normalization_masks_only_ambiguous_label():
         broken = [replace(decisions[0], reason=reason), decisions[1]]
         with pytest.raises(ArithmeticError, match=reason):
             obj.amplitude_terms(stage, h, broken, S0)
+
+
+@pytest.mark.parametrize("ae,be,de,re", [
+    (-900, 600, 0, -160), (-901, 600, 0, -160), (-920, 600, 0, -160),
+    (-740, 1000, -334, 0), (-739, 1000, -334, 0), (-688, 1000, -334, 0),
+])
+@pytest.mark.parametrize("sparse_host", [False, True])
+def test_extreme_transpose_and_subnormal_slope(ae, be, de, re, sparse_host):
+    from scipy.sparse import csr_matrix
+
+    a, b, d, r = (2.**e for e in (ae, be, de, re))
+    stage, h = _problem([[a, a, a, a], [a, b, 0, 0], [a, 0, b, 0], [a, 0, 0, b]],
+                        [[r] * 4], [[-d, 0., 0., 0.]])
+    if sparse_host:
+        stage.matrix = csr_matrix(stage.matrix)
+    config = (S0, 1.)
+    choices = []
+    result, terms = obj.r32_bundle(stage, h, decisions=choices, amplitude=config)
+    assert choices[0].reason == "NONPOSITIVE_RESIDUAL_SLOPE"
+    loss, diag = obj.amplitude_terms(stage, h, choices, S0)
+    # Independent closed form for this SPD family, including the coordinates
+    # orthogonal to h. The small slope must survive multiplication by b.
+    with localcontext() as ctx:
+        ctx.prec = 420
+        s = D(2)**(ae + de - re)
+        z = (1 + s / D(S0)).ln()
+        common = -z / (4 * (1 + z*z).sqrt() * (D(a)*D(d) + D(S0)*D(r)))
+        other = float(common * (D(a) + D(b)))
+        reference = h.new_tensor([[float(common * 4 * D(a)), other, other, other]])
+    assert diag["mask"].item() and diag["z"].item() == pytest.approx(float(z), rel=1e-14, abs=0.)
+    assert other != 0. and math.isfinite(other)
+    for candidate in (torch.autograd.grad(loss.sum(), h)[0],
+                      torch.autograd.grad(terms[2].sum(), h, retain_graph=True)[0],
+                      obj.amplitude_derivative(stage, h, choices, S0),
+                      obj.r32_derivative(stage, h, decisions=choices, amplitude=config)[2]):
+        torch.testing.assert_close(candidate, reference, rtol=2e-14, atol=5e-324)
+    if de == 0:
+        total, = torch.autograd.grad(result[0].sum(), h)
+        torch.testing.assert_close(total[0, 1:], reference[0, 1:] - .125, rtol=2e-14, atol=0.)
+
+
+def test_extreme_mixed_batch_uses_full_skew_transpose():
+    stage, h = _problem([[1., .375], [.25, 4.]], [[1., 1.]] * 3,
+                        [[k, k / 8] for k in (-2.**-300, 1., 2.**300)])
+    choices = obj._select(stage, h)
+    _check(stage, h, choices, S0, precision=250)
+
+
+def test_unrepresentable_extreme_gradient_is_fatal():
+    stage, h = _problem([[1.]], [[1.]], [[-1e-310]])
+    choices = obj._select(stage, h)
+    assert choices[0].reason == "NONPOSITIVE_RESIDUAL_SLOPE"
+    with pytest.raises(FloatingPointError, match="gradient"):
+        obj.amplitude_terms(stage, h, choices, 5e-324)
