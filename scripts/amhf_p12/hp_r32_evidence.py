@@ -26,6 +26,11 @@ SUPERVISOR = "0b82b3d64f37ae8126b1e0174cd67ca910234d3fb9aa58371d03f056976f9224"
 NATIVE = "650519bd5329b6958b94d395a14b08f9128fe133cd9bb00b4d0c44b0077ac83a"
 
 
+def zero_count(value):
+    """JSON booleans must never certify a zero return code or update count."""
+    return type(value) is int and value == 0
+
+
 def jobs(root, read, head, files):
     for job, mode in MODES.items():
         program = read(job + "/PROGRAM.json")
@@ -59,7 +64,7 @@ def native_interval(read, head):
     interval = read("interval/interval/receipt.json")
     native = read("native/RESULT.json")
     cases = json.dumps(sorted(native["tests"]), separators=(",", ":")).encode()
-    if (native["status"] != 0 or hashlib.sha256(cases).hexdigest() != NATIVE
+    if (not zero_count(native["status"]) or hashlib.sha256(cases).hexdigest() != NATIVE
             or interval["status"] != "PASS_B16_THREE_WAY_PHYSICAL_INTERVAL"
             or interval["promotion"] is not False or interval["head"] != head
             or interval["checkpoint_sha256"] != R31_WEIGHTS
@@ -95,13 +100,16 @@ def trace(path, order, worst):
                 if not row:
                     raise ValueError("Incomplete R3.2 screen trace")
                 offset, index, loader, recipes, errors, checks = json.loads(row)
-                if ((offset, index, loader, recipes) != (i, j, micro["loader"], micro["recipes"])
+                if (any(type(v) is not int for v in (offset, index, loader, *(x["index"] for x in checks)))
+                        or (offset, index, loader, recipes) != (i, j, micro["loader"], micro["recipes"])
                         or len(checks) != 2 or [v["index"] for v in checks] != [0, 1]
                         or [v["compensated"] for v in checks] != errors
-                        or any(len(e) != 2 or not all(0 <= v < c.STRICT_LIMIT for v in e) for e in errors)):
+                        or any(len(e) != 2 or not all(type(v) in (float, int) and 0 <= v < c.STRICT_LIMIT
+                                                     for v in e)
+                               for e in errors + [v["compensated"] for v in checks])):
                     raise ValueError("Unverified R3.2 microbatch")
                 maximum = max(maximum, *(max(e) for e in errors))
-        if stream.read() or maximum != worst:
+        if stream.read() or type(worst) not in (int, float) or maximum != worst:
             raise ValueError("Inconsistent R3.2 screen maximum or count")
 
 
@@ -129,10 +137,10 @@ def probes(read, weights, order):
     cold = read("calibration/COLD.json")
     offsets, witnesses = calibration_groups([[(m["loader"], m["indices"]) for m in g] for g in order])
     expected = set(map(str, witnesses))
-    if (fit["status"] != "DIAGNOSTIC" or fit["optimizer_updates"] != 0 or fit["weights"] != weights
+    if (fit["status"] != "DIAGNOSTIC" or not zero_count(fit["optimizer_updates"]) or fit["weights"] != weights
             or fit["source"] != R31_WEIGHTS or fit["scratch_first_steps"] != 8
             or set(fit["groups"]) != expected or set(cold) != expected or "42" not in expected
-            or profile["status"] != "PROFILED_NO_TRAINING" or profile["optimizer_updates"] != 0
+            or profile["status"] != "PROFILED_NO_TRAINING" or not zero_count(profile["optimizer_updates"])
             or profile["optimizer_state_empty"] is not True or profile["repeat_exact"] is not True
             or profile["diagnostic_model"] != weights or profile["offsets"] != [0, 42]
             or calibration["status"] != "CALIBRATED_NO_TRAINING" or calibration["rows"] != 512

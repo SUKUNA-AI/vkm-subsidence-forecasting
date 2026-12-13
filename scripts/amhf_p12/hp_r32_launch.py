@@ -223,7 +223,7 @@ def evidence(root, head):
         files.setdefault(key, c.sha(path))
         return _pinned(path, files[key])
 
-    from scripts.amhf_p12.hp_r32_evidence import jobs, native_interval
+    from scripts.amhf_p12.hp_r32_evidence import jobs, native_interval, zero_count
     jobs(root, read, head, files)
     native_interval(read, head)
     for mode, arm in read("interval/interval/receipt.json")["arms"].items():
@@ -238,22 +238,23 @@ def evidence(root, head):
         _equal(diagnostic["route"], identity["route"], "Wrong diagnostic route")
     calibration = read("calibration/RESULT.json")
     active = read("calibration/ACTIVE.json")
-    if (calibration["optimizer_updates"] != 0 or calibration["optimizer_state_empty"] is not True
+    if (not zero_count(calibration["optimizer_updates"]) or calibration["optimizer_state_empty"] is not True
             or calibration["diagnostic_model"] != WEIGHTS or calibration["repeat_exact"] is not True
             or calibration["active_groups"] != len(active) or len(active) != 64
             or calibration["evidence"]["ACTIVE.json"] != files["calibration/ACTIVE.json"]):
         raise ValueError("Unqualified active calibration")
     screen = read("screen/RESULT.json")
     files["screen/screen.jsonl"] = c.sha(root / "screen/screen.jsonl")
-    if (screen["status"] != "INPUT_DIAGNOSTIC" or screen["start"] != 0 or screen["end"] != 512 or screen["count"] != 4096 or screen["rejected"]
-            or screen["optimizer_updates"] != 0 or screen["trace_sha256"] != files["screen/screen.jsonl"]):
+    if (screen["status"] != "INPUT_DIAGNOSTIC" or not zero_count(screen["start"])
+            or screen["end"] != 512 or screen["count"] != 4096 or not zero_count(screen["rejected"])
+            or not zero_count(screen["optimizer_updates"]) or screen["trace_sha256"] != files["screen/screen.jsonl"]):
         raise ValueError("Incomplete R3.2 input screen")
     rows = read("warm/ROWS.json")
     dry = read("warm/RESULT.json")
     if (dry["status"] != "VERIFIED_ZERO_UPDATES" or dry["check_zero_repeat"] is not True
             or dry["weights"] != WEIGHTS or dry["source_sha256"] != R31_WEIGHTS
             or dry["same_warm"] != 120 or dry["rows"] != 120 or dry["authorization"] is not False
-            or dry["reason_only_changes"] != 3 or dry["optimizer_updates"] != 0
+            or dry["reason_only_changes"] != 3 or not zero_count(dry["optimizer_updates"])
             or dry["rows_sha256"] != files["warm/ROWS.json"]):
         raise ValueError("No matching step-zero preflight")
     read("warm/GATE.json")

@@ -192,3 +192,9 @@ def test_empty_program_is_not_a_qualification(tmp_path):
     from scripts.amhf_p12.hp_r32_evidence import jobs
     with pytest.raises(ValueError, match="Unqualified"):
         jobs(tmp_path, lambda _: {}, "head", {})
+
+
+@pytest.mark.parametrize("bad", [False, True, 0., None, "0"])
+def test_receipt_requires_numeric_integer_zero(bad):
+    from scripts.amhf_p12.hp_r32_evidence import zero_count
+    assert zero_count(0) and not zero_count(bad)
