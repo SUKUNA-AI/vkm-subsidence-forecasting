@@ -226,6 +226,9 @@ def evidence(root, head):
     from scripts.amhf_p12.hp_r32_evidence import jobs, native_interval
     jobs(root, read, head, files)
     native_interval(read, head)
+    for mode, arm in read("interval/interval/receipt.json")["arms"].items():
+        if files[f"interval/interval/{mode}/receipt.json"] != arm["receipt_sha256"]:
+            raise ValueError("Wrong B16 arm hash")
     identity = read("warm/IDENTITY.json")
     if (identity["head"] != head or identity["model_hash"] != WEIGHTS
             or identity["source_checkpoint"] != R31_WEIGHTS):
@@ -242,15 +245,18 @@ def evidence(root, head):
         raise ValueError("Unqualified active calibration")
     screen = read("screen/RESULT.json")
     files["screen/screen.jsonl"] = c.sha(root / "screen/screen.jsonl")
-    if (screen["start"] != 0 or screen["end"] != 512 or screen["count"] != 4096 or screen["rejected"]
+    if (screen["status"] != "INPUT_DIAGNOSTIC" or screen["start"] != 0 or screen["end"] != 512 or screen["count"] != 4096 or screen["rejected"]
             or screen["optimizer_updates"] != 0 or screen["trace_sha256"] != files["screen/screen.jsonl"]):
         raise ValueError("Incomplete R3.2 input screen")
     rows = read("warm/ROWS.json")
     dry = read("warm/RESULT.json")
-    if (dry["status"] != "VERIFIED_ZERO_UPDATES" or dry["optimizer_updates"] != 0
+    if (dry["status"] != "VERIFIED_ZERO_UPDATES" or dry["check_zero_repeat"] is not True
+            or dry["weights"] != WEIGHTS or dry["source_sha256"] != R31_WEIGHTS
+            or dry["same_warm"] != 120 or dry["rows"] != 120 or dry["authorization"] is not False
+            or dry["reason_only_changes"] != 3 or dry["optimizer_updates"] != 0
             or dry["rows_sha256"] != files["warm/ROWS.json"]):
         raise ValueError("No matching step-zero preflight")
-    files["warm/GATE.json"] = c.sha(root / "warm/GATE.json")
+    read("warm/GATE.json")
     return identity, rows, calibration, active, files
 
 
@@ -278,6 +284,11 @@ def release(root, kit, request_sha):
         raise ValueError("Stale tree")
     check_rows(rows, warm)
     dry = _pinned(root / "warm/RESULT.json", files["warm/RESULT.json"])
+    from scripts.amhf_p12.hp_r32_gates import check_slice
+    gate = check_slice(rows, rows, original)
+    _equal(read("warm/GATE.json"), gate, "Unverified warm control")
+    _equal(dry["checks"], gate["checks"], "Inconsistent warm vetoes")
+    _equal(dry["standalone"], gate["standalone"], "Inconsistent standalone")
     _equal(dry["scheduler"], old["scheduler"], "Changed fresh schedule")
     _equal(dry["checks"]["original"], old["controls"]["initial_legacy_vetoes"], "Changed raw vetoes")
     offsets, witnesses = calibration_groups([[(m["loader"], m["indices"]) for m in g] for g in order])

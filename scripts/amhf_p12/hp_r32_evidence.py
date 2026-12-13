@@ -12,6 +12,16 @@ from scripts.amhf_p12.hp_r3_fit import calibration_groups
 
 MODES = dict(screen="signals", calibration="calibrate", warm="warm", native="applicable",
              fit="fit", profile="profile", interval="interval")
+DRIVERS = {
+    "screen": "c8d24c1d2be070755daa56dd9f674cbfb66bb21b6dfb649075112047254e9b80",
+    "calibration": "2aa25a6c08bcced116e619d2f3f362a8eaf1f122abdb4ab8538d1fcbbd8eb0ad",
+    "warm": "a7140999582c062a4fd1e423958b792632c8badfdc448ba5d36807ba19bab813",
+    "native": "f37c021e8edc7a7a9a7e60ee649273a5e09e9b41bac454dab52faa045883bc2c",
+    "fit": "745fc4909019708ecab0ff7638ebb420824d883d665a1cd2149c5a2e8f444417",
+    "profile": "27c8ca5e68100a46b0ce083be477054a430b9732ca3a1ae1129ea6bd647e5103",
+    "interval": "8fc1575f73fc0bbbff596f1a125fc87720ae54e257d03c7602f5a149603da997"
+}
+SUPERVISOR = "0b82b3d64f37ae8126b1e0174cd67ca910234d3fb9aa58371d03f056976f9224"
 # Exact 68-case native inventory: 67 PASS, CUDA graph on CPU alone is inapplicable.
 NATIVE = "650519bd5329b6958b94d395a14b08f9128fe133cd9bb00b4d0c44b0077ac83a"
 
@@ -20,7 +30,13 @@ def jobs(root, read, head, files):
     for job, mode in MODES.items():
         program = read(job + "/PROGRAM.json")
         receipt = read(job + "/RECEIPT.json")
-        if (receipt["head"] != head or receipt["status"] != "PASS" or receipt["exit_code"] != 0
+        required = {"schema", "mode", "argv", "head", "cwd", "launcher_sha256", "driver_sha256",
+                    "proof_sha256", "checkpoint_sha256", "question", "timeout_s", "stop", "acceptance",
+                    "llm_usage", "old_state", "no_training"}
+        if (set(program) != required or receipt["launcher_sha256"] != SUPERVISOR
+                or receipt["driver_sha256"] != DRIVERS[job] or receipt["old_state"] != "read_only"
+                or type(receipt["exit_code"]) is not int or receipt["gpu"]["vram_free_mib"] < 9216
+                or receipt["head"] != head or receipt["status"] != "PASS" or receipt["exit_code"] != 0
                 or receipt["mode"] != mode or receipt["schema"] != "amhf.r32.verify/1"
                 or any(receipt[k] != v for k, v in program.items())
                 or receipt["no_training"] is not True or receipt["checkpoint_sha256"] != R31_WEIGHTS
@@ -51,6 +67,23 @@ def native_interval(read, head):
                 r32_neural="WARM_ITERATIVE", r32_classical="R32_CLASSICAL_ITERATIVE",
                 r32_schur="REFERENCE_DIRECT_NATIVE")):
         raise ValueError("Missing B16 or native qualification")
+    modes = ["r32_neural", "r32_classical", "r32_schur"]
+    pairs = {f"{a}_vs_{b}" for i, a in enumerate(modes) for b in modes[i+1:]}
+    phases = ["FULL", "HALF1", "HALF2"]
+    if interval["order"] != modes or set(interval["comparison"]) != pairs:
+        raise ValueError("Incomplete B16 controls")
+    for mode in modes:
+        row = read(f"interval/interval/{mode}/receipt.json")
+        arm = interval["arms"][mode]
+        if (row["arm"] != mode or row["status"] != "PASS_B16_PHYSICAL_INTERVAL"
+                or row["verdict"]["status"] != "PASS" or row["verdict"]["errors"] != []
+                or row["route"] != arm["route"] or row["learned_accepted"] is not (mode == modes[0])
+                or row["learned_accepted"] != arm["learned_accepted"]
+                or [p["phase"] for p in row["phase_receipts"]] != phases):
+            raise ValueError("Contradictory physical receipt")
+    for pair in interval["comparison"].values():
+        if set(pair["phases"]) != set(phases) or pair["causal_HALF2"] is not True:
+            raise ValueError("Missing B16 phase comparison")
 
 
 def trace(path, order, worst):
@@ -70,6 +103,22 @@ def trace(path, order, worst):
                 maximum = max(maximum, *(max(e) for e in errors))
         if stream.read() or maximum != worst:
             raise ValueError("Inconsistent R3.2 screen maximum or count")
+
+
+def _checked_witness(row, *, cold):
+    values = row["components"]
+    a, b = values["orientation_norm"], values["certified_norm"]
+    cos = values["cosine"]
+    for value in (a, b, row["vjp_error"], row["modal_error"], row["mechanical_error"], row["grad_norm"]):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError("Invalid derivative evidence")
+    if cos is not None and (type(cos) not in (int, float) or not -1 <= cos <= 1):
+        raise ValueError("Invalid gradient cosine")
+    _witness(row, cold=cold)
+    expected = math.sqrt(a*a + b*b + 2*a*b*(cos or 0.)) / 2
+    # Analytic VJP vs autograd is subject to the same existing 5e-6 contract.
+    if not math.isclose(row["grad_norm"], expected, rel_tol=5e-6):
+        raise ValueError("Inconsistent component norms")
 
 
 def probes(read, weights, order):
@@ -92,10 +141,10 @@ def probes(read, weights, order):
     for pos, group in active.items():
         check_update(group, math.inf)
         if pos in expected:
-            _witness(cold[pos], cold=True)
-            _witness(group, cold=False)
+            _checked_witness(cold[pos], cold=True)
+            _checked_witness(group, cold=False)
             fresh = fit["groups"][pos]["stats"]
-            _witness(fresh, cold=False)
+            _checked_witness(fresh, cold=False)
             compare(group, fresh)
     for mode in ("ordinary", "attribution", "witness"):
         groups = profile["passes"][mode]["groups"]
@@ -103,11 +152,14 @@ def probes(read, weights, order):
             raise ValueError("Missing profile group")
         for pos, group in groups.items():
             if mode == "witness":
-                _witness(group["stats"], cold=False)
+                _checked_witness(group["stats"], cold=False)
             compare(active[pos], group["stats"])
 
 
 def compare(reference, measured):
-    for key in ("gradient_sha256", "losses_sha256", "grad_norm", "alpha_positive", "ray_microbatches"):
+    for key in ("gradient_sha256", "losses_sha256", "grad_norm", "alpha_positive", "ray_microbatches",
+                "orientation", "certified", "loss", "raw_q2", "guard_q2"):
         if reference[key] != measured[key]:
             raise ValueError(f"Failed deterministic replay: {key}")
+    if "components" in measured and reference["components"] != measured["components"]:
+        raise ValueError("Component replay changed")

@@ -173,3 +173,22 @@ def test_native_empty_pass_is_not_qualification():
     from scripts.amhf_p12.hp_r32_evidence import native_interval
     with pytest.raises(ValueError):
         native_interval(lambda name: dict(tests=[], status=0), "h")
+
+
+@pytest.mark.parametrize("bad", [False, 1., float("nan")])
+def test_bad_proof_cannot_pass_even_with_matching_hashes(bad):
+    from scripts.amhf_p12.hp_r32_evidence import _checked_witness
+    row = dict(modal_error=0., mechanical_error=0., vjp_error=bad, grad_norm=1.,
+               live_blocks=["network"], alpha_positive=1,
+               components=dict(orientation_norm=1., certified_norm=1., cosine=1.))
+    with pytest.raises((ValueError, FloatingPointError)):
+        _checked_witness(row, cold=False)
+    row.update(vjp_error=0., grad_norm=4.)
+    with pytest.raises(ValueError, match="component norms"):
+        _checked_witness(row, cold=False)
+
+
+def test_empty_program_is_not_a_qualification(tmp_path):
+    from scripts.amhf_p12.hp_r32_evidence import jobs
+    with pytest.raises(ValueError, match="Unqualified"):
+        jobs(tmp_path, lambda _: {}, "head", {})
