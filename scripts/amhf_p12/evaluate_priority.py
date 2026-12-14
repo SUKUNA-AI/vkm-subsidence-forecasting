@@ -9,7 +9,9 @@ from time import perf_counter
 import numpy as np
 from scipy.stats import rankdata
 
-from vkm_world.representations.world0.microkernel_priority import Context, Partition, observe, ranking
+from vkm_world.representations.world0.microkernel_priority import (
+    Advisory, Context, Partition, checked_array, digest, observe, ranking,
+)
 from vkm_world.representations.world0.physical_schur import SchurIdentity
 
 
@@ -34,7 +36,7 @@ def _membership(values, threshold, k):
 
 def compare(ids, truth, score, fractions=(.05, .1, .2)):
     """Eligible rows only. Expected overlap randomizes each boundary tie independently."""
-    y, x = np.asarray(truth, dtype=float), np.asarray(score, dtype=float)
+    y, x = checked_array(truth), checked_array(score)
     a, b = ranking(ids, y), ranking(ids, x)
     if not len(ids) or not np.isclose(y.sum(), 1., rtol=1e-12, atol=1e-14):
         raise ValueError("Expected normalized positive teacher mass")
@@ -55,7 +57,7 @@ def compare(ids, truth, score, fractions=(.05, .1, .2)):
 
 
 def decoded_pair(model, stage, synchronize):
-    """Same FP32 graph and FP64 native lift as r3_addition, including the classical seed.
+    """Same graph policy and FP64 native lift as r3_addition, including the classical seed.
 
     The caller owns the frozen session, lease, eval/no_grad and production graph contexts.
     No teacher, completion solve, promotion, or physical acceptance here.
@@ -73,11 +75,26 @@ def decoded_pair(model, stage, synchronize):
     delta = stage.physics.lift_action(local + overlap)
     fine = stage.balance.complement(delta)
     raw = stage.seed.displacement + fine
-    if raw.shape != stage.start.shape or raw.dtype != torch.float64 or not bool(torch.isfinite(raw).all()):
-        raise FloatingPointError("Invalid native output")
+    if raw.shape != stage.start.shape or raw.dtype != torch.float64:
+        raise ValueError("Wrong native carrier or precision")
     effective = (stage.start + raw) - stage.start
+    valid = torch.isfinite(effective).all(1) & torch.isfinite(fine).all(1)
     synchronize()
-    return effective, fine, dict(forward_s=middle-start, decode_s=perf_counter()-middle)
+    return effective, fine, dict(forward_s=middle-start, decode_s=perf_counter()-middle,
+                                 valid_rows=valid.tolist())
+
+
+def resolve_proposal(partition, expected, actual, proposal, goals, jacobi):
+    """Return conditional status and the effective diagnostic ranking on the same rows."""
+    candidate = observe(partition, expected, actual, proposal, goals=goals)
+    if candidate.status == "STALE":
+        raise ValueError("Invalid comparison binding")
+    if candidate.scores is not None:
+        return candidate, candidate.scores
+    fallback = observe(partition, expected, actual, jacobi, goals=goals)
+    if fallback.scores is None:
+        raise ValueError("No qualified fallback")
+    return candidate, fallback.scores
 
 
 def _context(spec):
@@ -91,12 +108,17 @@ def main():
     parser.add_argument("receipt", type=Path)
     args = parser.parse_args()
     start = perf_counter()
-    expected = _context(json.loads(args.binding.read_bytes()))
+    binding = json.loads(args.binding.read_bytes())
+    expected = _context(binding["context"])
     with np.load(args.proposal, allow_pickle=False) as data:
         part = Partition(tuple(data["ids"].tolist()), data["owner"], data["diagonal"],
                          tuple(data["mandatory"].tolist()))
         actual = _context(json.loads(str(data["context"].item())))
-        out = observe(part, expected, actual, data["correction"], goals=data.get("goals"))
+        correction, goals = data["correction"], data.get("goals")
+        if binding["payload_sha"] != digest(correction, goals):
+            out = Advisory("STALE_PAYLOAD", part.mandatory, ())
+        else:
+            out = observe(part, expected, actual, correction, goals=goals)
     result = dict(status=out.status, mandatory=out.mandatory, optional=out.optional,
                   context=asdict(actual), expected=asdict(expected), ids=part.ids,
                   phase="offline", owner_type="algebraic", seconds=perf_counter()-start)

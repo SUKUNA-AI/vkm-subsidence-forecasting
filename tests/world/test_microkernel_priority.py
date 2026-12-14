@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 
-from scripts.amhf_p12.evaluate_priority import compare, main, validate_split
+from scripts.amhf_p12.evaluate_priority import compare, decoded_pair, main, resolve_proposal, validate_split
 from vkm_world.representations.world0.microkernel_priority import (
     Context, Partition, aggregate, digest, observe, ranking,
 )
@@ -122,16 +122,63 @@ def test_lineage_and_protected_splits():
 def test_offline_cli_ignores_future_values(tmp_path, monkeypatch):
     p, ctx = fixture()
     binding = tmp_path / "input.json"
-    binding.write_text(json.dumps(asdict(ctx)))
+    binding.write_text(json.dumps(dict(context=asdict(ctx), payload_sha=digest(np.arange(4.), None))))
     records = []
     for k in (0, 1):
         inputs, output = tmp_path / "p.npz", tmp_path / f"{k}.json"
-        np.savez(inputs, **vars(p), context=binding.read_text(), correction=np.arange(4.), future=np.ones(4)*k)
+        np.savez(inputs, **vars(p), context=json.dumps(asdict(ctx)), correction=np.arange(4.), future=np.ones(4)*k)
         monkeypatch.setattr(sys, "argv", ["cli", str(binding), str(inputs), str(output)])
         assert main() == 0
         record = json.loads(output.read_text())
         records.append((record["optional"], record["share"]))
     assert records[0] == records[1]
+    for k, payload in enumerate((dict(correction=np.ones(4)), dict(correction=np.arange(4.), goals=np.ones((1, 4))))):
+        output = tmp_path / f"changed{k}.json"
+        np.savez(inputs, **vars(p), context=json.dumps(asdict(ctx)), **payload)
+        monkeypatch.setattr(sys, "argv", ["cli", str(binding), str(inputs), str(output)])
+        assert main() == 2 and json.loads(output.read_text())["status"] == "STALE_PAYLOAD"
+
+
+def test_masked_payloads_never_contribute():
+    p, ctx = fixture()
+    masked = np.ma.array(np.ones(4), mask=[0, 0, 1, 0])
+    assert observe(p, ctx, ctx, masked).scores is None
+    assert observe(p, ctx, ctx, np.ones(4), goals=masked[None, :]).scores is None
+    for key in ("owner", "diagonal"):
+        with pytest.raises(ValueError):
+            replace(p, **{key: np.ma.array(getattr(p, key), mask=masked.mask)})
+    with pytest.raises(ValueError):
+        ranking(list("abcd"), masked)
+
+
+def test_invalid_neural_row_isolated_from_valid_neighbor():
+    from types import SimpleNamespace
+    import torch
+
+    p, ctx = fixture()
+    x = torch.zeros((2, 4), dtype=torch.float64)
+    stage = SimpleNamespace(start=x, r32=True, seed=SimpleNamespace(displacement=x),
+                            physics=SimpleNamespace(lift_action=lambda a: a),
+                            balance=SimpleNamespace(complement=lambda a: a), carrier=None, packed=None)
+
+    def model(*args, **kwargs):
+        delta = torch.ones_like(x)
+        delta[1, 2] = torch.nan
+        return delta, x
+
+    model.training = False
+    with torch.no_grad():
+        raw, _, timing = decoded_pair(model, stage, lambda: None)
+    assert timing["valid_rows"] == [True, False]
+    assert observe(p, ctx, ctx, raw[0].numpy()).scores is not None
+    assert observe(p, ctx, ctx, raw[1].numpy()).scores is None
+    jacobi = np.arange(4.)
+    pairs = [resolve_proposal(p, ctx, ctx, row.numpy(), None, jacobi) for row in raw]
+    assert pairs[0][1] is pairs[0][0].scores
+    np.testing.assert_array_equal(pairs[1][1].eta, aggregate(p, jacobi).eta)
+    assert sum(a.scores is None for a, _ in pairs) == 1
+    with pytest.raises(ValueError):
+        resolve_proposal(p, ctx, replace(ctx, map_sha="1"*64), raw[0].numpy(), None, jacobi)
 
 
 def test_coarse_residual_can_vanish_while_spatial_error_remains():

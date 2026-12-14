@@ -28,10 +28,17 @@ class Context:
             raise ValueError("Incomplete priority binding")
 
 
+def checked_array(value):
+    if np.ma.is_masked(value):
+        raise ValueError("Missing or masked input")
+    return np.asarray(value)
+
+
 def digest(*values):
     h = hashlib.sha256()
     for item in values:
         if isinstance(item, np.ndarray):
+            item = checked_array(item)
             if item.dtype.hasobject:
                 raise ValueError("Not a numeric binding")
             h.update(str((item.shape, item.dtype.str)).encode())
@@ -53,7 +60,7 @@ class Partition:
     def __post_init__(self):
         ids = tuple(self.ids)
         mandatory = tuple(self.mandatory)
-        index, d = np.asarray(self.owner), np.asarray(self.diagonal)
+        index, d = checked_array(self.owner), checked_array(self.diagonal)
         if (not ids or len(set(ids)) != len(ids) or not all(isinstance(s, str) and s.strip() for s in ids)
                 or len(set(mandatory)) != len(mandatory) or not set(mandatory) <= set(ids)
                 or index.ndim != 1 or index.dtype.kind not in "iu" or np.any(index >= len(ids))
@@ -82,7 +89,7 @@ class Partition:
         """Invert the actual packed permutation, never the overlapping patches."""
         blocks = domain.mechanics
         decoder = blocks.decoder
-        row = np.asarray(domain.permuted_rows)
+        row = checked_array(domain.permuted_rows)
         n = len(row)
         lift = decoder.lift
         if (row.dtype.kind not in "iu" or row.shape != (n,) or not np.array_equal(np.sort(row), np.arange(n))
@@ -111,7 +118,7 @@ class Scores:
 
 def aggregate(partition, correction, goals=None):
     """Absolute eta and eligible shares in FP64. Reject unresolved arithmetic."""
-    v = np.asarray(correction)
+    v = checked_array(correction)
     d, index = partition.diagonal, partition.owner
     if v.shape != d.shape or v.dtype != np.float64 or not np.isfinite(v).all():
         raise ValueError("Expected a finite native FP64 displacement")
@@ -136,7 +143,7 @@ def aggregate(partition, correction, goals=None):
             raise FloatingPointError("UNRESOLVED")
         signed = None
         if goals is not None:
-            g = np.asarray(goals)
+            g = checked_array(goals)
             if (g.ndim != 2 or not len(g) or g.shape[1] != len(v)
                     or g.dtype != np.float64 or not np.isfinite(g).all()):
                 raise ValueError("Invalid native covectors")
@@ -151,7 +158,7 @@ def aggregate(partition, correction, goals=None):
 
 def ranking(ids, values):
     """Descending score and ascending stable ID. Ties are exact in the declared representation."""
-    a = np.asarray(values)
+    a = checked_array(values)
     if a.shape != (len(ids),) or a.dtype.kind not in "uif" or not np.isfinite(a).all() or np.any(a < 0):
         raise ValueError("Invalid ranking")
     return np.lexsort((np.asarray(ids), -a.astype(np.float64)))
@@ -170,7 +177,8 @@ def observe(partition, expected, actual, proposal=None, *, goals=None):
     mandatory = partition.mandatory
     if proposal is None:
         return Advisory("OFF", mandatory, ())
-    if not isinstance(expected, Context) or actual != expected or actual.map_sha != partition.sha:
+    if (not isinstance(expected, Context) or not isinstance(actual, Context)
+            or actual != expected or actual.map_sha != partition.sha):
         return Advisory("STALE", mandatory, ())
     try:
         score = aggregate(partition, proposal, goals)
