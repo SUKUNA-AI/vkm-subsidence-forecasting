@@ -8,6 +8,7 @@ import torch
 from scripts.amhf_p12 import hp_coverage, hp_r32_gates as gates, hp_r3_campaign as c
 from scripts.amhf_p12.hp_r3_steps import ordered_inputs, prepare_stage, loss_components
 from scripts.amhf_p12.hp_storage import STRICT_LIMIT
+from scripts.amhf_p12.hp_focus import recipe_from_metadata
 from scripts.amhf_p12.sparse_train import clip_fp64_gradients
 from vkm_world.representations.world0.r32_ray import is_fatal_ray_reason
 
@@ -25,7 +26,9 @@ def rows_for(batch, micro, excluded):
                 or row['split'] != 'train' or not row['eligible_for_training']
                 or not row['stage_certificate']['resolved']):
             raise ValueError('Unbound, held out or unresolved TRAIN recipe')
-        actual.append(hp_coverage._presentation(dict(row, operator_id=batch.family.record['operator_id'])))
+        tags = recipe_from_metadata(micro['loader'], index, row).tags
+        actual.append(hp_coverage._presentation(dict(row, operator_id=batch.family.record['operator_id'],
+                                                     focus_tags=[tag for tag in tags if tag != 'goal'])))
     if len(actual) != 2:
         raise ValueError('Incomplete pair')
     return actual

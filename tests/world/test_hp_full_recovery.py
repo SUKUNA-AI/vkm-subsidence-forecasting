@@ -124,3 +124,18 @@ def test_quarantine_cannot_mask_reanchoring_failure():
         qualified_teacher(torch.tensor([[2e-10, 2e-10], [0., 2e-10]], dtype=torch.float64))
     with pytest.raises(FloatingPointError):
         qualified_teacher(torch.tensor([[2e-10, 2e-10], [0., float('nan')]], dtype=torch.float64))
+
+
+def test_actual_ledger_has_focus_tags_and_monitor_exclusion():
+    from scripts.amhf_p12.hp_full_step import rows_for
+    def metadata(i):
+        return dict(recipe_id=str(i), parent_id='p'+str(i), carrier='B10', origin='interface',
+                    split='train', eligible_for_training=True, stage=0, stage_id='0',
+                    stage_certificate=dict(resolved=True, original_closure_stage_relative=0., stage_rhs_norm=.1),
+                    readback=dict(rhs_norm=2.))
+    batch = SimpleNamespace(family=SimpleNamespace(sample_metadata=metadata, record={'operator_id':'A'}))
+    micro = dict(indices=[0,1], recipes=['0','1'], parents=['p0','p1'], loader=1)
+    rows = rows_for(batch, micro, set())
+    assert rows[0]['rare_tags'] == ['interface_krylov','small_stage']
+    with pytest.raises(ValueError):
+        rows_for(batch, micro, {'p1'})
