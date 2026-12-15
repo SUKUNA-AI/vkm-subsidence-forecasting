@@ -47,6 +47,15 @@ def stamp_transfer(batch, indices):
                 bytes=device.numel()*device.element_size(), d2h_and_check_s=stamp()-end)
 
 
+def qualified_teacher(bounds):
+    if (bounds.shape != (2, 2) or not torch.isfinite(bounds).all() or bool((bounds < 0).any())):
+        raise FloatingPointError('Nonfinite verifier or incorrect certification shape')
+    good = bounds < STRICT_LIMIT
+    if bool((good[:, 0] & ~good[:, 1]).any()):
+        raise ArithmeticError('Re-anchoring violated closure')
+    return bool(good.all())
+
+
 def measure(session, plan, excluded, tick):
     """Compute one candidate gradient. Caller alone may commit, after all checks."""
     amplitude = gates.session_amplitude(session)
@@ -76,15 +85,10 @@ def measure(session, plan, excluded, tick):
             times['prepare_anchor_s'] += t1-t0
             with torch.no_grad():
                 bounds = stage.closure()
-                if not torch.isfinite(bounds).all() or bool((bounds < 0).any()):
-                    raise FloatingPointError('Nonfinite verifier')
-                if not bool((bounds < STRICT_LIMIT).all()):
-                    # Screen unqualified teachers separately from failures of a certified action.
-                    if bool((bounds[:, 0] >= STRICT_LIMIT).any()):
-                        session.optimizer.zero_grad(set_to_none=True)
-                        return None, dict(reason='unresolved_original_teacher', micro=j,
-                                          recipes=plan[j]['recipes'], bounds=bounds.tolist())
-                    raise ArithmeticError('Re-anchoring violated closure')
+                if not qualified_teacher(bounds):
+                    session.optimizer.zero_grad(set_to_none=True)
+                    return None, dict(reason='unresolved_original_teacher', micro=j,
+                                      recipes=plan[j]['recipes'], bounds=bounds.tolist())
                 worst = max(worst, bounds.max().item())
             t2 = stamp()
             times['closure_s'] += t2-t1
@@ -137,13 +141,17 @@ def qualify(session, schedule, excluded, tick):
     from scripts.amhf_p12.hp_r3_update import groups
     from types import SimpleNamespace
     from copy import copy
+    offsets = (0, 8, 16, 32)
+    sample = [schedule[i] for i in offsets]
+    if len({u[0]['loader'] for u in sample}) != 4:
+        raise ValueError('Expected four distinct calibration operators')
     probe = copy(session)
     probe.bound = SimpleNamespace(order=[[(m['loader'], tuple(m['indices'])) for m in update]
-                                        for update in schedule[:4]])
+                                        for update in sample])
     transfer = stamp_transfer(session.batches[schedule[0][0]['loader']], schedule[0][0]['indices'])
     checks = []
     for i, ref in groups(probe, range(4), clip_norm=None):
-        rows, stats = measure(session, schedule[i], excluded, tick)
+        rows, stats = measure(session, sample[i], excluded, tick)
         if rows is None:
             raise ArithmeticError('Historical qualified group lost closure')
         digest = c.tensor_digest({k: p.grad for k, p in session.model.named_parameters() if p.grad is not None})
@@ -151,7 +159,8 @@ def qualify(session, schedule, excluded, tick):
                 'loss', 'grad_norm', 'raw_q2', 'guard_q2', 'orientation', 'amp', 'certified', 'ray_reasons')):
             raise ArithmeticError('Full campaign differs from reference backward')
         clip(session, stats, session.optimizer_config['clip_norm'])
-        checks.append(dict(stats, gradient_sha256=digest, reference_s=ref['elapsed_s']))
+        checks.append(dict(stats, gradient_sha256=digest, reference_s=ref['elapsed_s'],
+                           cursor=offsets[i], loader=sample[i][0]['loader']))
     # Isolated optimizer timing. No model parameters or AdamW state are shared.
     p = next(p for p in session.model.parameters() if p.grad is not None)
     clone = torch.nn.Parameter(p.detach().clone())

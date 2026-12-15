@@ -40,7 +40,8 @@ def choose(p, result):
         best['best_mechanical'], p['lowest'] = i, result['rank']
     if not i or score > p['highest']:
         best['best_ranking'], p['highest'] = i, score
-    if i and result['passed'] and p['last_pass'] and score >= p['initial_coverage']:
+    if (i and result['passed'] and p['last_pass'] and score >= p['initial_coverage']
+            and result['coverage_gate']):
         if 'best' not in best or result['rank'] < p['accepted']:
             best['best'], p['accepted'] = i, result['rank']
     p['last_pass'] = result['passed']
@@ -174,9 +175,11 @@ class Worker:
             coverage = CommittedCoverage(i, self.ledger['presentations'], len(self.ledger['parents']),
                                          len(self.ledger['categories']['operators']['presentations']))
             # Plateau feedback is diagnostic. Selection separately requires the complete paired veto chain.
-            result['plateau'] = self.scheduler.observe(result['score'], coverage, True, rank=result['rank'],
-                                                        is_terminal=terminal)
+            result['coverage_gate'] = self.scheduler._gate(coverage)
+            result['plateau'] = self.scheduler.observe(result['score'], coverage, result['coverage_gate'],
+                                                        rank=result['rank'], is_terminal=terminal)
         else:
+            result['coverage_gate'] = False
             atomic(self.job/'INITIAL_EVALUATION.json', result)
         choose(p, result)
         p['pending_eval'] = False

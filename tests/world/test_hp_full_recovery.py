@@ -96,7 +96,7 @@ def test_failed_atomic_publication_leaves_prior_prefix(tmp_path, monkeypatch):
 def test_selection_requires_paired_veto_clearance():
     p = state()
     for i, passed, score in [(0,False,1.), (256,False,.5), (512,True,.6), (768,True,.7)]:
-        work.choose(p, dict(update=i, passed=passed, score=score, rank=[score], seconds=1.,
+        work.choose(p, dict(update=i, passed=passed, coverage_gate=True, score=score, rank=[score], seconds=1.,
                             ranking={'raw':{'600':{'coverage':{'mean':.6+i/10000}}}}))
         assert ('best' in p['best']) == (i == 768)
     assert p['best'] == {'best_mechanical':256, 'best_ranking':768, 'best':768}
@@ -114,3 +114,13 @@ def test_numerical_stop_and_time_authority(tmp_path, monkeypatch):
     for exc in (FloatingPointError('nan'), ArithmeticError('closure'), work.NonfiniteTraining('gradient')):
         assert work.classify(exc)[0] == 'NUMERICAL_FAILURE'
     assert work.classify(PermissionError('invalid owner'))[0] == 'UNRECOVERABLE_FAILURE'
+
+
+def test_quarantine_cannot_mask_reanchoring_failure():
+    from scripts.amhf_p12.hp_full_step import qualified_teacher
+    assert qualified_teacher(torch.zeros(2, 2, dtype=torch.float64))
+    assert not qualified_teacher(torch.tensor([[1e-10, 2e-10], [0., 0.]], dtype=torch.float64))
+    with pytest.raises(ArithmeticError, match='Re-anchoring'):
+        qualified_teacher(torch.tensor([[2e-10, 2e-10], [0., 2e-10]], dtype=torch.float64))
+    with pytest.raises(FloatingPointError):
+        qualified_teacher(torch.tensor([[2e-10, 2e-10], [0., float('nan')]], dtype=torch.float64))

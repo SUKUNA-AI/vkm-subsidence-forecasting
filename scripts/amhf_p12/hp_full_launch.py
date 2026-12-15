@@ -86,7 +86,7 @@ def contract(root, kit, head):
                 drift='three consecutive scheduled macro guarded q2 > 1.10 times initial',
                 monitor='finite physically valid diagnostic score drives LR, never acceptance',
                 selection='best_mechanical by paired rank, best_ranking by raw coverage@600. best only after '
-                          'two consecutive strict passes and raw coverage >= baseline. Otherwise HOLD',
+                          'coverage quorum, two consecutive strict passes and raw coverage >= baseline. Otherwise HOLD',
                 forecast_role='advisory_only', promotion=False)
 
 
