@@ -57,16 +57,17 @@ def write(name, data):
     os.replace(temporary, job / name)
 
 
-def heartbeat():
-    write("HEARTBEAT.json", {"phase": "RUNNING", "timestamp": time.time(),
-                             "update": 4, "durable": 4, "pid": pid,
+def heartbeat(phase="RUNNING", update=4, durable=4):
+    write("HEARTBEAT.json", {"phase": phase, "timestamp": time.time(),
+                             "update": update, "durable": durable, "pid": pid,
                              "attempt_id": attempt_id, "timeout_s": 0.4 if case == "watchdog" else 60})
 
 
-def finish(status="COMPLETED", reason="TEST_FINISHED", code=0):
+def finish(status="COMPLETED", reason="TEST_FINISHED", code=0, update=4, durable=4):
     power = json.loads((job / "POWER_GUARD_RECEIPT.json").read_bytes())
     write("WORKER_RESULT.json", {"status": status, "reason": reason, "pid": pid,
                                 "attempt_id": attempt_id, "attempt": attempt,
+                                "update": update, "durable": durable,
                                 "power_active": power["active"],
                                 "lease_active": Path(os.environ["AMHF_R3_LEASE_PATH"]).is_file()})
     raise SystemExit(code)
@@ -77,19 +78,46 @@ def checkpoint(name, update, content):
     return {"file": name, "update": update, "sha256": sha256(content).hexdigest()}
 
 
-if attempt == 1:
+if case.startswith("cold-") and attempt == 1:
     assert os.environ["AMHF_FULL_RESUME"] == "0"
-    current = checkpoint("last.g001.pt", 4, b"durable")
-    if case == "previous":
-        current["previous"] = checkpoint("last.g000.pt", 3, b"previous")
-        (job / current["file"]).write_bytes(b"corrupted")
-    write("CHECKPOINT_MANIFEST.json", current)
+    update = 4 if case == "cold-lost-progress" else 0
+    heartbeat("EVALUATING" if case == "cold-valid" else "STARTUP", update, 0)
+    if case == "cold-ready":
+        write("TRAINING_READY.json", {})
+    if case == "cold-manifest":
+        write("CHECKPOINT_MANIFEST.json", {})
+    if case == "cold-tensor":
+        (job / "anything.pt").write_bytes(b"partial")
+    if case == "cold-metrics":
+        (job / "TRAINING_METRICS.jsonl").write_text('{"update": 1}')
+    if case == "cold-transitions":
+        (job / "TRANSITIONS.jsonl").write_text('{"phase":"RUNNING","update":1,"durable":0}')
+    finish("RETRYABLE_FAILURE", "TEMPORARY_IO", 2, update=update, durable=0)
+
+if attempt == 1 or case == "cold-valid":
+    assert os.environ["AMHF_FULL_RESUME"] == "0"
+    if case != "success-no-checkpoint":
+        current = checkpoint("last.g001.pt", 4, b"durable")
+        if case in {"previous", "success-previous-only"}:
+            current["previous"] = checkpoint("last.g000.pt", 3, b"previous")
+            (job / current["file"]).write_bytes(b"corrupted")
+        write("CHECKPOINT_MANIFEST.json", current)
 else:
     assert os.environ["AMHF_FULL_RESUME"] == "1"
-    if case != "previous":
-        assert (job / "last.g001.pt").read_bytes() == b"durable"
+    if case == "previous":
+        manifest = json.loads((job / "CHECKPOINT_MANIFEST.json").read_bytes())
+        recovered = (job / manifest["previous"]["file"]).read_bytes()
+        assert sha256(recovered).hexdigest() == manifest["previous"]["sha256"]
+        write("CHECKPOINT_MANIFEST.json", checkpoint("last.g002.pt", 3, recovered))
+        heartbeat(update=3, durable=3)
+        finish(update=3, durable=3)
+    assert (job / "last.g001.pt").read_bytes() == b"durable"
 
 heartbeat()
+if case == "success-update-mismatch":
+    finish(update=5)
+if case == "success-durable-mismatch":
+    finish("EARLY_STOPPED", durable=3)
 if case in {"external-kill", "watchdog", "deadline", "manual"} and attempt == 1:
     while True:
         stop = job / "WORKER_STOP.json"
@@ -201,7 +229,10 @@ def test_supervisor_policy(fixture, scenario, expected_status, attempts):
     if scenario == "retry-limit":
         assert result["reason"] == "TECHNICAL_RETRY_LIMIT"
     if scenario == "previous":
-        assert result["checkpoint"]["previous"] and result["durable"] == 3
+        assert not result["checkpoint"]["previous"] and result["durable"] == 3
+        assert result["checkpoint"]["file"] == "last.g002.pt"
+        history = (job / "RECOVERY_HISTORY.jsonl").read_text()
+        assert '"previous": true' in history
     if scenario == "watchdog":
         history = (job / "RECOVERY_HISTORY.jsonl").read_text()
         assert "WATCHDOG_CONFIRMED" in history and "WORKER_FORCE_STOP" in history
@@ -229,3 +260,40 @@ def test_foreign_lease_never_removed(fixture):
     assert result["attempts"] == 0
     assert foreign.read_bytes() == b"foreign lease"
     assert read(job / "POWER_GUARD_RECEIPT.json")["released"]
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("success-no-checkpoint", "SUCCESS_WITHOUT_VERIFIED_CURRENT_CHECKPOINT"),
+    ("success-previous-only", "SUCCESS_WITHOUT_VERIFIED_CURRENT_CHECKPOINT"),
+    ("success-update-mismatch", "SUCCESS_CHECKPOINT_COUNTER_MISMATCH"),
+    ("success-durable-mismatch", "SUCCESS_CHECKPOINT_COUNTER_MISMATCH"),
+])
+def test_success_requires_current_matching_checkpoint(fixture, scenario, reason):
+    _, launch = fixture
+    result = launch(scenario)
+    assert result["status"] == "UNRECOVERABLE_FAILURE", result
+    assert result["reason"] == reason
+    assert result["attempts"] == 1
+
+
+@pytest.mark.parametrize("scenario", [
+    "cold-ready", "cold-manifest", "cold-tensor", "cold-metrics", "cold-transitions",
+    "cold-lost-progress",
+])
+def test_cold_restart_refuses_training_evidence(fixture, scenario):
+    _, launch = fixture
+    result = launch(scenario)
+    assert result["status"] == "UNRECOVERABLE_FAILURE", result
+    assert result["reason"] == "NO_VERIFIED_RECOVERY_CHECKPOINT"
+    assert result["attempts"] == 1
+
+
+def test_cold_retry_before_first_checkpoint(fixture):
+    job, launch = fixture
+    result = launch("cold-valid")
+    assert result["status"] == "COMPLETED", result
+    assert result["attempts"] == 2
+    assert result["durable"] == result["update"] == 4
+    history = [json.loads(line) for line in (job / "RECOVERY_HISTORY.jsonl").read_text().splitlines()]
+    assert any(event.get("recovery") == "VERIFIED_INITIAL_SETUP" for event in history)
+    assert [event["resume"] for event in history if event["event"] == "WORKER_STARTED"] == [False, False]

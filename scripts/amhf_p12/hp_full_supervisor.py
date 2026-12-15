@@ -23,6 +23,7 @@ TERMINAL = {
     "COMPLETED", "TIME_BUDGET_EXHAUSTED", "EARLY_STOPPED", "USER_STOPPED",
     "NUMERICAL_FAILURE", "UNRECOVERABLE_FAILURE",
 }
+SUCCESS = {"COMPLETED", "EARLY_STOPPED"}
 RETRYABLE = {"CUDA_OOM", "TEMPORARY_IO", "TEMPORARY_CUDA", "WATCHDOG_TIMEOUT",
              "WORKER_DISAPPEARED"}
 POLL_S = 1.0
@@ -312,6 +313,71 @@ def _checkpoint(job, *, verify=False):
     return None
 
 
+_COLD_PHASES = {"STARTUP", "PREPARING", "PREFLIGHT", "PREPARING_DATA", "EVALUATING"}
+_COLD_CONTROL_FILES = {
+    "LAUNCH.json", "CAMPAIGN_CONTRACT.json", "OWNER_AUTHORIZATION.json", "RESUME.json",
+    "SUPERVISOR.lock", "SUPERVISOR_STATE.json", "POWER_GUARD_RECEIPT.json",
+    "RECOVERY_HISTORY.jsonl", "RESOURCE_METRICS.jsonl", "WORKER_STOP.json",
+    "HEARTBEAT.json", "WORKER_RESULT.json", "TRANSITIONS.jsonl", "ENVIRONMENT.json", "ERRORS.jsonl",
+}
+
+
+def _cold_start_safe(job, attempt, heartbeat, worker):
+    """Fail closed on any sign that this campaign left initial setup."""
+    def setup_tick(tick):
+        return (tick.get("phase") in _COLD_PHASES
+                and all(type(tick.get(key)) is int and tick[key] == 0 for key in ("update", "durable")))
+
+    def fail_scan(error):
+        raise error
+
+    if heartbeat and not setup_tick(heartbeat):
+        return False
+    if worker and not all(type(worker.get(key)) is int and worker[key] == 0 for key in ("update", "durable")):
+        return False
+    allowed = _COLD_CONTROL_FILES | {f"worker-{i:03d}.log" for i in range(1, attempt + 1)}
+    try:
+        # Temporary checkpoint files and unfamiliar artifacts also veto a cold start.
+        for item in job.iterdir():
+            if item.is_symlink() or item.is_junction():
+                return False
+            if item.is_file() and item.name in allowed:
+                continue
+            if not (item.is_dir() and item.name in {"inductor", "nvtmp"}):
+                return False
+            for folder, directories, files in item.walk(on_error=fail_scan):
+                if any((folder / name).is_junction() or (folder / name).is_symlink()
+                       for name in (*directories, *files)):
+                    return False
+                if any(name.lower().endswith(".pt") for name in (*directories, *files)):
+                    return False
+        path = job / "HEARTBEAT.json"
+        if path.exists() and not setup_tick(_read(path)):
+            return False
+        path = job / "WORKER_RESULT.json"
+        if path.exists():
+            receipt = _read(path)
+            if not all(type(receipt.get(key)) is int and receipt[key] == 0 for key in ("update", "durable")):
+                return False
+        path = job / "TRANSITIONS.jsonl"
+        if path.exists():
+            with path.open(encoding="utf-8") as stream:
+                if not all(setup_tick(json.loads(line)) for line in stream):
+                    return False
+        path = job / "RESOURCE_METRICS.jsonl"
+        if path.exists():
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    sample = json.loads(line)
+                    if all(sample.get(key) is None for key in ("phase", "update", "durable")):
+                        continue
+                    if not setup_tick(sample):
+                        return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
+
+
 def _identity(receipt, attempt_id):
     return receipt.get("attempt_id") == attempt_id and type(receipt.get("pid")) is int and receipt["pid"] > 0
 
@@ -344,7 +410,7 @@ def _worker_result(job, attempt_id, seen_pid, exit_code, log):
     if _identity(receipt, attempt_id) and (seen_pid is None or receipt["pid"] == seen_pid):
         status, reason = receipt.get("status"), receipt.get("reason")
         if status in TERMINAL and isinstance(reason, str):
-            if exit_code != 0 and status in {"COMPLETED", "EARLY_STOPPED"}:
+            if exit_code != 0 and status in SUCCESS:
                 return "UNRECOVERABLE_FAILURE", "SUCCESS_RECEIPT_WITH_NONZERO_EXIT", receipt
             return status, reason, receipt
         if status == "RETRYABLE_FAILURE" and reason in RETRYABLE:
@@ -563,38 +629,55 @@ class _Campaign:
     def train(self, command, provider, lease, ownership):
         retries = 0
         base_update = 0
+        resume = False
         details = {}
         while True:
             if (self.job / "STOP").exists():
                 return dict(details, status="USER_STOPPED", reason="USER_STOP_BEFORE_ATTEMPT")
             if self.remaining() <= DEADLINE_GRACE_S:
                 return dict(details, status="TIME_BUDGET_EXHAUSTED", reason="INSUFFICIENT_TIME_TO_LAUNCH")
+            if self.attempt and not resume and not _cold_start_safe(self.job, self.attempt, heartbeat, worker):
+                return dict(details, status="UNRECOVERABLE_FAILURE", reason="COLD_RETRY_STATE_CHANGED")
             status, reason, rc, heartbeat, worker = self.attempt_worker(
-                command, provider, lease, ownership, resume=self.attempt > 0,
+                command, provider, lease, ownership, resume=resume,
             )
             recovering = status == "RETRYABLE_FAILURE"
             checkpoint = _checkpoint(self.job, verify=True)
             details = {"exit_code": rc, "update": heartbeat.get("update"),
                        "durable": checkpoint["update"] if checkpoint else None,
                        "checkpoint": checkpoint, "worker_result": worker}
+            if status in SUCCESS:
+                if checkpoint is None or checkpoint["previous"]:
+                    return dict(details, status="UNRECOVERABLE_FAILURE",
+                                reason="SUCCESS_WITHOUT_VERIFIED_CURRENT_CHECKPOINT")
+                if not all(type(worker.get(key)) is int and worker[key] == checkpoint["update"]
+                           for key in ("update", "durable")):
+                    return dict(details, status="UNRECOVERABLE_FAILURE",
+                                reason="SUCCESS_CHECKPOINT_COUNTER_MISMATCH")
+                details["update"] = worker["update"]
             if not recovering:
                 return dict(details, status=status, reason=reason)
             if (self.job / "STOP").exists():
                 return dict(details, status="USER_STOPPED", reason="USER_STOP_AFTER_WORKER_EXIT")
             if self.remaining() <= DEADLINE_GRACE_S:
                 return dict(details, status="TIME_BUDGET_EXHAUSTED", reason="INSUFFICIENT_TIME_TO_RECOVER")
-            if checkpoint is None:
+            if checkpoint is None and (resume or not _cold_start_safe(
+                    self.job, self.attempt, heartbeat, worker)):
                 return dict(details, status="UNRECOVERABLE_FAILURE", reason="NO_VERIFIED_RECOVERY_CHECKPOINT",
                             worker_failure_reason=reason)
-            if checkpoint["update"] >= base_update + STABLE_UPDATES and not checkpoint["previous"]:
+            if (checkpoint is not None and not checkpoint["previous"]
+                    and checkpoint["update"] >= base_update + STABLE_UPDATES):
                 retries = 0
             if retries >= MAX_RETRIES:
                 return dict(details, status="UNRECOVERABLE_FAILURE", reason="TECHNICAL_RETRY_LIMIT",
                             worker_failure_reason=reason)
-            base_update = checkpoint["update"]
+            resume = checkpoint is not None
+            if resume:
+                base_update = checkpoint["update"]
             retries += 1
             self.transition("RECOVERING", reason, checkpoint=checkpoint, retry=retries,
-                            artifact="CHECKPOINT_MANIFEST.json")
+                            recovery="VERIFIED_CHECKPOINT" if resume else "VERIFIED_INITIAL_SETUP",
+                            artifact="CHECKPOINT_MANIFEST.json" if resume else "RECOVERY_HISTORY.jsonl")
             until = time.monotonic() + min(2 ** (retries - 1), self.remaining())
             while time.monotonic() < until and not (self.job / "STOP").exists():
                 time.sleep(min(POLL_S, max(0, until - time.monotonic())))
