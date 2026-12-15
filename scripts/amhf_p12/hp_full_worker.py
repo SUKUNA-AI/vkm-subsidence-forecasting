@@ -192,6 +192,8 @@ class Worker:
         job, p, s = self.job, self.p, self.session
         restored = recover(job, s, self.scheduler, self.binding, self.plan_hash, self.deadline)
         if restored is None:
+            if os.environ['AMHF_FULL_RESUME'] != '0':
+                raise PermissionError('Missing required checkpoint on a technical resume')
             for name in JOURNALS:
                 path = job/name
                 if path.exists():

@@ -29,7 +29,19 @@ def atomic(path, value):
         f.write((json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)+'\n').encode())
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    replace(tmp, path)
+
+
+def replace(tmp, path):
+    # Windows readers may briefly hold a non-share-delete handle on a live status file.
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(.02*(attempt+1))
 
 
 def emit(path, value):
@@ -47,7 +59,7 @@ def publish(job, ref, name):
     shutil.copyfile(source, tmp)
     if sha(tmp) != ref['sha256']:
         raise OSError('Snapshot copy failed')
-    os.replace(tmp, path)
+    replace(tmp, path)
 
 
 def project(job, ref, state):
