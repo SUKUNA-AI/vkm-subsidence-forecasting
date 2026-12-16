@@ -100,10 +100,13 @@ class Worker:
         if self.left() <= margin:
             raise Halt('TIME_BUDGET_EXHAUSTED')
 
+    def authorize_run(self):
+        return authorize(self.job, self.binding)
+
     def setup(self):
         from scripts.amhf_p12 import hp_full_bank
         self.beat('PREPARING')
-        config, receipt = authorize(self.job, self.binding)
+        config, receipt = self.authorize_run()
         self.config = config
         if receipt['deadline'] != self.deadline:
             raise PermissionError('Different supervisor clock')
@@ -338,9 +341,9 @@ def classify(exc):
     return 'UNRECOVERABLE_FAILURE', type(exc).__name__
 
 
-def main():
+def main(worker_type=Worker):
     job = Path(sys.argv[1]).resolve()
-    worker = Worker(job, sys.argv[2])
+    worker = worker_type(job, sys.argv[2])
     try:
         status, reason = worker.run()
         if status == 'WATCHDOG_TIMEOUT':

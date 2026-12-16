@@ -426,7 +426,8 @@ def _worker_result(job, attempt_id, seen_pid, exit_code, log):
 
 
 class _Campaign:
-    def __init__(self, job, deadline):
+    def __init__(self, job, deadline, initial_update=0):
+        self.initial_update = initial_update
         self.job = job
         self.deadline = deadline
         self.monotonic_deadline = time.monotonic() + (deadline - time.time())
@@ -628,7 +629,7 @@ class _Campaign:
 
     def train(self, command, provider, lease, ownership):
         retries = 0
-        base_update = 0
+        base_update = self.initial_update
         resume = False
         details = {}
         while True:
@@ -683,7 +684,7 @@ class _Campaign:
                 time.sleep(min(POLL_S, max(0, until - time.monotonic())))
 
 
-def supervise(job: Path, provider: dict, command: list[str], deadline: float) -> dict:
+def supervise(job: Path, provider: dict, command: list[str], deadline: float, *, initial_update=0) -> dict:
     """Run one authorized job; return its terminal receipt after releasing resources.
 
     The caller authenticates the immutable campaign inputs. The worker validates
@@ -706,7 +707,7 @@ def supervise(job: Path, provider: dict, command: list[str], deadline: float) ->
                                                   "RECOVERY_HISTORY.jsonl", "WORKER_RESULT.json",
                                                   "HEARTBEAT.json", "CHECKPOINT_MANIFEST.json")):
             raise RuntimeError("SUPERVISOR_REENTRY_REQUIRES_DIAGNOSIS")
-        campaign = _Campaign(job, deadline)
+        campaign = _Campaign(job, deadline, initial_update)
         try:
             terminal = campaign.run(provider, command)
         except KeyboardInterrupt:

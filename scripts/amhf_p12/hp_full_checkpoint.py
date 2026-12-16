@@ -118,6 +118,17 @@ def snapshot(job, session, scheduler, progress, ledger, binding, schedule, deadl
     return ref
 
 
+def restore_tensors(state, session, scheduler):
+    session.model.load_state_dict(state['model'], strict=True)
+    session.optimizer.load_state_dict(state['optimizer'])
+    scheduler.load_state_dict(state['scheduler'])
+    restore_rng(state['rng'], session.device)
+    _adamw_groups(state['optimizer'], scheduler, session)
+    for name, live in [('model', session.model.state_dict()), ('optimizer', session.optimizer.state_dict()),
+                       ('scheduler', scheduler.state_dict()), ('rng', capture_rng(session.device))]:
+        verify_state(state[name], live)
+
+
 def recover(job, session, scheduler, binding, schedule, deadline):
     manifest = job/MANIFEST
     if not manifest.exists():
@@ -149,14 +160,7 @@ def recover(job, session, scheduler, binding, schedule, deadline):
         with (job/name).open('rb') as f:
             if hashlib.sha256(f.read(size)).hexdigest() != digest:
                 raise ValueError('Committed journal changed')
-    session.model.load_state_dict(state['model'], strict=True)
-    session.optimizer.load_state_dict(state['optimizer'])
-    scheduler.load_state_dict(state['scheduler'])
-    restore_rng(state['rng'], session.device)
-    _adamw_groups(state['optimizer'], scheduler, session)
-    for name, live in [('model', session.model.state_dict()), ('optimizer', session.optimizer.state_dict()),
-                       ('scheduler', scheduler.state_dict()), ('rng', capture_rng(session.device))]:
-        verify_state(state[name], live)
+    restore_tensors(state, session, scheduler)
     if ref != current:
         emit(job/'ROLLBACK.jsonl', dict(failed=current, restored=ref))
         atomic(manifest, ref)
