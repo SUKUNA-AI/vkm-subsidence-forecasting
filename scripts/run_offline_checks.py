@@ -69,9 +69,34 @@ KNOWN_SKIPS = (
     ("tests/corpus/test_stream_fileset.py::test_failed_job_assignment_never_resumes_actual_child",
      "NOT_RUN: suspended Windows Job memory-cap qualification"),
 )
-# These Win32 process primitives cannot run on Linux; Windows-offline executes
-# both tests as mandatory. Match exact cases and reason, never neighbouring tests.
+# Linux cannot execute the Windows Job Object, power and process tests.
+# Match individual cases only. All remain mandatory on Windows.
+WINDOWS_SUPERVISOR_CASES = (
+    "test_native_power_receipt",
+    "test_external_kill_restores_durable_and_refuses_double_launch",
+    "test_supervisor_policy[normal-COMPLETED-1]",
+    "test_supervisor_policy[watchdog-COMPLETED-2]",
+    "test_supervisor_policy[previous-COMPLETED-2]",
+    "test_supervisor_policy[numerical-NUMERICAL_FAILURE-1]",
+    "test_supervisor_policy[retry-limit-UNRECOVERABLE_FAILURE-4]",
+    "test_supervisor_policy[deadline-TIME_BUDGET_EXHAUSTED-1]",
+    "test_manual_stop",
+    "test_foreign_lease_never_removed",
+    "test_success_requires_current_matching_checkpoint[success-no-checkpoint-SUCCESS_WITHOUT_VERIFIED_CURRENT_CHECKPOINT]",
+    "test_success_requires_current_matching_checkpoint[success-previous-only-SUCCESS_WITHOUT_VERIFIED_CURRENT_CHECKPOINT]",
+    "test_success_requires_current_matching_checkpoint[success-update-mismatch-SUCCESS_CHECKPOINT_COUNTER_MISMATCH]",
+    "test_success_requires_current_matching_checkpoint[success-durable-mismatch-SUCCESS_CHECKPOINT_COUNTER_MISMATCH]",
+    "test_cold_restart_refuses_training_evidence[cold-ready]",
+    "test_cold_restart_refuses_training_evidence[cold-manifest]",
+    "test_cold_restart_refuses_training_evidence[cold-tensor]",
+    "test_cold_restart_refuses_training_evidence[cold-metrics]",
+    "test_cold_restart_refuses_training_evidence[cold-transitions]",
+    "test_cold_restart_refuses_training_evidence[cold-lost-progress]",
+    "test_cold_retry_before_first_checkpoint",
+)
 LINUX_NOT_RUN = (
+    *(("tests/world/test_hp_full_supervisor.py::" + case, "Windows supervisor contract")
+      for case in WINDOWS_SUPERVISOR_CASES),
     ("tests/world/test_p12_hp_shard_verification.py::test_mmaps_reuses_checked_hardlink_after_evicting_map",
      "Requires a local Windows NTFS or ReFS shard"),
     ("tests/world/test_p12_hp_shard_verification.py::test_live_map_keeps_pin_when_verifier_evicts_its_handle",

@@ -447,3 +447,17 @@ def test_shard_platform_requirement_is_narrow():
         assert not CHECKS.allowed_skip(prefix + name, "other", host_platform="linux")
     assert not CHECKS.allowed_skip(prefix + "test_fallback_rejects_truncate_and_bad_shape",
                                    reason, host_platform="linux")
+
+
+def test_supervisor_platform_requirement_is_narrow():
+    reason = "Windows supervisor contract"
+    prefix = "tests/world/test_hp_full_supervisor.py::"
+    assert len(set(CHECKS.WINDOWS_SUPERVISOR_CASES)) == 21
+    for name in CHECKS.WINDOWS_SUPERVISOR_CASES:
+        assert CHECKS.allowed_skip(prefix + name, reason, host_platform="linux")
+        assert not CHECKS.allowed_skip(prefix + name, reason, host_platform="win32")
+        assert not CHECKS.allowed_skip(prefix + name, "other", host_platform="linux")
+    assert not CHECKS.allowed_skip(prefix + "test_future", reason, host_platform="linux")
+    assert not CHECKS.allowed_skip(prefix + "test_supervisor_policy[new]", reason, host_platform="linux")
+    assert not CHECKS.allowed_skip("tests/world/test_hp_full_continue.py::test_native_power_receipt",
+                                   reason, host_platform="linux")
