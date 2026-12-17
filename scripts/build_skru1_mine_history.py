@@ -184,7 +184,7 @@ def region_error(cx: float) -> tuple[float, float, str]:
 EV_COLS = ["ev_id", "origin", "origin_row", "object_text", "object_keys", "object_flags", "seams", "attribute",
            "value_as_printed", "value_min", "value_max", "unit", "start_min", "start_max", "end_min", "end_max",
            "date_as_printed", "planned_or_actual", "site", "status", "source_id", "page_id", "locator", "known_row_id",
-           "note"]
+           "note", "precision", "object_id", "date_start_iso", "date_end_iso", "time_expression_json"]
 
 
 def ev(origin, row_id, obj, seams_text, attribute, poa, site, status, source, page, locator, **kw):
@@ -210,12 +210,35 @@ CAL_EVENT = {"MINING_PERIOD": "MINING_PERIOD", "MINING_START": "MINING_START", "
              "BACKFILL_PERIOD": "BACKFILL_PERIOD", "BACKFILL_START": "BACKFILL_START", "BACKFILL_END": "BACKFILL_END"}
 
 
+YEAR_OR_FINER = {"YEAR", "MONTH", "DAY"}
+COARSE_CALENDAR = {"DECADE", "PART_OF_DECADE", "BOUND"}
+
+
+def coarse_calendar_time(row: dict) -> bool:
+    """An ISO window describes possible years. Its endpoints are not printed event dates."""
+    return row.get("origin") == "C4CAL" and row.get("precision") not in YEAR_OR_FINER
+
+
 def load_calendar(curated: Path) -> list[dict]:
     out = []
     for r in read_csv(curated / "skru1_mining_calendar_20261010.csv"):
         att = CAL_EVENT.get(r["event"], "OTHER")
         y0, y1 = yr(r["date_start_iso"]), yr(r["date_end_iso"])
-        if att in ("MINING_PERIOD", "BACKFILL_PERIOD"):
+        precision = (r.get("precision") or "UNKNOWN").strip().upper()
+        if att == "OTHER":
+            # A document year or undifferentiated entry is not a dated extraction/backfill.
+            smin = smax = emin = emax = None
+        elif precision in COARSE_CALENDAR:
+            if att.endswith("_START"):
+                smin, smax, emin, emax = y0, y1, None, None
+            elif att.endswith("_END"):
+                smin, smax, emin, emax = None, None, y0, y1
+            else:
+                smin, smax, emin, emax = y0, y1, y0, y1
+        elif precision not in YEAR_OR_FINER:
+            # Unknown or scenario dates stay in the source. Never infer them from the publication year.
+            smin = smax = emin = emax = None
+        elif att in ("MINING_PERIOD", "BACKFILL_PERIOD"):
             smin = smax = y0
             emin = emax = y1 if y1 else None  # no printed end: the period is open-ended (not a single year)
             if y0 is None and y1 is not None:
@@ -231,7 +254,9 @@ def load_calendar(curated: Path) -> list[dict]:
         else:
             smin = smax = y0
             emin = emax = y1 if y1 else y0
-        base = dict(start_min=smin, start_max=smax, end_min=emin, end_max=emax,
+        base = dict(precision=precision, object_id=r["object_id"],
+                    date_start_iso=r["date_start_iso"], date_end_iso=r["date_end_iso"],
+                    start_min=smin, start_max=smax, end_min=emin, end_max=emax,
                     date_as_printed=" – ".join(x for x in (r["date_start_as_printed"], r["date_end_as_printed"]) if x),
                     note=(r["method_as_printed"] + ("; " + r["note"] if r["note"] else "")).strip("; "))
         obj = r["object_as_printed"] or r["object_id"]
@@ -332,6 +357,31 @@ def load_new_evidence(path: Path) -> list[dict]:
     return out
 
 
+def curated_time_bounds(row: dict, origin: str) -> dict:
+    """Parse literal bounds only. A leading year in an expression cannot date the operation."""
+    bounds, unresolved = {}, {}
+    for key in ("start_min", "start_max", "end_min", "end_max"):
+        text = row[key].strip()
+        if key == "end_max":
+            text = text.removeprefix("≤").strip()
+        bounds[key] = None
+        if not text or text == "UNKNOWN":
+            continue
+        if re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?", text):
+            try:
+                bounds[key] = date.fromisoformat(text + "-01" * (2 - text.count("-"))).year
+                continue
+            except ValueError:
+                pass
+        unresolved[key] = row[key]
+    if unresolved:
+        bounds["time_expression_json"] = json.dumps({
+            "ev_id": f"{origin}:{row['record_id']}", "attribute": row["event"], "status": row["status"],
+            "time_status": "UNRESOLVED_EXPRESSION", "expressions": unresolved, "time_basis": row["time_basis"],
+        }, ensure_ascii=False, separators=(",", ":"))
+    return bounds
+
+
 def load_curated_context(canon: Path) -> tuple[list[dict], list[dict]]:
     entries = CR.load(canon)
     hist = []
@@ -341,13 +391,13 @@ def load_curated_context(canon: Path) -> tuple[list[dict], list[dict]]:
         r = entry["source_record"]
         att = {"MINING_PERIOD": "MINING_PERIOD", "BACKFILL_PERIOD": "BACKFILL_PERIOD"}.get(r["event"], r["event"])
         object_text = re.sub(r"^([^:]+):BLK:(\d+)$", r"блок \2", r["object"])
-        hist.append(ev(entry.get("consumer_origin", CR.PRODUCER), r["record_id"],
+        origin = entry.get("consumer_origin", CR.PRODUCER)
+        hist.append(ev(origin, r["record_id"],
                        object_text + " (" + r["part_of_block"] + ")", r["seam"], att,
                        ("PLANNED" if r["status"].startswith("PLANNED") else
                         "ACTUAL" if r["status"].startswith("FACT") else "UNKNOWN"),
                        entry.get("site_norm", "UNKNOWN"), r["status"].split()[0],
-                       r["source_id"], r["page_id"], r["locator"], start_min=yr(r["start_min"]), start_max=yr(r["start_max"]),
-                       end_min=yr(r["end_min"]), end_max=yr(re.sub(r"^≤\s*", "", r["end_max"])),
+                       r["source_id"], r["page_id"], r["locator"], **curated_time_bounds(r, origin),
                        value_as_printed=r["method_as_printed"],
                        date_as_printed=r["time_basis"], note=r["notes"]))
     objs = [entry["source_record"] for entry in entries if entry["record_type"] == "OBJECT_GEOMETRY"]
@@ -361,9 +411,9 @@ UNIT_COLS = ["unit_id", "object_key", "object_label", "object_kind", "seam", "pl
              "mining_open_bounds", "derived_periods", "planned_years", "system_as_printed", "excavation_method",
              "chamber_width_m", "pillar_width_m", "extracted_height_m", "design_chamber_width_m", "design_pillar_width_m",
              "design_extracted_height_m", "extraction_ratio", "extraction_ratio_basis", "loading_degree",
-             "backfill_type", "backfill_start_min", "backfill_end_max", "backfill_ratio", "backfill_lag_y",
+             "calendar_times_json", "backfill_type", "backfill_start_min", "backfill_end_max", "backfill_ratio", "backfill_lag_y",
              "secondary_mining", "events", "state_1990_037", "state_2007_064", "state_2013_014", "design_or_actual", "status",
-             "source_ids", "evidence_ids", "conflict_ids", "notes"]
+             "source_ids", "evidence_ids", "conflict_ids", "notes", "extent_scope", "parent_object_key"]
 
 
 def cap_end(u: dict, cap: int, note: str) -> None:
@@ -386,6 +436,16 @@ def timing_records(acts: list[dict]) -> list[dict]:
         if iv is None:
             continue
         base = {"source_id": r["source_id"], "ev_id": r["ev_id"]}
+        if r.get("origin") == "C4CAL":
+            if (r["status"] != "FACT" or r["planned_or_actual"] != "ACTUAL"
+                    or r["attribute"] not in MINING_ATTR | BACKFILL_ATTR):
+                continue
+            if coarse_calendar_time(r):
+                # START carries two bounds on the start. END carries two bounds on the end.
+                lo, hi = yr(r["date_start_iso"]), yr(r["date_end_iso"])
+                text = f"{r['attribute']} {r['precision']} [{lo or '?'}–{hi or '?'}] {r['date_as_printed']}"
+                out.append({**base, "kind": "BOUND", "y0": lo, "y1": hi, "text": text})
+                continue
         start_exact = iv.start_min is not None and iv.start_min == iv.start_max
         end_exact = iv.end_max is not None and iv.end_min == iv.end_max
         if start_exact and end_exact:
@@ -483,21 +543,25 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
         if r["attribute"] not in UNIT_ATTR:
             keys = [k for k in keys if not k.startswith("TXT:")]  # text objects enter the units only with mining facts
         seams = [s for s in r["seams"].split(";") if s] or ["UNSPECIFIED"]
+        # No plan contour for a part is implied by identifying its parent. Keep distinct
+        # descriptions apart until a source-backed spatial crosswalk establishes identity.
+        part = ""
+        if "PARTIAL_EXTENT" in r["object_flags"].split(";"):
+            text = " ".join(r["object_text"].casefold().split())
+            part = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         for k in keys:
             for s in seams:
-                if s == "SYLV":
-                    s = "SYLV"
-                groups[(k, s)].append(r)
+                groups[(k, s, part)].append(r)
     # every labelled plan region × seam is a unit even without text evidence (coverage table)
     for k in key_index:
         for s in SEAMS:
-            groups.setdefault((k, s), [])
+            groups.setdefault((k, s, ""), [])
     w07 = layers.get("WORKED_OUT_2007_064", [])
     rem13 = layers.get("REMAINING_RESERVES_2013_014", [])
     units = []
-    for (k, s), rows in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        regs = key_index.get(k, [])
-        via_alias = not regs and k in aliases
+    for (k, s, part), rows in sorted(groups.items()):
+        regs = [] if part else key_index.get(k, [])
+        via_alias = not part and not regs and k in aliases
         if via_alias:
             regs = aliases[k]
         geom = unary_union([g["geom"] for g in regs]) if regs else None
@@ -505,12 +569,20 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
         u.update(object_key=k, seam=s, unit_id=ascii_id(f"SKU-{k.replace(':', '-')}-{s}") if not k.startswith("TXT:") else
              ascii_id(f"SKU-TXT-{hashlib.sha1(k.encode('utf-8')).hexdigest()[:8]}-{s}"))
         u["object_kind"] = {"BLK": "BLOCK", "PAN": "PANEL", "SUB": "SUBBLOCK"}.get(k.split(":")[0], k)
+        u["extent_scope"] = "PARTIAL" if part else "OBJECT_REFERENCE"
+        if part:
+            u["_parent_id"] = u["unit_id"]
+            u["parent_object_key"] = k
+            u["object_key"] = f"{k}:PART:{part}"
+            u["unit_id"] += f"-PART-{part}"
         u["object_label"] = (regs[0]["label"] + (f" ({regs[0]['parent']})" if regs and regs[0]["parent"] else "")
                              if regs else ("шахтное поле (весь рудник)" if k == "MINE" else
                                            (rows[0]["object_text"][:80] if rows else "")))
         u["plan_region_ids"] = ";".join(g["id"] for g in regs)
         u["plan_match"] = ("ZONE_CENTRE_CROSSWALK_023" if via_alias else "LABEL_ON_PLAN_014") if regs else (
             "MINE_LEVEL" if k == "MINE" else ("TEXT_OBJECT_NOT_ON_PLAN" if k.startswith("TXT:") else "NOT_ON_PLAN"))
+        if part:
+            u["plan_match"] = "PARTIAL_EXTENT_UNRESOLVED"
         if geom is not None:
             u["plan_area_m2"] = round(geom.area)
             lo, hi, _ = region_error(geom.centroid.x)
@@ -539,7 +611,15 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
                     u["state_1990_037"] = (f"{tag}_{w90:.2f}" if w90 >= 0.05 else f"NOT_SHOWN_WORKED_{w90:.2f}") + (
                         f";VK_EXTENT_{vk:.2f}" if s in ("Вс", "Вк") and vk >= 0.05 else "")
         all_acts = [r for r in rows if r["attribute"] in MINING_ATTR and r["planned_or_actual"] in ("ACTUAL", "UNKNOWN")]
-        acts = [r for r in all_acts if r["status"] == "FACT"]
+        acts = [r for r in all_acts if r["status"] == "FACT" and r["planned_or_actual"] == "ACTUAL"]
+        # Keep each calendar statement with its own status. The envelope and field-wide
+        # fallback years cannot reconstruct individual bounds and must not replace them.
+        cal_cols = ("ev_id", "attribute", "date_start_iso", "date_end_iso", "precision", "status", "planned_or_actual")
+        cal_rows = [{col: r[col] for col in cal_cols} for r in rows if r["origin"] == "C4CAL"
+                    and r["attribute"] in MINING_ATTR | BACKFILL_ATTR | {"OTHER"}]
+        cal_rows.extend(json.loads(r["time_expression_json"]) for r in rows if r.get("time_expression_json"))
+        if cal_rows:
+            u["calendar_times_json"] = json.dumps(cal_rows, ensure_ascii=False, separators=(",", ":"))
         derived = [r for r in all_acts if r["status"] in ("DERIVATION", "INTERPRETATION")]
         plans = [r for r in rows if r["attribute"] in MINING_ATTR and r["planned_or_actual"] in ("PLANNED", "EXPECTED",
                                                                                                  "FORECAST", "DESIGN")]
@@ -551,7 +631,7 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
                 f = iv.filled(open_lo, FIELD_OPEN_HI)
                 dspans.append((f.start_min, f.end_max, r["ev_id"], r["status"]))
         u["derived_periods"] = ";".join(f"{a0}–{a1} [{st}]" for a0, a1, _, st in sorted(set(dspans)))
-        closed, opened = [], []
+        closed, opened, cores = [], [], []
         for r in acts:
             iv = interval_from_row(r["start_min"], r["start_max"], r["end_min"], r["end_max"])
             if iv is None:
@@ -559,7 +639,9 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
             f = iv.filled(open_lo, FIELD_OPEN_HI)
             rec = (f.start_min, f.end_max, r["source_id"], r["ev_id"], iv)
             (closed if iv.start_min is not None and iv.end_max is not None else opened).append(rec)
-        periods = merge_periods([(a0, a1) for a0, a1, *_ in closed])
+            if iv.start_min is not None and iv.end_max is not None and iv.core() and not coarse_calendar_time(r):
+                cores.append(iv.core())
+        periods = merge_periods(cores)
         if closed or opened:
             allrec = closed + opened
             u["mining_start_min"] = min(x[0] for x in allrec)
@@ -584,8 +666,8 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
                                 flagged.append(f"{sids[i]} {a[0]}–{a[1]} vs {sids[j]} {b_[0]}–{b_[1]}")
             u["mining_conflict"] = "CHECK" if flagged else ""
             u["notes"] = ("; ".join(flagged) + "; " if flagged else "") + u.get("notes", "")
-            u["timing_class"] = ("TEXT_DATED" if closed and not opened else
-                                 ("TEXT_PARTLY_DATED" if opened and closed else "TEXT_OPEN_ENDED"))
+            u["timing_class"] = ("TEXT_DATED" if closed and not opened and len(cores) == len(closed) else
+                                 ("TEXT_PARTLY_DATED" if closed else "TEXT_OPEN_ENDED"))
             parts = sorted({r["object_text"][:60] for r in acts if re.search(r"част|участ|зона|целик|южн|северн|западн|восточн",
                                                                            r["object_text"], re.I)})
             if parts:
@@ -661,7 +743,7 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
             u["_backfill"] = [{"y0": int(r["start_min"]), "y1": int(r["end_max"]) if r["end_max"] not in ("", None) else None,
                                "source_id": r["source_id"], "ev_id": r["ev_id"]}
                               for r in bfs if r["start_min"] not in ("", None) and r["status"] == "FACT"
-                              and r["planned_or_actual"] != "STATE_SNAPSHOT"]   # a state on a date is not a period
+                              and r["planned_or_actual"] == "ACTUAL" and not coarse_calendar_time(r)]
         u["secondary_mining"] = " | ".join(sorted({f"{r['value_as_printed'][:80]} [{r['planned_or_actual']}]"
                                                    for r in rows if r["attribute"] == "SECONDARY_MINING"}))[:300]
         u["events"] = " | ".join(sorted({f"{r['attribute']}: {r['value_as_printed'][:70]} ({r['date_as_printed'][:20]})"
@@ -670,7 +752,7 @@ def build_units(evidence, key_index, regions, layers, aliases=None, cal_sources=
         u["design_or_actual"] = ("ACTUAL" if "ACTUAL" in poas else ("PLANNED" if poas & {"PLANNED", "EXPECTED"} else
                                                                     ("DESIGN" if "DESIGN" in poas else "UNKNOWN")))
         stats = {r["status"] for r in rows}
-        u["status"] = ("FACT (даты как напечатаны); геометрия — DERIVATION" if acts and regs else
+        u["status"] = ("FACT (сведения об отработке); геометрия — DERIVATION" if acts and regs else
                        ("FACT (без геометрии)" if acts else ("DERIVATION (состояние по схемам плана)"
                                                               if u["timing_class"] == "PLAN_SNAPSHOT_ONLY" else "UNKNOWN")))
         if stats and "INTERPRETATION" in stats and not acts:
@@ -1503,7 +1585,7 @@ def gap_table(units, regions):
     lab = [u for u, g in units if u["plan_match"] == "LABEL_ON_PLAN_014" and u["seam"] in SEAMS]
     for s in SEAMS:
         us = [u for u in lab if u["seam"] == s]
-        dated = [u for u in us if u["timing_class"] in ("TEXT_DATED", "TEXT_PARTLY_DATED")]
+        dated = [u for u in us if any(t["kind"] == "PERIOD" for t in u.get("_timing", []))]
         rows.append({"topic": "даты выемки по тексту", "scope": f"подписанные области плана × {s}", "n_known": len(dated),
                      "n_total": len(us), "share": f"{len(dated) / len(us):.3f}" if us else "",
                      "what_is_missing": "годы начала/окончания выемки пласта по блоку/панели (план горных работ рудника)"})
@@ -1546,21 +1628,26 @@ def build_worldspec(units, out_path: Path) -> dict:
                           scope=Scope.SKRU1, scale=Scale.NOT_APPLICABLE)
 
     objs, events = [], []
+    exported = {u["unit_id"] for u, _ in units if u["seam"] in SEAMS and u["timing_class"] != "UNKNOWN"}
     for u, g in units:
         if u["seam"] not in SEAMS or u["timing_class"] in ("UNKNOWN",):
             continue
         srcs = refs(u["source_ids"].split(";"))
         oid = u["unit_id"].replace("?", "Q")
         prov = Provenance(status=EpistemicStatus.DERIVATION if srcs else EpistemicStatus.UNKNOWN, sources=srcs,
+                          notes=u.get("calendar_times_json") or None,
                           evidence_type=EvidenceType.DESCRIPTIVE if srcs else EvidenceType.NOT_APPLICABLE,
                           scope=Scope.SKRU1, scale=Scale.NOT_APPLICABLE,
-                          method="build_skru1_mine_history: объект × пласт, контур плана 014 в SH1" if srcs else None)
+                          method=(("build_skru1_mine_history: объект × пласт, контур плана 014 в SH1"
+                                   if g is not None else "build_skru1_mine_history: текст, контур не установлен")
+                                  if srcs else None))
         rec = u.get("_timing", [])
         bounds = sorted({f"{r['text']} ({r['ev_id']})" for r in rec if r["kind"] == "BOUND"})
         note = "; ".join(x for x in (u["mining_open_bounds"], "; ".join(bounds), u["derived_periods"] and
                                      f"выведенные периоды: {u['derived_periods']}") if x) or None
         objs.append(MiningObject(id=oid, name=f"{u['object_label']} / {u['seam']}", provenance=prov,
                                  kind=MiningObjectKind.MINED_AREA, notes=note,
+                                 parent_object=u["_parent_id"] if u.get("_parent_id") in exported else None,
                                  design_or_actual={"ACTUAL": DesignOrActual.ACTUAL, "PLANNED": DesignOrActual.DESIGN,
                                                    "DESIGN": DesignOrActual.DESIGN}.get(u["design_or_actual"],
                                                                                         DesignOrActual.UNKNOWN),

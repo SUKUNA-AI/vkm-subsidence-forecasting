@@ -80,7 +80,8 @@ def _expand_numbers(spec: str) -> tuple[list[int], bool]:
 def normalize_objects(text: str | None) -> tuple[list[str], list[str]]:
     """Object keys named in a cell and flags. Keys: ``BLK:<n>``, ``PAN:<n><kind>``, ``SUB:<n><kind>:<k><W|E>``.
 
-    Flags: ``RANGE_ENDS_ONLY`` (a printed range was reduced to its ends), ``NO_OBJECT`` (nothing recognised).
+    Flags include PARTIAL_EXTENT when a parent is named only to locate a part, RANGE_ENDS_ONLY
+    when a range was reduced to its ends, and NO_OBJECT when nothing was recognised.
     """
     if not text:
         return [], ["NO_OBJECT"]
@@ -149,6 +150,8 @@ def normalize_objects(text: str | None) -> tuple[list[str], list[str]]:
             out.append(k)
     if not out:
         flags.append("NO_OBJECT")
+    elif re.search(r"\b(?:част(?:ь|и|ью|ях|ей|ям)|полупанел\w*)\b", t, re.I):
+        flags.append("PARTIAL_EXTENT")
     return out, flags
 
 
