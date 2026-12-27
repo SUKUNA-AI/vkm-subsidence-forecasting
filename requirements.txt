@@ -1,0 +1,13 @@
+# Python 3.13 (CPython), x86-64. Native CPU wheels come from PyTorch and PyG.
+-c requirements-constraints.txt
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.12.0%2Bcpu-cp313-cp313-win_amd64.whl#sha256=59bc266826e683899d49ee0af9829f3eafd0a16e15b5db9dc591c8d955003b66 ; sys_platform == "win32" and platform_machine == "AMD64"
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.12.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=ada78018bdfa30d1c766596cd32d910dbf5b03424cd859231b6d2a00533de922 ; sys_platform == "linux" and platform_machine == "x86_64"
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.27.0%2Bcpu-cp313-cp313-win_amd64.whl#sha256=159c7d32de5256ed946b4188335b00d11e0c3f7838998f94eaa98384b0249600 ; sys_platform == "win32" and platform_machine == "AMD64"
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.27.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=ba77816bbde883c0c2075a1e284cf2e6f324472d4523442f5e3ae0812a98ae1e ; sys_platform == "linux" and platform_machine == "x86_64"
+torch-scatter @ https://data.pyg.org/whl/torch-2.12.0%2Bcpu/torch_scatter-2.1.2%2Bpt212cpu-cp313-cp313-win_amd64.whl#sha256=7d77874e006c0e2a8f2d8eaf8350d7e2495c4241bab8733e2af16597ef0a414a ; sys_platform == "win32" and platform_machine == "AMD64"
+torch-scatter @ https://data.pyg.org/whl/torch-2.12.0%2Bcpu/torch_scatter-2.1.2%2Bpt212cpu-cp313-cp313-linux_x86_64.whl#sha256=0f467781b2ae7496bf40f64ee5da44661f581ec2c6cfbc3b9da31c76aaf6d763 ; sys_platform == "linux" and platform_machine == "x86_64"
+torch-geometric==2.8.0.post1
+nvidia-physicsnemo==2.2.0
+numpy==2.5.4
+scipy==1.18.1
+pytest==8.4.2

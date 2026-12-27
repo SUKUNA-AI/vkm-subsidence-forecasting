@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Как меняется оседание · демонстрация ВКР</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f6f7;
+      --ink: #172d3a;
+      --muted: #4a6371;
+      --line: #d7e1e6;
+      --white: #fff;
+      --navy: #122e40;
+      --accent: #006f69;
+      --baseline: #9c4a22;
+      --observed: #263d4f;
+      --network: #007a73;
+      font: 16px/1.5 system-ui, 'Segoe UI', sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); }
+    button, select, input { font: inherit; }
+    .wrap { width: min(1200px, 100%); margin-inline: auto; padding-inline: clamp(14px, 3.8vw, 52px); }
+    .hero {
+      color: #fff;
+      background: linear-gradient(110deg, #102637, #143f51);
+      border-bottom: 4px solid #26988a;
+      padding-block: clamp(19px, 3.2vw, 39px) clamp(20px, 3.4vw, 44px);
+    }
+    .hero h1 { margin: 8px 0 6px; max-width: 24ch; font-size: clamp(2rem, 5vw, 3.75rem); line-height: 1.04; letter-spacing: -.036em; }
+    .hero p { margin: 12px 0 0; color: #d1e6ed; font-size: clamp(.95rem, 2.2vw, 1.12rem); max-width: 64ch; }
+    .synthetic {
+      margin: 0 0 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: .55rem;
+      border: 1px solid #6aa9ab;
+      padding: 4px 11px;
+      border-radius: 6px;
+      color: #e1fbf6;
+      font-size: .79rem;
+      font-weight: 650;
+    }
+    .synthetic::before { content: ''; width: 7px; height: 7px; background: #76ddc4; border-radius: 50%; }
+    main { padding-block: clamp(18px, 3vw, 32px) 25px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 24px; margin-block-end: 14px; }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    legend, .field-label { display: block; color: var(--muted); font-size: .83rem; font-weight: 675; padding: 0; margin-block-end: 4px; }
+    .segment { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; background: #e5ecef; border-radius: 8px; }
+    .segment label { position: relative; display: flex; flex: 1 1 auto; min-width: 0; }
+    .segment input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+    .segment span { flex: 1; text-align: center; padding: 9px 13px; border-radius: 6px; color: #304d5c; font-size: .88rem; font-weight: 650; cursor: pointer; }
+    .segment input:checked + span { background: var(--white); color: var(--accent); box-shadow: 0 1px 3px #172d3a24; }
+    #horizons { flex-wrap: nowrap; }
+    .segment input:focus-visible + span, select:focus-visible, summary:focus-visible { outline: 2px solid #0b8179; outline-offset: 2px; }
+    select { display: block; width: 100%; min-height: 44px; padding: 8px 30px 8px 10px; color: var(--ink); background: var(--white); border: 1px solid #b9c9d2; border-radius: 7px; cursor: pointer; }
+    .profile { min-width: 155px; }
+    .metrics-scope { margin: 0 0 5px; color: var(--muted); font-size: .79rem; }
+    .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 0 0 15px; }
+    .metric { min-width: 0; padding: 12px clamp(8px, 2vw, 16px); border: 1px solid var(--line); background: var(--white); border-radius: 9px; }
+    .metric dt { color: var(--muted); font-weight: 650; font-size: .81rem; line-height: 1.23; }
+    .metric dd { margin: 4px 0 0; font-size: clamp(1.05rem, 3.7vw, 1.8rem); font-variant-numeric: tabular-nums; font-weight: 720; line-height: 1.15; }
+    .metric .unit { font-size: .68em; font-weight: 580; }
+    .metric .base-tone { color: var(--baseline); }
+    .metric .net-tone { color: var(--accent); }
+    .analysis { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, .34fr); gap: 12px; align-items: start; }
+    .panel { min-width: 0; border: 1px solid var(--line); background: var(--white); border-radius: 10px; }
+    .panel-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; justify-content: space-between; padding: 14px 16px 3px; }
+    h2 { margin: 0; font-size: 1.12rem; line-height: 1.2; }
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 15px; padding: 7px 16px 0; margin: 0; list-style: none; font-size: .8rem; color: var(--muted); }
+    .legend li { display: flex; align-items: center; gap: 6px; }
+    .sample-line { display: inline-block; width: 19px; border-top: 2px solid var(--observed); }
+    .sample-line.base-tone { border-top: 2px dashed var(--baseline); }
+    .sample-line.net-tone { border-top: 3px solid var(--network); }
+    #chart { margin: 0 7px; }
+    #chart svg { display: block; width: 100%; color: var(--ink); }
+    #chart .axis-text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+    #chart .grid { stroke: #e6ecef; stroke-width: 1; }
+    #chart .zero { stroke: #8398a4; stroke-width: 1.15; }
+    #chart .axis { stroke: #a8bcc7; }
+    #chart .spotlight { stroke: #89a5af; stroke-dasharray: 3 3; }
+    #chart .target { fill: transparent; cursor: pointer; }
+    #chart .observed { color: var(--observed); }
+    #chart .baseline { color: var(--baseline); }
+    #chart .network { color: var(--network); }
+    #chart .curve { stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linejoin: round; }
+    #chart .curve.baseline { stroke-dasharray: 6 4; }
+    #chart .curve.network { stroke-width: 2.3; }
+    #chart .point { fill: currentColor; }
+    #chart .point.selected { stroke: #fff; stroke-width: 1.3; }
+    .chart-note { margin: 0; padding: 0 16px 14px; color: var(--muted); font-size: .83rem; }
+    .marker-panel { padding: 15px 16px 12px; }
+    .marker-panel h2 { margin-block-end: 11px; }
+    .marker-panel select { margin-block-end: 3px; }
+    .marker-distance { margin: 7px 0 9px; font-size: .82rem; color: var(--muted); }
+    .point-values { margin: 0; font-size: .84rem; }
+    .point-values > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 7px 0; border-top: 1px solid #e6ecef; }
+    .point-values dt { min-width: 0; }
+    .point-values dd { margin: 0; white-space: nowrap; font-weight: 690; font-variant-numeric: tabular-nums; }
+    .point-values .base-tone { color: var(--baseline); }
+    .point-values .net-tone { color: var(--accent); }
+    .more { margin-top: 12px; }
+    summary { padding: 13px 15px; font-size: .91rem; font-weight: 660; cursor: pointer; border-radius: 9px; }
+    .detail-content { padding: 0 15px 13px; font-size: .89rem; color: var(--muted); }
+    .detail-content p { max-width: 83ch; margin: 0 0 .65rem; }
+    .scroll-table { overflow-x: auto; border: 1px solid var(--line); border-radius: 5px; }
+    table { border-collapse: collapse; width: 100%; min-width: 480px; color: var(--ink); text-align: right; font-size: .83rem; font-variant-numeric: tabular-nums; }
+    th, td { padding: 7px 9px; border-bottom: 1px solid #e6ecef; }
+    thead { background: #eef4f7; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    th:first-child { text-align: left; }
+    [aria-current="true"] { background: #e5f4f1; }
+    code { overflow-wrap: anywhere; }
+    footer { padding-block: 0 25px; color: var(--muted); font-size: .8rem; }
+    [hidden] { display: none !important; }
+    @media (max-width: 745px) {
+      .analysis { grid-template-columns: minmax(0, 1fr); }
+      .marker-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); align-content: start; column-gap: 12px; }
+      .marker-panel h2 { grid-column: 1 / -1; }
+      .marker-panel .point-values { grid-column: 2; grid-row: 2 / span 2; }
+      .point-values > div:first-child { border-top: 0; padding-top: 0; }
+    }
+    @media (max-width: 540px) {
+      .hero p { margin-top: 9px; }
+      .metric dt { min-height: 2.45em; }
+    }
+    @media (min-width: 370px) and (max-width: 540px) {
+      .controls { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 8px; }
+      .controls .profile { min-width: 0; }
+      .controls .segment span { padding-inline: 5px; }
+    }
+    @media (max-width: 405px) {
+      .controls { gap: 9px; }
+      .metrics { gap: 5px; }
+      .metric dt { font-size: .76rem; }
+      .panel-head, .legend, .chart-note, .marker-panel { padding-inline: 10px; }
+      .panel-head { gap: 6px 12px; }
+      .legend { gap: 4px 11px; }
+      .point-values { font-size: .76rem; }
+    }
+    @media (max-width: 369px) {
+      .controls > * { flex: 1 1 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap">
+      <div class="synthetic">Синтетический расчёт</div>
+      <h1>Как меняется оседание</h1>
+      <p>Сравните базовый прогноз и прогноз с поправкой графовой сети AMHF (BiStrideMeshGraphNet) на двух сроках. Геометрия, календарь и наблюдения синтетические.</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Для переключения сроков и реперов включите JavaScript в браузере.</noscript>
+    <div class="controls">
+      <fieldset>
+        <legend>Срок прогноза</legend>
+        <div class="segment" id="horizons"></div>
+      </fieldset>
+      <label class="profile"><span class="field-label">Профиль реперов</span><select id="profile"></select></label>
+    </div>
+    <p id="metrics-scope" class="metrics-scope">Средняя абсолютная ошибка по всем контрольным профилям</p>
+    <dl class="metrics" aria-labelledby="metrics-scope" aria-live="polite">
+      <div class="metric"><dt>Ошибка базового</dt><dd class="base-tone" id="mae-base"></dd></div>
+      <div class="metric"><dt>Ошибка сети</dt><dd class="net-tone" id="mae-network"></dd></div>
+      <div class="metric"><dt>Разница ошибок</dt><dd id="mae-change"></dd></div>
+    </dl>
+    <section class="analysis" aria-label="График и значения по реперам">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 id="chart-heading">Профиль оседаний</h2>
+          <fieldset aria-label="Показывать на графике">
+            <div class="segment">
+              <label><input type="radio" name="view" value="settlement" checked><span>Оседание</span></label>
+              <label><input type="radio" name="view" value="error"><span>Ошибка</span></label>
+            </div>
+          </fieldset>
+        </div>
+        <ul class="legend" aria-label="Ряды данных">
+          <li id="legend-observed"><span class="sample-line"></span>Синт. наблюдение</li>
+          <li><span class="sample-line base-tone"></span>Базовый прогноз</li>
+          <li><span class="sample-line net-tone"></span>Прогноз сети</li>
+        </ul>
+        <div id="chart"></div>
+        <p id="chart-note" class="chart-note"></p>
+      </div>
+      <section class="panel marker-panel" aria-labelledby="marker-heading">
+        <h2 id="marker-heading">Значения по реперу</h2>
+        <label><span class="field-label">Репер</span><select id="marker"></select></label>
+        <p id="marker-distance" class="marker-distance"></p>
+        <dl class="point-values" aria-live="polite">
+          <div><dt>Синт. наблюдение</dt><dd id="point-observed"></dd></div>
+          <div class="base-tone"><dt>Базовый прогноз</dt><dd id="point-baseline"></dd></div>
+          <div class="net-tone"><dt>Прогноз сети</dt><dd id="point-network"></dd></div>
+          <div><dt>Ошибка базового</dt><dd id="point-baseline-error"></dd></div>
+          <div><dt>Ошибка сети</dt><dd id="point-network-error"></dd></div>
+        </dl>
+      </section>
+    </section>
+    <details class="panel more" id="profile-details">
+      <summary>Таблица текущего профиля</summary>
+      <div class="detail-content">
+        <div class="scroll-table" tabindex="0" role="region" aria-label="Значения по реперам, таблица прокручивается по горизонтали">
+          <table aria-label="Значения и знаковые ошибки по реперам">
+            <thead><tr><th scope="col">Репер</th><th scope="col">Положение, м</th><th scope="col">Набл., мм</th><th scope="col">Базовый, мм</th><th scope="col">Сеть, мм</th><th scope="col">Ошибка баз., мм</th><th scope="col">Ошибка сети, мм</th></tr></thead>
+            <tbody id="table-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+    <details class="panel more">
+      <summary>Метод расчёта и источник данных</summary>
+      <div class="detail-content">
+        <p>Базовый прогноз складывается из механического приращения по заданным сценариям и прогноза остатка. Остаток — разность раннего измерения и механического расчёта. Его прогнозируют по двум интервалам между тремя ранними съёмками.</p>
+        <p>Двухуровневая сеть AMHF (BiStrideMeshGraphNet) извлекает признаки двух ранних интервалов на графе поверхности. Выходной слой корректирует среднее оседание и форму профиля. При совместном дообучении учитываются ошибки прогноза на окнах разработки и механическая потеря по невязке равновесия и энергии.</p>
+        <p>Контрольные прогнозы строятся по ранним историям. Синтетические контрольные исходы формируются или читаются только после фиксации прогнозов.</p>
+        <p>На графике показано приращение оседания от последней опорной эпохи. Для линии ошибки из прогноза вычтено синтетическое наблюдение. Средняя абсолютная ошибка (MAE) рассчитана по всем реперам всех контрольных профилей для выбранного срока. Разница показывает MAE сети минус MAE базового прогноза. Отрицательная разница означает меньшую ошибку сети на этом примере. Ошибки вычислены до округления.</p>
+        <p>Хеш исходной выгрузки расчёта (SHA-256) <code id="source-hash"></code>.</p>
+      </div>
+    </details>
+  </main>
+  <footer class="wrap">Демонстрация алгоритма ВКР по прогнозированию оседаний земной поверхности на ВКМ.</footer>
+  <script type="application/json" id="demo-data">{"horizons":[{"years":3.0,"profiles":[{"id":"TEST-01","rows":[{"marker":"R01","distance":0.0,"observed":3.472841812777432,"baseline":4.956771351016757,"network":4.7542278943456955},{"marker":"R02","distance":56.875,"observed":3.7756981822905047,"baseline":5.477970600366179,"network":5.273945600588109},{"marker":"R03","distance":113.75,"observed":4.087984811239849,"baseline":6.055518066024939,"network":5.85023459943776},{"marker":"R04","distance":170.625,"observed":4.421873135279135,"baseline":6.715486687515084,"network":6.508096020869924},{"marker":"R05","distance":227.5,"observed":4.783481026839311,"baseline":7.47702410556479,"network":7.263775976083306},{"marker":"R06","distance":284.375,"observed":5.027920850702905,"baseline":8.029282689938329,"network":7.808634394723466},{"marker":"R07","distance":341.25,"observed":5.025502783706351,"baseline":8.083496787543444,"network":7.859743057821652},{"marker":"R08","distance":398.125,"observed":4.825316134105776,"baseline":7.728585102553677,"network":7.503796050286155},{"marker":"R09","distance":455.0,"observed":4.502411396140495,"baseline":7.118656120283296,"network":6.893537178631675}]},{"id":"TEST-02","rows":[{"marker":"R01","distance":0.0,"observed":4.806873769598717,"baseline":5.428121545283708,"network":5.298743846742295},{"marker":"R02","distance":56.875,"observed":4.444489261794143,"baseline":5.065411895458369,"network":4.937419482830929},{"marker":"R03","distance":113.75,"observed":4.299649766552044,"baseline":4.976076592762788,"network":4.846715050767377},{"marker":"R04","distance":170.625,"observed":4.2222702969673485,"baseline":5.186188576719013,"network":5.0536671427273845},{"marker":"R05","distance":227.5,"observed":4.13620602489685,"baseline":5.714895488055216,"network":5.576510764267442},{"marker":"R06","distance":284.375,"observed":3.9999582555892417,"baseline":6.251349696535673,"network":6.107060046744485},{"marker":"R07","distance":341.25,"observed":3.8797010914657193,"baseline":6.506785549068125,"network":6.35926213389481},{"marker":"R08","distance":398.125,"observed":3.945066956433749,"baseline":6.570121749826115,"network":6.420661967052435},{"marker":"R09","distance":455.0,"observed":4.198129152116788,"baseline":6.59546678412391,"network":6.442672277060774}]}]},{"years":6.0,"profiles":[{"id":"TEST-01","rows":[{"marker":"R01","distance":0.0,"observed":6.130021325311461,"baseline":9.401956166946427,"network":8.982352964183372},{"marker":"R02","distance":56.875,"observed":6.644149311269416,"baseline":10.188999329575836,"network":9.766477516537707},{"marker":"R03","distance":113.75,"observed":7.142275568417524,"baseline":11.008228947564437,"network":10.583248337176784},{"marker":"R04","distance":170.625,"observed":7.63055485503515,"baseline":11.880502375992762,"network":11.45138547228842},{"marker":"R05","distance":227.5,"observed":8.104005154913146,"baseline":12.81829650154177,"network":12.377568584786808},{"marker":"R06","distance":284.375,"observed":8.410534935200907,"baseline":13.51215099546869,"network":13.056692985656015},{"marker":"R07","distance":341.25,"observed":8.426640098256108,"baseline":13.690828087148937,"network":13.229145034154264},{"marker":"R08","distance":398.125,"observed":8.223123726327898,"baseline":13.476165164265392,"network":13.012325785682716},{"marker":"R09","distance":455.0,"observed":7.899191717904259,"baseline":13.053596505726432,"network":12.588960716940655}]},{"id":"TEST-02","rows":[{"marker":"R01","distance":0.0,"observed":9.024172141285355,"baseline":10.096452648849379,"network":9.828027241670846},{"marker":"R02","distance":56.875,"observed":8.247246289987547,"baseline":9.32163307416332,"network":9.055992977689401},{"marker":"R03","distance":113.75,"observed":7.723191897188734,"baseline":8.963700444563894,"network":8.695378863298425},{"marker":"R04","distance":170.625,"observed":7.386760935626594,"baseline":9.043512115131636,"network":8.768978777993281},{"marker":"R05","distance":227.5,"observed":7.161219017516885,"baseline":9.573544972547502,"network":9.28745144559985},{"marker":"R06","distance":284.375,"observed":6.986741385899261,"baseline":10.244338688068726,"network":9.946559056248251},{"marker":"R07","distance":341.25,"observed":6.92142935654168,"baseline":10.784655491070719,"network":10.480396199101085},{"marker":"R08","distance":398.125,"observed":7.140269543343898,"baseline":11.316332769236361,"network":11.008072279202626},{"marker":"R09","distance":455.0,"observed":7.657358200180827,"baseline":12.024804801474033,"network":11.709666667556407}]}]}],"sha256":"d0b379e6148d68c0b59a1ad8cb1bde1796052ec20f957d61b093ec3c5b482f8b"}</script>
+  <script>
+    'use strict';
+
+    const data = JSON.parse(document.getElementById('demo-data').textContent);
+    const element = id => document.getElementById(id);
+    const regular = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+    const decimal = { minimumFractionDigits: 2, maximumFractionDigits: 2 };
+    const settlement = new Intl.NumberFormat('ru-RU', decimal);
+    const withSign = new Intl.NumberFormat('ru-RU', { ...decimal, signDisplay: 'exceptZero' });
+    const horizonFormat = new Intl.NumberFormat('ru-RU', { style: 'unit', unit: 'year', unitDisplay: 'long' });
+    const profileSelect = element('profile');
+    const markerSelect = element('marker');
+    const chart = element('chart');
+    const state = { horizon: 0, profile: '', marker: '', view: 'settlement' };
+
+    const signed = value => withSign.format(value).replace('-', '−');
+    const millimeters = value => `${settlement.format(value)} мм`;
+    const errorMillimeters = value => `${signed(value)} мм`;
+    const horizonLabel = horizon => `Через ${horizonFormat.format(horizon.years)}`;
+    const selectedHorizon = () => data.horizons[state.horizon];
+    const selectedProfile = () => selectedHorizon().profiles.find(profile => profile.id === state.profile);
+    const observedError = (row, key) => row[key] - row.observed;
+
+    function populateSelect(select, items, previous) {
+      select.replaceChildren(...items.map(item => new Option(item, item)));
+      if (items.includes(previous)) select.value = previous;
+      return select.value;
+    }
+
+    function updateHorizon() {
+      const { profiles } = selectedHorizon();
+      state.profile = populateSelect(profileSelect, profiles.map(profile => profile.id), state.profile);
+      let totalRows = 0;
+      let totalBaseline = 0;
+      let totalNetwork = 0;
+      for (const { rows } of profiles) {
+        totalRows += rows.length;
+        for (const row of rows) {
+          totalBaseline += Math.abs(observedError(row, 'baseline'));
+          totalNetwork += Math.abs(observedError(row, 'network'));
+        }
+      }
+      metricValue('mae-base', settlement.format(totalBaseline / totalRows));
+      metricValue('mae-network', settlement.format(totalNetwork / totalRows));
+      metricValue('mae-change', signed((totalNetwork - totalBaseline) / totalRows));
+      updateProfile();
+    }
+
+    function metricValue(id, value) {
+      const unit = document.createElement('span');
+      unit.className = 'unit';
+      unit.textContent = 'мм';
+      element(id).replaceChildren(`${value} `, unit);
+    }
+
+    function updateProfile() {
+      state.marker = populateSelect(markerSelect, selectedProfile().rows.map(row => row.marker), state.marker);
+      updateMarker();
+    }
+
+    function updateMarker() {
+      const { rows } = selectedProfile();
+      const row = rows.find(row => row.marker === state.marker);
+      element('marker-distance').textContent = `${regular.format(row.distance)} м по профилю`;
+      element('point-observed').textContent = millimeters(row.observed);
+      element('point-baseline').textContent = millimeters(row.baseline);
+      element('point-network').textContent = millimeters(row.network);
+      element('point-baseline-error').textContent = errorMillimeters(observedError(row, 'baseline'));
+      element('point-network-error').textContent = errorMillimeters(observedError(row, 'network'));
+      if (element('profile-details').open) drawTable(rows);
+      drawChart();
+    }
+
+    function drawTable(rows) {
+      element('table-rows').replaceChildren(...rows.map(row => {
+        const tr = document.createElement('tr');
+        if (row.marker === state.marker) tr.setAttribute('aria-current', 'true');
+        const header = document.createElement('th');
+        header.scope = 'row';
+        header.textContent = row.marker;
+        tr.append(header);
+        for (const value of [regular.format(row.distance), settlement.format(row.observed), settlement.format(row.baseline), settlement.format(row.network), signed(observedError(row, 'baseline')), signed(observedError(row, 'network'))]) {
+          tr.insertCell().textContent = value;
+        }
+        return tr;
+      }));
+    }
+
+    function svgNode(name, attributes = {}, content) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+      for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+      if (content !== undefined) node.textContent = content;
+      return node;
+    }
+
+    function tickStep(span, count) {
+      const rough = span / count;
+      const magnitude = 10 ** Math.floor(Math.log10(rough));
+      const normal = rough / magnitude;
+      return magnitude * ([1, 2, 2.5, 5, 10].find(candidate => candidate >= normal) ?? 10);
+    }
+
+    function distanceTicks(min, max, desiredCount) {
+      if (min === max) return [min];
+      const step = tickStep(max - min, desiredCount);
+      const distances = [min];
+      for (let index = Math.floor(min / step) + 1; index < Math.ceil(max / step); index++) {
+        const distance = index * step;
+        if (distance - min >= step * .45 && max - distance >= step * .45) distances.push(distance);
+      }
+      distances.push(max);
+      return distances;
+    }
+
+    function drawChart() {
+      const { rows } = selectedProfile();
+      const errorView = state.view === 'error';
+      const keys = errorView ? ['baseline', 'network'] : ['observed', 'baseline', 'network'];
+      const title = errorView ? 'Профиль ошибок' : 'Профиль оседаний';
+      element('chart-heading').textContent = title;
+      element('legend-observed').hidden = errorView;
+      element('chart-note').textContent = errorView
+        ? 'Ошибка = прогноз − наблюдение. Положительная ошибка означает завышенное оседание.'
+        : 'Оседание положительно вниз. Нажмите точку графика, чтобы выбрать репер.';
+
+      const width = Math.max(200, Math.round(chart.clientWidth));
+      const height = width < 500 ? 238 : 330;
+      const left = width < 400 ? 48 : 59;
+      const right = width - 18;
+      const top = 27;
+      const bottom = height - 46;
+      const xMin = rows[0].distance;
+      const xMax = rows.at(-1).distance;
+      const x = value => xMin === xMax ? (left + right) / 2 : left + (value - xMin) / (xMax - xMin) * (right - left);
+      const value = (row, key) => errorView ? observedError(row, key) : row[key];
+      let yMin = Infinity;
+      let yMax = -Infinity;
+      for (const row of rows) {
+        for (const key of keys) {
+          yMin = Math.min(yMin, value(row, key));
+          yMax = Math.max(yMax, value(row, key));
+        }
+      }
+      if (errorView) {
+        yMax = Math.max(Math.abs(yMin), Math.abs(yMax), .01);
+        yMin = -yMax;
+      } else if (yMin === yMax) {
+        yMin -= .5;
+        yMax += .5;
+      }
+      const yStep = tickStep(yMax - yMin, 5);
+      const firstTick = Math.floor(yMin / yStep);
+      const lastTick = Math.ceil(yMax / yStep);
+      const y = number => {
+        const proportion = (number / yStep - firstTick) / (lastTick - firstTick);
+        return errorView ? bottom - proportion * (bottom - top) : top + proportion * (bottom - top);
+      };
+      const svg = svgNode('svg', { viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-labelledby': 'svg-title svg-description' });
+      svg.append(svgNode('title', { id: 'svg-title' }, `${title} · ${state.profile} · ${horizonLabel(selectedHorizon())}`));
+      svg.append(svgNode('desc', { id: 'svg-description' }, 'Точные значения приведены в панели репера и в таблице текущего профиля.'));
+      svg.append(svgNode('text', { x: left, y: 14, class: 'axis-text' }, errorView ? 'Ошибка, мм' : 'Оседание, мм ↓'));
+      svg.append(svgNode('text', { x: (left + right) / 2, y: height - 6, 'text-anchor': 'middle', class: 'axis-text' }, 'Положение по профилю, м'));
+
+      for (let tick = firstTick; tick <= lastTick; tick++) {
+        const number = tick * yStep;
+        const position = y(number);
+        svg.append(svgNode('line', { x1: left, y1: position, x2: right, y2: position, class: errorView && tick === 0 ? 'zero' : 'grid' }));
+        svg.append(svgNode('text', { x: left - 6, y: position + 4, 'text-anchor': 'end', class: 'axis-text' }, regular.format(number)));
+      }
+      svg.append(svgNode('line', { x1: left, y1: top, x2: left, y2: bottom, class: 'axis' }));
+      svg.append(svgNode('line', { x1: left, y1: bottom, x2: right, y2: bottom, class: 'axis' }));
+      for (const distance of distanceTicks(xMin, xMax, width < 500 ? 4 : 6)) {
+        const position = x(distance);
+        svg.append(svgNode('line', { x1: position, y1: bottom, x2: position, y2: bottom + 4, class: 'axis' }));
+        svg.append(svgNode('text', { x: position, y: bottom + 17, 'text-anchor': 'middle', class: 'axis-text' }, regular.format(distance)));
+      }
+
+      const selectedRow = rows.find(row => row.marker === state.marker);
+      const selectedX = x(selectedRow.distance);
+      svg.append(svgNode('line', { x1: selectedX, y1: top, x2: selectedX, y2: bottom, class: 'spotlight' }));
+      for (const key of keys) {
+        const points = rows.map(row => `${x(row.distance)},${y(value(row, key))}`).join(' ');
+        svg.append(svgNode('polyline', { points, class: `curve ${key}` }));
+        for (const row of rows) {
+          const current = row === selectedRow;
+          svg.append(svgNode('circle', { cx: x(row.distance), cy: y(value(row, key)), r: current ? 5 : 2.3, class: `point ${key}${current ? ' selected' : ''}` }));
+        }
+      }
+      const hitbox = svgNode('rect', { x: left - 8, y: top - 7, width: right - left + 16, height: bottom - top + 14, class: 'target' });
+      hitbox.addEventListener('click', event => {
+        const bounds = svg.getBoundingClientRect();
+        const pointerX = (event.clientX - bounds.left) * width / bounds.width;
+        const nearest = rows.reduce((best, row) => Math.abs(x(row.distance) - pointerX) < Math.abs(x(best.distance) - pointerX) ? row : best);
+        state.marker = markerSelect.value = nearest.marker;
+        updateMarker();
+      });
+      svg.append(hitbox);
+      chart.replaceChildren(svg);
+    }
+
+    for (const [index, horizon] of data.horizons.entries()) {
+      const label = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'horizon';
+      radio.checked = index === state.horizon;
+      radio.addEventListener('change', () => {
+        state.horizon = index;
+        updateHorizon();
+      });
+      const text = document.createElement('span');
+      text.textContent = horizonLabel(horizon);
+      label.append(radio, text);
+      element('horizons').append(label);
+    }
+    profileSelect.addEventListener('change', () => {
+      state.profile = profileSelect.value;
+      updateProfile();
+    });
+    markerSelect.addEventListener('change', () => {
+      state.marker = markerSelect.value;
+      updateMarker();
+    });
+    for (const radio of document.querySelectorAll('input[name="view"]')) {
+      radio.addEventListener('change', () => {
+        state.view = radio.value;
+        drawChart();
+      });
+    }
+    element('profile-details').addEventListener('toggle', event => {
+      if (event.currentTarget.open) drawTable(selectedProfile().rows);
+    });
+    element('source-hash').textContent = data.sha256;
+    updateHorizon();
+    new ResizeObserver(drawChart).observe(chart);
+  </script>
+</body>
+</html>
