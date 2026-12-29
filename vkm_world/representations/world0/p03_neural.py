@@ -49,8 +49,8 @@ def _torch_sparse(matrix, *, device, dtype):
     edges, values = _edges(matrix)
     return torch.sparse_coo_tensor(
         torch.as_tensor(edges, device=device),
-        torch.as_tensor(values, dtype=dtype, device=device),
-        size=matrix.shape, check_invariants=False,
+        torch.tensor(values, dtype=dtype, device=device),
+        size=matrix.shape, check_invariants=True,
     ).coalesce()
 
 

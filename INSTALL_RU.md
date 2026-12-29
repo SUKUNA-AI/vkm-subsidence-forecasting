@@ -1,19 +1,52 @@
-# Установка и проверка AMHF R32F на CPU
+# Установка и запуск
 
-Для Windows x86-64 используйте CPython 3.13 и PowerShell. Команды выполняются из каталога, в котором находятся `amhf/` и `requirements.txt`.
+Загрузите [ZIP исходников vkr-2026.2](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-vkr-2026.2.zip). Распакуйте его и перейдите в каталог с `README.md`, `requirements.txt` и папкой `amhf`. Команды выполняются здесь. Для готового [наглядного примера](demo/README.md) устанавливать Python не требуется.
+
+## Windows x64, PowerShell
+
+Проверенная среда — CPython 3.13 x64. Если `py` не найден, проверьте `python --version`. Для версии 3.13 вместо `py -3.13` можно использовать `python`.
 
 ```powershell
 py -3.13 -m venv .venv
-$amhfPython = ".\.venv\Scripts\python.exe"
-& $amhfPython -m pip --isolated install --index-url https://pypi.org/simple -r requirements.txt
-& $amhfPython -m pip check
-& $amhfPython -c "import torch; from torch_scatter import scatter; assert torch.version.cuda is None; assert scatter(torch.ones(3), torch.tensor([0, 0, 1])).tolist() == [2.0, 1.0]; print(torch.__version__)"
-& $amhfPython -m amhf --out run-synthetic
-& $amhfPython -m pytest -q
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install numpy==2.5.4
+& $py -m amhf --help
 ```
 
-Для запуска нужен новый или пустой каталог `run-synthetic`. При повторном запуске укажите другой путь. Выходные файлы относятся к учебной синтетической конфигурации.
+Теперь доступны [расчёт по съёмкам и проверка](docs/survey.md) и [построение рисунков](docs/plots.md). Активация окружения не нужна. После открытия нового окна PowerShell повторите строку с `$py`. В примерах, которые начинаются с `python`, можно заменить его на `& $py`.
 
-Файл зависимостей задаёт процессорные сборки PyTorch 2.12.0, TorchVision 0.27.0 и расширения `torch-scatter` 2.1.2 для этой версии PyTorch с контрольными суммами SHA-256. Остальные пакеты устанавливаются из PyPI. Их версии зафиксированы в `requirements.txt` и `requirements-constraints.txt` по окружению Windows. PhysicsNeMo 2.2.0 использует стандартный пакет Warp (136 МБ для Windows), который содержит компоненты CUDA и поддерживает выполнение на CPU. Для этого примера установка CUDA и видеокарта не требуются. [Документация PyTorch](https://docs.pytorch.org/get-started/) · [Документация PyG](https://pytorch-geometric.readthedocs.io/en/latest/install/installation.html) · [Документация Warp](https://nvidia.github.io/warp/latest/user_guide/installation.html)
+Для `demo`, `fit` и `forecast` установите также зависимости для центрального процессора. Видеокарта не нужна. Для первого скачивания нужен доступ к PyPI, PyTorch и PyG.
 
-Для Linux x86-64 предусмотрены ссылки на процессорные колёса для CPython 3.13 и glibc 2.28 или новее. Используйте `python3.13 -m venv .venv` и `.venv/bin/python` вместо переменной PowerShell. Сквозная проверка приведённых команд выполняется на Windows.
+```powershell
+& $py -m pip --isolated install --index-url https://pypi.org/simple -r requirements.txt
+& $py -m pip check
+& $py -c "import torch; from torch_scatter import scatter; assert torch.version.cuda is None; assert scatter(torch.ones(3), torch.tensor([0, 0, 1])).tolist() == [2.0, 1.0]; print(torch.__version__)"
+& $py -m pytest -q
+```
+
+Ожидается PyTorch 2.12.0+cpu. На проверенной сборке прошли 90 тестов. При импорте зависимостей возможны предупреждения PyTorch об устаревании `torch.jit.script` и `torch.jit.script_method`. Наличие предупреждения не заменяет проверку кода завершения.
+
+## Linux x86-64
+
+Предусмотрены ссылки на процессорные сборки для CPython 3.13 и glibc от 2.28. Полный запуск выпуска проверен на Windows. Для Linux используйте следующие команды.
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
+.venv/bin/python -m amhf demo --out results/demo
+```
+
+## Если запуск остановился
+
+| Сообщение или симптом | Что проверить |
+|---|---|
+| `No module named amhf` | Команда запускается из каталога, внутри которого лежит папка `amhf`. |
+| Не найдено совместимое колесо PyTorch | Проверьте, что это CPython 3.13 x64 и 64-разрядная ОС. Не смешивайте сборки CUDA и CPU. |
+| Неверные заголовки таблицы | Экспортируйте CSV в UTF‑8 с запятыми, числа с десятичной точкой. Сравните с [шаблоном](examples/line.csv). |
+| Папка занята результатами | Задайте другое имя после `--out`. Не удаляйте предыдущие результаты ради повторного запуска. |
+| Нет файла участка или весов | По трём съёмкам доступен `survey`. Для `forecast` нужны параметры механики, соответствующие им веса и ожидаемая контрольная сумма. |
+| Весам не соответствует матрица или эпоха | Проверьте неизменность модели участка и даты учебных целей. Для другой геометрии подготовьте отдельный расчёт. |
+| Нет карты | Проверьте, что заданы обе координаты в метрах и у разных реперов разные пары координат. |
+
+[Три способа работы с кодом](README.md) · [Численная сверка](docs/reproduction.md)

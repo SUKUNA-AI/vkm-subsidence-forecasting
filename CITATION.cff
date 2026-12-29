@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "При использовании программы укажите автора и выпуск."
+title: "AMHF. Прогноз оседаний земной поверхности по маркшейдерским наблюдениям"
+type: software
+authors:
+  - family-names: "Коряев"
+    given-names: "Илья Дмитриевич"
+version: "vkr-2026.2"
+repository-code: "https://github.com/SUKUNA-AI/vkm-subsidence-forecasting"
+url: "https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/tag/vkr-2026.2"
+keywords:
+  - "оседание земной поверхности"
+  - "маркшейдерские наблюдения"
+  - "геомеханика"
+  - "графовые нейронные сети"

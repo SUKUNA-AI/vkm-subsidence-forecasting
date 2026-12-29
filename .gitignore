@@ -6,3 +6,7 @@ results/
 *.pt
 .env
 .env.*
+reference/
+AMHF-*.zip
+SHA256SUMS.txt
+run-*/
