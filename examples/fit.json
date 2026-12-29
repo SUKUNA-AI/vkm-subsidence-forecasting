@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "seed": 874,
+  "training": {
+    "pretrain_steps": 1,
+    "head_steps": 1,
+    "joint_steps": 1,
+    "batch_size": 1
+  },
+  "windows": [
+    {
+      "id": "demo-development",
+      "survey": "site-training-line.csv",
+      "outcomes": "site-training-outcome.csv",
+      "target_year": 2012.0,
+      "available_year": 2012.0,
+      "weight": 1.0
+    }
+  ]
+}

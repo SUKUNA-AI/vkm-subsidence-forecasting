@@ -1,3 +1,3 @@
-"""Portable, synthetic demonstration of the AMHF R32F workflow."""
+"""Профильный прогноз оседаний и проверка его точности."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
