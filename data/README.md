@@ -11,7 +11,7 @@
 | `station_id` | Идентификатор репера из таблицы 1 |
 | `epoch_year` | Год кампании в исходной таблице |
 | `reference_epoch_year` | Год первого опубликованного наблюдения этого репера |
-| `ellipsoid_height_m` | Эллипсоидальная высота в метрах относительно эллипсоида NAD83 |
+| `ellipsoid_height_m` | Эллипсоидальная высота в метрах в системе NAD83 |
 | `height_change_up_mm` | Опубликованная разность высот в миллиметрах, положительный знак направлен вверх |
 | `subsidence_down_mm` | Производная величина в миллиметрах, равная `-height_change_up_mm`, положительный знак направлен вниз |
 
@@ -30,7 +30,7 @@ python verify_coachella_gps.py
 Для проверки происхождения и побайтового воспроизведения скачайте таблицу и запустите следующие команды.
 
 ```bash
-curl -fL https://pubs.usgs.gov/sir/2007/5251/table1.html -o table1.html
+curl.exe -fL https://pubs.usgs.gov/sir/2007/5251/table1.html -o table1.html
 python verify_coachella_gps.py --html table1.html
 python verify_coachella_gps.py --html table1.html --rebuild reproduced.csv
 ```

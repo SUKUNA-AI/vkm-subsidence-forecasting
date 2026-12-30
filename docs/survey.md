@@ -4,11 +4,12 @@
 
 ## Пример
 
-Из корня проекта выполните первую команду. Вторую запускайте, когда появятся контрольные наблюдения. Для каждой команды укажите новую или пустую папку.
+После [установки NumPy](../INSTALL_RU.md) откройте PowerShell в корне проекта и выполните первую команду. Вторую запускайте, когда появятся контрольные наблюдения. Для каждой команды укажите новую или пустую папку.
 
-```bash
-python -m amhf survey --input examples/line.csv --out results/line --horizon 3 6
-python -m amhf score --forecast results/line/forecast.csv --observed examples/observed.csv --out results/check
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m amhf survey --input examples/line.csv --out results/line --horizon 3 6
+& $py -m amhf score --forecast results/line/forecast.csv --observed examples/observed.csv --out results/check
 ```
 
 [Профиль](../examples/line.csv) и [контроль](../examples/observed.csv) синтетические. Девять реперов наблюдали в 2010, 2013 и 2022 годах. Сроки 3 и 6 лет отсчитываются от 2022 года. Получится 18 строк прогноза. Например, на R01 за последние девять лет оседание выросло с 4 до 10 мм. При сохранении скорости за следующие три года добавится (10 − 4) × 3 / 9 = 2 мм. Контрольное приращение равно 1,4 мм, поэтому ошибка этого способа составляет +0,6 мм.

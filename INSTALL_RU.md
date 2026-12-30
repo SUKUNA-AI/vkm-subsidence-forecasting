@@ -1,6 +1,6 @@
 # Установка и запуск
 
-Загрузите [ZIP исходников vkr-2026.2](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-vkr-2026.2.zip). Распакуйте его и перейдите в каталог с `README.md`, `requirements.txt` и папкой `amhf`. Команды выполняются здесь. Для готового [наглядного примера](demo/README.md) устанавливать Python не требуется.
+Загрузите [полный ZIP vkr-2026.3](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/AMHF-vkr-2026.3.zip). [Сверьте SHA-256](docs/usage.md#archive). Распакуйте архив и перейдите в каталог с `README.md`, `requirements.txt` и папкой `amhf`. Команды выполняются здесь. Здесь уже есть учебные веса в папке `reference/model`. Для [демонстрации](demo/README.md) достаточно открыть `AMHF-demo.html` в браузере. Если вы выбрали **Code → Download ZIP** или Git, [добавьте учебные веса](docs/usage.md#github-clone).
 
 ## Windows x64, PowerShell
 
@@ -39,7 +39,7 @@ $py = ".\.venv\Scripts\python.exe"
 
 Ожидается PyTorch 2.12.0+cpu. При импорте зависимостей возможны предупреждения PyTorch об устаревании `torch.jit.script` и `torch.jit.script_method`. Наличие предупреждения не заменяет проверку кода завершения.
 
-Для прогноза по готовым весам перейдите к [численной сверке](docs/reproduction.md). Команда `& $py -m pytest -q` запускает полный набор тестов, включая обучение на учебных данных. На проверенной сборке прошли 90 тестов.
+Для прогноза по готовым весам перейдите к [численной сверке](docs/reproduction.md). Команда `& $py -m pytest -q` запускает полный набор тестов, включая обучение на учебных данных.
 
 ## Linux x86-64
 
@@ -52,7 +52,13 @@ python3.13 -m venv .venv
 .venv/bin/python -m amhf --help
 ```
 
-Для учебного расчёта с обучением выполните `.venv/bin/python -m amhf demo --out results/demo`.
+Для запуска с учебными весами из полного ZIP выполните команды в той же папке.
+
+```bash
+hash=$(.venv/bin/python -c "import json; print(json.load(open('reference/model/summary.json'))['checkpoint_sha256'])")
+.venv/bin/python -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 --checkpoint reference/model/checkpoint.pt --checkpoint-sha256 "$hash" --out results/site
+.venv/bin/python -m amhf score --forecast results/site/forecast.csv --observed examples/site-observed.csv --out results/site-check
+```
 
 ## Если запуск остановился
 

@@ -1,10 +1,11 @@
 # Профили и карты реперов
 
-Команда читает готовый расчёт одной линии. Для разных линий укажите разные входные файлы и папки вывода. Папка должна быть новой или пустой.
+Выполните [расчёт линии и сравнение с контролем](survey.md#пример) в PowerShell. Затем из той же папки запустите команды ниже. Для разных линий укажите разные входные файлы и папки вывода. Папка должна быть новой или пустой.
 
-```bash
-python -m amhf plot --input results/forecast.csv --out figures
-python -m amhf plot --input check/errors.csv --out checked_figures
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m amhf plot --input results/line/forecast.csv --out figures
+& $py -m amhf plot --input results/check/errors.csv --out checked_figures
 ```
 
 Замените пути на свои. Достаточно стандартной библиотеки Python. Векторные рисунки (SVG) можно открыть в браузере. Наведите указатель на точку, чтобы прочитать имя репера и значение. На густых участках точки могут перекрываться. Точные значения всех реперов остаются в CSV.
@@ -31,7 +32,7 @@ python -m amhf plot --input check/errors.csv --out checked_figures
 from pathlib import Path
 from amhf.plots import plot
 
-files = plot(Path("results/forecast.csv"), Path("figures"))
+files = plot(Path("results/line/forecast.csv"), Path("figures"))
 ```
 
 Функция возвращает список путей к рисункам в порядке возрастания срока. Используйте таблицы `forecast.csv` и `errors.csv` с заголовками в кодировке UTF-8. Состав реперов, расстояния и координаты должны совпадать на всех сроках. Имена реперов, расстояния и пары координат должны быть уникальны в пределах одного срока. Столбец `observed_mm` в таблице ошибок содержит приращение с третьей съёмки.
