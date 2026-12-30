@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="620" viewBox="0 0 1000 620" role="img" aria-labelledby="title description">
+<title id="title">Учебный профиль оседания</title>
+<desc id="description">Оседания пяти реперов по трём эпохам съёмки. Шкала оседания возрастает вниз. Выделен репер D03.</desc>
+<rect width="1000" height="620" fill="#FCF8F1"/>
+<text x="65.00" y="66.00" font-family="Georgia" font-size="36" font-weight="700" text-anchor="start" fill="#281B37">Учебный профиль оседания</text>
+<text x="65.00" y="110.00" font-family="Arial" font-size="22" font-weight="400" text-anchor="start" fill="#281B37">Оседание, мм</text>
+<rect x="465.30" y="139" width="66" height="333" fill="#F8B84E" opacity="0.19"/>
+<line x1="128.00" y1="139.00" x2="933.00" y2="139.00" stroke="#DED5D0" stroke-width="1.15"/>
+<line x1="122.00" y1="139.00" x2="128.00" y2="139.00" stroke="#635663" stroke-width="1.4"/>
+<text x="109.00" y="146.00" font-family="Arial" font-size="22" font-weight="400" text-anchor="end" fill="#635663">0</text>
+<line x1="128.00" y1="222.25" x2="933.00" y2="222.25" stroke="#DED5D0" stroke-width="1.15"/>
+<line x1="122.00" y1="222.25" x2="128.00" y2="222.25" stroke="#635663" stroke-width="1.4"/>
+<text x="109.00" y="229.25" font-family="Arial" font-size="22" font-weight="400" text-anchor="end" fill="#635663">20</text>
+<line x1="128.00" y1="305.50" x2="933.00" y2="305.50" stroke="#DED5D0" stroke-width="1.15"/>
+<line x1="122.00" y1="305.50" x2="128.00" y2="305.50" stroke="#635663" stroke-width="1.4"/>
+<text x="109.00" y="312.50" font-family="Arial" font-size="22" font-weight="400" text-anchor="end" fill="#635663">40</text>
+<line x1="128.00" y1="388.75" x2="933.00" y2="388.75" stroke="#DED5D0" stroke-width="1.15"/>
+<line x1="122.00" y1="388.75" x2="128.00" y2="388.75" stroke="#635663" stroke-width="1.4"/>
+<text x="109.00" y="395.75" font-family="Arial" font-size="22" font-weight="400" text-anchor="end" fill="#635663">60</text>
+<line x1="128.00" y1="472.00" x2="933.00" y2="472.00" stroke="#DED5D0" stroke-width="1.15"/>
+<line x1="122.00" y1="472.00" x2="128.00" y2="472.00" stroke="#635663" stroke-width="1.4"/>
+<text x="109.00" y="479.00" font-family="Arial" font-size="22" font-weight="400" text-anchor="end" fill="#635663">80</text>
+<line x1="498.30" y1="139.00" x2="498.30" y2="472.00" stroke="#95602C" stroke-width="1.35" stroke-dasharray="3 5"/>
+<line x1="128.00" y1="139.00" x2="128.00" y2="472.00" stroke="#635663" stroke-width="1.4"/>
+<line x1="128.00" y1="472.00" x2="933.00" y2="472.00" stroke="#635663" stroke-width="1.4"/>
+<line x1="555.00" y1="103.00" x2="598.00" y2="103.00" stroke="#281B37" stroke-width="3" stroke-dasharray="12 6"/>
+<circle cx="576.50" cy="103.00" r="6.6" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="606.00" y="110.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="start" fill="#281B37">2008</text>
+<polyline points="128.00,209.76 305.10,222.25 498.30,234.74 707.60,213.93 933.00,193.11" fill="none" stroke="#281B37" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="12 6"/>
+<circle cx="128.00" cy="209.76" r="6.6" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<circle cx="305.10" cy="222.25" r="6.6" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<circle cx="498.30" cy="234.74" r="8.7" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<circle cx="707.60" cy="213.93" r="6.6" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<circle cx="933.00" cy="193.11" r="6.6" fill="#281B37" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="516.30" y="217.74" font-family="Arial" font-size="23" font-weight="700" text-anchor="start" fill="#281B37">23</text>
+<line x1="689.00" y1="103.00" x2="732.00" y2="103.00" stroke="#69368C" stroke-width="3" stroke-dasharray="3 6"/>
+<polygon points="710.50,96.40 717.10,103.00 710.50,109.60 703.90,103.00" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="740.00" y="110.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="start" fill="#281B37">2011</text>
+<polyline points="128.00,268.04 305.10,313.82 498.30,351.29 707.60,305.50 933.00,247.22" fill="none" stroke="#69368C" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 6"/>
+<polygon points="128.00,261.44 134.60,268.04 128.00,274.64 121.40,268.04" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<polygon points="305.10,307.22 311.70,313.82 305.10,320.43 298.50,313.82" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<polygon points="498.30,342.59 507.00,351.29 498.30,359.99 489.60,351.29" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<polygon points="707.60,298.90 714.20,305.50 707.60,312.10 701.00,305.50" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<polygon points="933.00,240.62 939.60,247.22 933.00,253.82 926.40,247.22" fill="#69368C" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="516.30" y="334.29" font-family="Arial" font-size="23" font-weight="700" text-anchor="start" fill="#69368C">51</text>
+<line x1="823.00" y1="103.00" x2="866.00" y2="103.00" stroke="#C34428" stroke-width="3"/>
+<rect x="837.90" y="96.40" width="13.2" height="13.2" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="874.00" y="110.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="start" fill="#281B37">2015</text>
+<polyline points="128.00,326.31 305.10,397.07 498.30,451.19 707.60,380.43 933.00,297.18" fill="none" stroke="#C34428" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="121.40" y="319.71" width="13.2" height="13.2" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<rect x="298.50" y="390.47" width="13.2" height="13.2" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<rect x="489.60" y="442.49" width="17.4" height="17.4" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<rect x="701.00" y="373.82" width="13.2" height="13.2" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<rect x="926.40" y="290.57" width="13.2" height="13.2" fill="#C34428" stroke="#FCF8F1" stroke-width="1.7"/>
+<text x="516.30" y="434.19" font-family="Arial" font-size="23" font-weight="700" text-anchor="start" fill="#C34428">75</text>
+<line x1="128.00" y1="472.00" x2="128.00" y2="479.00" stroke="#281B37" stroke-width="1.4"/>
+<text x="128.00" y="508.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="middle" fill="#281B37">D01</text>
+<text x="128.00" y="535.00" font-family="Arial" font-size="21" font-weight="400" text-anchor="middle" fill="#635663">0</text>
+<line x1="305.10" y1="472.00" x2="305.10" y2="479.00" stroke="#281B37" stroke-width="1.4"/>
+<text x="305.10" y="508.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="middle" fill="#281B37">D02</text>
+<text x="305.10" y="535.00" font-family="Arial" font-size="21" font-weight="400" text-anchor="middle" fill="#635663">55</text>
+<line x1="498.30" y1="472.00" x2="498.30" y2="479.00" stroke="#95602C" stroke-width="1.4"/>
+<text x="498.30" y="508.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="middle" fill="#95602C">D03</text>
+<text x="498.30" y="535.00" font-family="Arial" font-size="21" font-weight="400" text-anchor="middle" fill="#635663">115</text>
+<line x1="707.60" y1="472.00" x2="707.60" y2="479.00" stroke="#281B37" stroke-width="1.4"/>
+<text x="707.60" y="508.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="middle" fill="#281B37">D04</text>
+<text x="707.60" y="535.00" font-family="Arial" font-size="21" font-weight="400" text-anchor="middle" fill="#635663">180</text>
+<line x1="933.00" y1="472.00" x2="933.00" y2="479.00" stroke="#281B37" stroke-width="1.4"/>
+<text x="933.00" y="508.00" font-family="Arial" font-size="22" font-weight="700" text-anchor="middle" fill="#281B37">D05</text>
+<text x="933.00" y="535.00" font-family="Arial" font-size="21" font-weight="400" text-anchor="middle" fill="#635663">250</text>
+<text x="530.50" y="569.00" font-family="Arial" font-size="22" font-weight="400" text-anchor="middle" fill="#281B37">Расстояние вдоль профиля, м</text>
+<text x="65.00" y="604.00" font-family="Arial" font-size="20" font-weight="400" text-anchor="start" fill="#635663">Линии соединяют отсчёты на реперах. Полуширина интервалов измерений 0,2 мм.</text>
+</svg>

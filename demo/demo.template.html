@@ -8,141 +8,131 @@
   <style>
     :root {
       color-scheme: light;
-      --paper: #f4f6f7;
-      --ink: #172d3a;
-      --muted: #4a6371;
-      --line: #d7e1e6;
-      --white: #fff;
-      --navy: #122e40;
-      --accent: #006f69;
-      --baseline: #9c4a22;
-      --observed: #263d4f;
-      --network: #007a73;
-      font: 16px/1.5 system-ui, 'Segoe UI', sans-serif;
+      --paper: #fcf8f1;
+      --ink: #281b37;
+      --muted: #62526a;
+      --line: #cdbec5;
+      --gridline: #e3d8d8;
+      --lavender: #eee5ef;
+      --plum: #69368c;
+      --baseline: var(--plum);
+      --observed: var(--ink);
+      --network: #c34428;
+      --saffron: #f8b84e;
+      font: 16px/1.5 Arial, sans-serif;
     }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--paper); color: var(--ink); }
     button, select, input { font: inherit; }
-    .wrap { width: min(1200px, 100%); margin-inline: auto; padding-inline: clamp(14px, 3.8vw, 52px); }
+    .wrap { width: min(1320px, 100%); margin-inline: auto; padding-inline: clamp(18px, 4vw, 58px); }
     .hero {
-      color: #fff;
-      background: linear-gradient(110deg, #102637, #143f51);
-      border-bottom: 4px solid #26988a;
-      padding-block: clamp(19px, 3.2vw, 39px) clamp(20px, 3.4vw, 44px);
+      background: var(--ink);
+      color: var(--paper);
+      border-bottom: 4px solid var(--saffron);
+      padding-block: clamp(23px, 3.5vw, 46px) clamp(24px, 3.5vw, 42px);
     }
-    .hero h1 { margin: 8px 0 6px; max-width: 24ch; font-size: clamp(2rem, 5vw, 3.75rem); line-height: 1.04; letter-spacing: -.036em; }
-    .hero p { margin: 12px 0 0; color: #d1e6ed; font-size: clamp(.95rem, 2.2vw, 1.12rem); max-width: 64ch; }
-    .synthetic {
-      margin: 0 0 10px;
-      display: inline-flex;
-      align-items: center;
-      gap: .55rem;
-      border: 1px solid #6aa9ab;
-      padding: 4px 11px;
-      border-radius: 6px;
-      color: #e1fbf6;
-      font-size: .79rem;
-      font-weight: 650;
+    .hero h1 {
+      margin: 9px 0 12px;
+      font: 400 clamp(2.35rem, 5.3vw, 4.65rem)/1.02 Georgia, serif;
+      letter-spacing: -.036em;
     }
-    .synthetic::before { content: ''; width: 7px; height: 7px; background: #76ddc4; border-radius: 50%; }
-    main { padding-block: clamp(18px, 3vw, 32px) 25px; }
-    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 24px; margin-block-end: 14px; }
+    .hero p { max-width: 68ch; margin: 0; color: #eee5ef; font-size: clamp(1rem, 1.65vw, 1.125rem); }
+    .synthetic { color: var(--saffron); text-transform: uppercase; letter-spacing: .12em; font-size: .875rem; font-weight: 700; }
+    main { padding-block: clamp(22px, 3vw, 33px) 25px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 23px; margin-block-end: 22px; }
     fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
-    legend, .field-label { display: block; color: var(--muted); font-size: .83rem; font-weight: 675; padding: 0; margin-block-end: 4px; }
-    .segment { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; background: #e5ecef; border-radius: 8px; }
+    legend, .field-label { display: block; color: var(--muted); font-size: .9375rem; font-weight: 700; padding: 0; margin-block-end: 5px; }
+    .segment { display: flex; border: 1px solid var(--plum); }
     .segment label { position: relative; display: flex; flex: 1 1 auto; min-width: 0; }
+    .segment label + label { border-inline-start: 1px solid var(--plum); }
     .segment input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-    .segment span { flex: 1; text-align: center; padding: 9px 13px; border-radius: 6px; color: #304d5c; font-size: .88rem; font-weight: 650; cursor: pointer; }
-    .segment input:checked + span { background: var(--white); color: var(--accent); box-shadow: 0 1px 3px #172d3a24; }
-    #horizons { flex-wrap: nowrap; }
-    .segment input:focus-visible + span, select:focus-visible, summary:focus-visible { outline: 2px solid #0b8179; outline-offset: 2px; }
-    select { display: block; width: 100%; min-height: 44px; padding: 8px 30px 8px 10px; color: var(--ink); background: var(--white); border: 1px solid #b9c9d2; border-radius: 7px; cursor: pointer; }
-    .profile { min-width: 155px; }
-    .metrics-scope { margin: 0 0 5px; color: var(--muted); font-size: .79rem; }
-    .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 0 0 15px; }
-    .metric { min-width: 0; padding: 12px clamp(8px, 2vw, 16px); border: 1px solid var(--line); background: var(--white); border-radius: 9px; }
-    .metric dt { color: var(--muted); font-weight: 650; font-size: .81rem; line-height: 1.23; }
-    .metric dd { margin: 4px 0 0; font-size: clamp(1.05rem, 3.7vw, 1.8rem); font-variant-numeric: tabular-nums; font-weight: 720; line-height: 1.15; }
-    .metric .unit { font-size: .68em; font-weight: 580; }
-    .metric .base-tone { color: var(--baseline); }
-    .metric .net-tone { color: var(--accent); }
-    .analysis { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, .34fr); gap: 12px; align-items: start; }
-    .panel { min-width: 0; border: 1px solid var(--line); background: var(--white); border-radius: 10px; }
-    .panel-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; justify-content: space-between; padding: 14px 16px 3px; }
-    h2 { margin: 0; font-size: 1.12rem; line-height: 1.2; }
-    .legend { display: flex; flex-wrap: wrap; gap: 6px 15px; padding: 7px 16px 0; margin: 0; list-style: none; font-size: .8rem; color: var(--muted); }
-    .legend li { display: flex; align-items: center; gap: 6px; }
-    .sample-line { display: inline-block; width: 19px; border-top: 2px solid var(--observed); }
+    .segment span { flex: 1; text-align: center; padding: 9px 12px; color: var(--plum); font-size: .9375rem; font-weight: 700; cursor: pointer; }
+    .segment label:hover span { background: var(--lavender); }
+    .segment input:checked + span { background: var(--plum); color: var(--paper); }
+    .segment input:focus-visible + span, select:focus-visible, summary:focus-visible, .scroll-table:focus-visible {
+      outline: 2px solid var(--plum);
+      outline-offset: 3px;
+    }
+    select { display: block; width: 100%; min-height: 43px; padding: 6px 12px; color: var(--ink); background: var(--paper); border: 1px solid var(--plum); border-radius: 0; cursor: pointer; }
+    .profile { min-width: 182px; }
+    .metrics-scope { margin: 0; padding-block: 9px 5px; border-top: 1px solid var(--line); color: var(--muted); font-size: .9375rem; }
+    .metrics { display: flex; margin: 0; padding-block: 6px 15px; border-bottom: 1px solid var(--line); }
+    .metric { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+    .metric + .metric { border-inline-start: 1px solid var(--line); padding-inline-start: clamp(9px, 2.5vw, 24px); }
+    .metric dt { padding-inline-end: 8px; color: var(--muted); font-weight: 700; font-size: .9375rem; line-height: 1.25; }
+    .metric dd { margin: auto 0 0; padding-block-start: 3px; font: 400 clamp(1.35rem, 3.6vw, 2.375rem)/1.05 Georgia, serif; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+    .metric .unit { font: 700 .44em/1.2 Arial, sans-serif; }
+    .base-tone { color: var(--baseline); }
+    .net-tone { color: var(--network); }
+    .analysis { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, .34fr); gap: clamp(16px, 3vw, 36px); align-items: start; padding-block: 25px 22px; }
+    .panel { min-width: 0; }
+    .panel-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; justify-content: space-between; }
+    h2 { margin: 0; font: 400 clamp(1.5rem, 2.7vw, 2.125rem)/1.07 Georgia, serif; letter-spacing: -.022em; }
+    .legend { display: flex; flex-wrap: wrap; gap: 5px 19px; padding: 0; margin: 13px 0 11px; list-style: none; font-size: .9375rem; }
+    .legend li { display: flex; align-items: center; gap: 8px; }
+    .sample-line { display: inline-block; width: 26px; border-top: 2px solid var(--observed); }
     .sample-line.base-tone { border-top: 2px dashed var(--baseline); }
     .sample-line.net-tone { border-top: 3px solid var(--network); }
-    #chart { margin: 0 7px; }
     #chart svg { display: block; width: 100%; color: var(--ink); }
-    #chart .axis-text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-    #chart .grid { stroke: #e6ecef; stroke-width: 1; }
-    #chart .zero { stroke: #8398a4; stroke-width: 1.15; }
-    #chart .axis { stroke: #a8bcc7; }
-    #chart .spotlight { stroke: #89a5af; stroke-dasharray: 3 3; }
+    #chart .axis-text { fill: var(--muted); font-size: 20px; font-variant-numeric: tabular-nums; }
+    #chart .axis-title { fill: var(--ink); font-size: 20px; font-weight: 700; }
+    #chart .grid { stroke: var(--gridline); stroke-width: 1; }
+    #chart .zero { stroke: var(--muted); stroke-width: 1.4; }
+    #chart .axis { stroke: var(--muted); }
+    #chart .spotlight { stroke: #b57c24; stroke-width: 1.5; stroke-dasharray: 4 4; }
     #chart .target { fill: transparent; cursor: pointer; }
     #chart .observed { color: var(--observed); }
     #chart .baseline { color: var(--baseline); }
     #chart .network { color: var(--network); }
-    #chart .curve { stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linejoin: round; }
-    #chart .curve.baseline { stroke-dasharray: 6 4; }
-    #chart .curve.network { stroke-width: 2.3; }
+    #chart .curve { stroke: currentColor; fill: none; stroke-width: 2; stroke-linejoin: round; }
+    #chart .curve.baseline { stroke-dasharray: 7 5; }
+    #chart .curve.network { stroke-width: 3; }
     #chart .point { fill: currentColor; }
-    #chart .point.selected { stroke: #fff; stroke-width: 1.3; }
-    .chart-note { margin: 0; padding: 0 16px 14px; color: var(--muted); font-size: .83rem; }
-    .marker-panel { padding: 15px 16px 12px; }
-    .marker-panel h2 { margin-block-end: 11px; }
-    .marker-panel select { margin-block-end: 3px; }
-    .marker-distance { margin: 7px 0 9px; font-size: .82rem; color: var(--muted); }
-    .point-values { margin: 0; font-size: .84rem; }
-    .point-values > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 7px 0; border-top: 1px solid #e6ecef; }
+    #chart .point.selected { stroke: var(--paper); stroke-width: 1.4; }
+    .chart-note { margin: 5px 0 0; color: var(--muted); font-size: .9375rem; }
+    .marker-panel { padding-inline-start: 20px; border-inline-start: 1px solid var(--line); }
+    .marker-panel h2 { margin-block-end: 13px; font-size: clamp(1.375rem, 2.25vw, 1.7rem); }
+    .marker-distance { margin: 8px 0; font-size: .9375rem; color: var(--muted); }
+    .point-values { margin: 0; font-size: .9375rem; }
+    .point-values > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px solid var(--gridline); }
     .point-values dt { min-width: 0; }
-    .point-values dd { margin: 0; white-space: nowrap; font-weight: 690; font-variant-numeric: tabular-nums; }
-    .point-values .base-tone { color: var(--baseline); }
-    .point-values .net-tone { color: var(--accent); }
-    .more { margin-top: 12px; }
-    summary { padding: 13px 15px; font-size: .91rem; font-weight: 660; cursor: pointer; border-radius: 9px; }
-    .detail-content { padding: 0 15px 13px; font-size: .89rem; color: var(--muted); }
-    .detail-content p { max-width: 83ch; margin: 0 0 .65rem; }
-    .scroll-table { overflow-x: auto; border: 1px solid var(--line); border-radius: 5px; }
-    table { border-collapse: collapse; width: 100%; min-width: 480px; color: var(--ink); text-align: right; font-size: .83rem; font-variant-numeric: tabular-nums; }
-    th, td { padding: 7px 9px; border-bottom: 1px solid #e6ecef; }
-    thead { background: #eef4f7; }
+    .point-values dd { margin: 0; white-space: nowrap; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .more { border-top: 1px solid var(--line); }
+    .more:last-child { border-bottom: 1px solid var(--line); }
+    summary { padding: 12px 0; color: var(--plum); font-size: 1rem; font-weight: 700; cursor: pointer; }
+    .detail-content { padding-block-end: 14px; color: var(--muted); }
+    .detail-content p { max-width: 80ch; margin: 0 0 .65rem; }
+    .scroll-table { overflow-x: auto; border: 1px solid var(--line); }
+    table { border-collapse: collapse; width: 100%; min-width: 700px; color: var(--ink); text-align: right; font-size: .9375rem; font-variant-numeric: tabular-nums; }
+    th, td { padding: 7px 9px; border-bottom: 1px solid var(--gridline); }
+    thead { background: #faf4f9; }
+    table :is(th, td):is(:nth-child(4), :nth-child(6)) { color: var(--baseline); }
+    table :is(th, td):is(:nth-child(5), :nth-child(7)) { color: var(--network); }
     tbody tr:last-child > * { border-bottom: 0; }
     th:first-child { text-align: left; }
-    [aria-current="true"] { background: #e5f4f1; }
+    [aria-current="true"] { background: #fff4e0; }
     code { overflow-wrap: anywhere; }
-    footer { padding-block: 0 25px; color: var(--muted); font-size: .8rem; }
+    footer { padding-block: 0 26px; color: var(--muted); font-size: .9375rem; }
     [hidden] { display: none !important; }
-    @media (max-width: 745px) {
+    @media (max-width: 1049px) {
       .analysis { grid-template-columns: minmax(0, 1fr); }
-      .marker-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); align-content: start; column-gap: 12px; }
+      .marker-panel { padding: 16px 0 0; border-inline-start: 0; border-top: 1px solid var(--line); }
+    }
+    @media (min-width: 620px) and (max-width: 1049px) {
+      .marker-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); column-gap: 26px; align-items: start; }
       .marker-panel h2 { grid-column: 1 / -1; }
       .marker-panel .point-values { grid-column: 2; grid-row: 2 / span 2; }
-      .point-values > div:first-child { border-top: 0; padding-top: 0; }
     }
-    @media (max-width: 540px) {
-      .hero p { margin-top: 9px; }
-      .metric dt { min-height: 2.45em; }
+    @media (max-width: 760px) {
+      #chart .axis-text, #chart .axis-title { font-size: 16px; }
     }
-    @media (min-width: 370px) and (max-width: 540px) {
-      .controls { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 8px; }
-      .controls .profile { min-width: 0; }
-      .controls .segment span { padding-inline: 5px; }
-    }
-    @media (max-width: 405px) {
-      .controls { gap: 9px; }
-      .metrics { gap: 5px; }
-      .metric dt { font-size: .76rem; }
-      .panel-head, .legend, .chart-note, .marker-panel { padding-inline: 10px; }
-      .panel-head { gap: 6px 12px; }
-      .legend { gap: 4px 11px; }
-      .point-values { font-size: .76rem; }
-    }
-    @media (max-width: 369px) {
+    @media (max-width: 500px) {
       .controls > * { flex: 1 1 100%; }
+      .metric dt { font-size: .875rem; }
+      .metric dd { font-size: clamp(1.11rem, 5.15vw, 1.4rem); }
+      .metric .unit { font-size: .62em; }
+      #chart .axis-text, #chart .axis-title { font-size: 13px; }
+      .legend { gap: 5px 12px; }
     }
   </style>
 </head>
@@ -165,7 +155,7 @@
     </div>
     <p id="metrics-scope" class="metrics-scope">Средняя абсолютная ошибка по всем контрольным профилям</p>
     <dl class="metrics" aria-labelledby="metrics-scope" aria-live="polite">
-      <div class="metric"><dt>Ошибка базового</dt><dd class="base-tone" id="mae-base"></dd></div>
+      <div class="metric"><dt>Ошибка базового прогноза</dt><dd class="base-tone" id="mae-base"></dd></div>
       <div class="metric"><dt>Ошибка сети</dt><dd class="net-tone" id="mae-network"></dd></div>
       <div class="metric"><dt>Разница ошибок</dt><dd id="mae-change"></dd></div>
     </dl>
@@ -181,7 +171,7 @@
           </fieldset>
         </div>
         <ul class="legend" aria-label="Ряды данных">
-          <li id="legend-observed"><span class="sample-line"></span>Синт. наблюдение</li>
+          <li id="legend-observed"><span class="sample-line"></span>Синтетическое наблюдение</li>
           <li><span class="sample-line base-tone"></span>Базовый прогноз</li>
           <li><span class="sample-line net-tone"></span>Прогноз сети</li>
         </ul>
@@ -193,11 +183,11 @@
         <label><span class="field-label">Репер</span><select id="marker"></select></label>
         <p id="marker-distance" class="marker-distance"></p>
         <dl class="point-values" aria-live="polite">
-          <div><dt>Синт. наблюдение</dt><dd id="point-observed"></dd></div>
+          <div><dt>Синтетическое наблюдение</dt><dd id="point-observed"></dd></div>
           <div class="base-tone"><dt>Базовый прогноз</dt><dd id="point-baseline"></dd></div>
           <div class="net-tone"><dt>Прогноз сети</dt><dd id="point-network"></dd></div>
-          <div><dt>Ошибка базового</dt><dd id="point-baseline-error"></dd></div>
-          <div><dt>Ошибка сети</dt><dd id="point-network-error"></dd></div>
+          <div class="base-tone"><dt>Ошибка базового прогноза</dt><dd id="point-baseline-error"></dd></div>
+          <div class="net-tone"><dt>Ошибка сети</dt><dd id="point-network-error"></dd></div>
         </dl>
       </section>
     </section>
@@ -351,11 +341,11 @@
         : 'Оседание положительно вниз. Нажмите точку графика, чтобы выбрать репер.';
 
       const width = Math.max(200, Math.round(chart.clientWidth));
-      const height = width < 500 ? 238 : 330;
-      const left = width < 400 ? 48 : 59;
-      const right = width - 18;
-      const top = 27;
-      const bottom = height - 46;
+      const height = width < 500 ? 250 : 336;
+      const left = width < 500 ? 51 : 74;
+      const right = width - (width < 500 ? 22 : 29);
+      const top = 34;
+      const bottom = height - (width < 500 ? 52 : 62);
       const xMin = rows[0].distance;
       const xMax = rows.at(-1).distance;
       const x = value => xMin === xMax ? (left + right) / 2 : left + (value - xMin) / (xMax - xMin) * (right - left);
@@ -385,21 +375,21 @@
       const svg = svgNode('svg', { viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-labelledby': 'svg-title svg-description' });
       svg.append(svgNode('title', { id: 'svg-title' }, `${title} · ${state.profile} · ${horizonLabel(selectedHorizon())}`));
       svg.append(svgNode('desc', { id: 'svg-description' }, 'Точные значения приведены в панели репера и в таблице текущего профиля.'));
-      svg.append(svgNode('text', { x: left, y: 14, class: 'axis-text' }, errorView ? 'Ошибка, мм' : 'Оседание, мм ↓'));
-      svg.append(svgNode('text', { x: (left + right) / 2, y: height - 6, 'text-anchor': 'middle', class: 'axis-text' }, 'Положение по профилю, м'));
+      svg.append(svgNode('text', { x: left, y: 20, class: 'axis-title' }, errorView ? 'Ошибка, мм' : 'Оседание, мм ↓'));
+      svg.append(svgNode('text', { x: (left + right) / 2, y: height - 6, 'text-anchor': 'middle', class: 'axis-title' }, 'Положение по профилю, м'));
 
       for (let tick = firstTick; tick <= lastTick; tick++) {
         const number = tick * yStep;
         const position = y(number);
         svg.append(svgNode('line', { x1: left, y1: position, x2: right, y2: position, class: errorView && tick === 0 ? 'zero' : 'grid' }));
-        svg.append(svgNode('text', { x: left - 6, y: position + 4, 'text-anchor': 'end', class: 'axis-text' }, regular.format(number)));
+        svg.append(svgNode('text', { x: left - 6, y: position + 5, 'text-anchor': 'end', class: 'axis-text' }, regular.format(number)));
       }
       svg.append(svgNode('line', { x1: left, y1: top, x2: left, y2: bottom, class: 'axis' }));
       svg.append(svgNode('line', { x1: left, y1: bottom, x2: right, y2: bottom, class: 'axis' }));
       for (const distance of distanceTicks(xMin, xMax, width < 500 ? 4 : 6)) {
         const position = x(distance);
         svg.append(svgNode('line', { x1: position, y1: bottom, x2: position, y2: bottom + 4, class: 'axis' }));
-        svg.append(svgNode('text', { x: position, y: bottom + 17, 'text-anchor': 'middle', class: 'axis-text' }, regular.format(distance)));
+        svg.append(svgNode('text', { x: position, y: bottom + 24, 'text-anchor': 'middle', class: 'axis-text' }, regular.format(distance)));
       }
 
       const selectedRow = rows.find(row => row.marker === state.marker);

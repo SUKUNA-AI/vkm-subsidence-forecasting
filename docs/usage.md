@@ -7,7 +7,7 @@
 | Посмотреть профили и ошибки | [1. Пример в браузере](#demo) |
 | Рассчитать прогноз по трём съёмкам | [Установка](#setup) → [2. Прогноз по наблюдениям](#survey) → [Проверка](#check) |
 | Сравнить прогнозы с AMHF и без поправок | [Установка](#setup) → [3. Полный расчёт](#full) → [Разбор D03](#d03) |
-| Обучить модель участка | [Описание участка](full.md) → [Обучение и проверка](#fit) |
+| Обучить модель участка | [Установка](#setup) → [Описание участка](full.md) → [Обучение и проверка](#fit) |
 
 Основные примеры используют учебные данные. Для работы со своими измерениями сначала выберите [папку для закрытых данных](#private).
 
@@ -15,9 +15,9 @@
 
 ## 1. Открыть демонстрацию
 
-Скачайте [AMHF-demo.html](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-demo.html) и откройте файл в браузере. Выберите срок, затем щёлкните по реперу. В режиме «Оседание» сравните наблюдение с двумя прогнозами. Переключитесь на «Ошибка», чтобы увидеть разницу. Положительная ошибка означает, что программа завысила приращение оседания.
+Скачайте [AMHF-demo.html](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/AMHF-demo.html) или возьмите этот файл из [полного архива](#archive). Откройте его в браузере. Выберите срок, затем щёлкните по реперу. В режиме «Оседание» сравните наблюдение с двумя прогнозами. Переключитесь на «Ошибка», чтобы увидеть разницу. Положительная ошибка означает, что программа завысила приращение оседания.
 
-Сводный показатель в HTML — средняя абсолютная ошибка по обоим учебным профилям. Для неё берут модули ошибок на всех реперах и находят их среднее. Страница работает без интернета и Python. Для расчёта по своей таблице понадобится программа из архива исходников.
+Сводный показатель в HTML — средняя абсолютная ошибка по обоим учебным профилям. Для неё берут модули ошибок на всех реперах и находят их среднее. Страница работает без интернета и Python. Для расчёта по своей таблице подготовьте программу по инструкции ниже.
 
 [Что показывает интерактивный пример и как собрать его заново](../demo/README.md).
 
@@ -25,14 +25,82 @@
 
 ## Установка для расчёта на компьютере
 
-Распакуйте [архив с исходным кодом](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-vkr-2026.2.zip). В архиве сохранена ранняя редакция инструкции. Откройте PowerShell **в папке, где рядом лежат `README.md`, `requirements.txt` и каталог `amhf`**. В ней выполняйте все команды. Для Windows x64 с Python 3.13 один раз создайте окружение.
+Для первого запуска используйте полный ZIP выпуска [vkr-2026.3](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/tag/vkr-2026.3). Если пользуетесь Git, разверните [инструкцию для клона](#github-clone). Для команд ниже нужны Windows x64, CPython 3.13 x64 и PowerShell. Доступ к интернету понадобится для первой установки зависимостей.
+
+<a name="archive"></a>
+
+### Полный ZIP выпуска
+
+Скачайте [AMHF-vkr-2026.3.zip](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/AMHF-vkr-2026.3.zip) и [SHA256SUMS.txt](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/SHA256SUMS.txt) в одну папку. Откройте в ней PowerShell и сравните контрольную сумму архива со строкой выпуска.
+
+```powershell
+(Get-FileHash -LiteralPath 'AMHF-vkr-2026.3.zip' -Algorithm SHA256).Hash
+Select-String -LiteralPath 'SHA256SUMS.txt' -Pattern ' AMHF-vkr-2026\.3\.zip$'
+```
+
+Сравните все 64 символа. Регистр букв может различаться. Если суммы совпадают, распакуйте ZIP в папку, где ещё нет каталога `AMHF-vkr-2026.3`. Если строки нет или суммы различаются, загрузите файлы заново со страницы выпуска.
+
+```powershell
+Expand-Archive -LiteralPath 'AMHF-vkr-2026.3.zip' -DestinationPath '.' -ErrorAction Stop
+Set-Location -LiteralPath 'AMHF-vkr-2026.3'
+```
+
+Внутри `AMHF-vkr-2026.3` лежат исходный код, `AMHF-demo.html` и папка `reference` с учебными результатами и готовыми весами. При повторном запуске откройте существующую папку `AMHF-vkr-2026.3`. Перейдите к [подготовке Python](#python).
+
+<a name="github-clone"></a>
+
+### Исходники без учебных весов
+
+Если вы уже распаковали **Code → Download ZIP** или получили исходники по Git, откройте папку с `requirements.txt`. Для расчёта с AMHF скачайте в неё [AMHF-synthetic.zip](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/AMHF-synthetic.zip). В PowerShell выполните проверку. Папка `reference` должна отсутствовать до первого запуска этой команды.
+
+```powershell
+& {
+    $expected = 'c7eefda0229a93fb3646ff72b4c8189b431937724b8e8cf03951ed50bf5ddece'
+    $actual = (Get-FileHash AMHF-synthetic.zip -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($actual -ne $expected) { throw 'Проверьте архив учебных весов.' }
+    if (Test-Path reference) { throw 'Папка reference уже существует.' }
+    Expand-Archive AMHF-synthetic.zip -DestinationPath reference -ErrorAction Stop
+}
+```
+
+Перейдите к [подготовке Python](#python). Для `survey` и `score` загрузку весов можно пропустить.
+
+<details>
+<summary>Как получить точную версию исходников по тегу Git</summary>
+
+Скачайте [AMHF-synthetic.zip](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/AMHF-synthetic.zip) и [SHA256SUMS.txt](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.3/SHA256SUMS.txt) в одну папку. Откройте в ней PowerShell и сравните контрольные суммы.
+
+```powershell
+(Get-FileHash -LiteralPath 'AMHF-synthetic.zip' -Algorithm SHA256).Hash
+Select-String -LiteralPath 'SHA256SUMS.txt' -Pattern ' AMHF-synthetic\.zip$'
+```
+
+Если все 64 символа совпадают, создайте новый клон по тегу `vkr-2026.3` и распакуйте учебные файлы в `reference`. Если суммы различаются или строки архива нет, сначала скачайте оба файла заново.
+
+```powershell
+git clone --branch vkr-2026.3 --single-branch https://github.com/SUKUNA-AI/vkm-subsidence-forecasting.git AMHF-vkr-2026.3-git
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать клон выпуска.' }
+Expand-Archive -LiteralPath 'AMHF-synthetic.zip' -DestinationPath 'AMHF-vkr-2026.3-git/reference' -ErrorAction Stop
+Set-Location -LiteralPath 'AMHF-vkr-2026.3-git'
+```
+
+При повторном запуске откройте существующий клон с папкой `reference`. HTML-демонстрация доступна [отдельным файлом](#demo).
+
+</details>
+
+<a name="python"></a>
+
+### Подготовить окружение Python
+
+Выполняйте следующие команды **в папке с `README.md`, `requirements.txt` и каталогом `amhf`**. Если `py` недоступен, проверьте `python --version` и используйте `python` вместо `py -3.13`, если установлен CPython 3.13 x64. Создайте окружение один раз.
 
 ```powershell
 py -3.13 -m venv .venv
-$py = ".\.venv\Scripts\python.exe"
+$py = '.\.venv\Scripts\python.exe'
+& $py -m amhf --help
 ```
 
-Если закроете PowerShell, при следующем запуске из этой же папки снова задайте переменную `$py`. Папки результатов программа создаёт сама. При повторном расчёте задайте новое имя после `--out` и используйте его в следующих командах. [Установка для Linux и разбор ошибок](../INSTALL_RU.md).
+В новом окне PowerShell снова откройте папку проекта и задайте `$py = '.\.venv\Scripts\python.exe'`. Программа создаёт папки результатов сама и принимает новую или пустую папку после `--out`. Для повторного расчёта переименуйте папку `results` после завершения предыдущего запуска или задайте новое имя после `--out` и обновите связанные пути в командах ниже. [Установка для Linux и разбор ошибок](../INSTALL_RU.md).
 
 <a name="private"></a>
 
@@ -59,8 +127,9 @@ $work = Join-Path $HOME "AMHF-local"
 
 ```powershell
 & $py -m pip install numpy==2.5.4
-New-Item -ItemType Directory -Path inputs -Force
-if (-not (Test-Path inputs/line.csv)) { Copy-Item examples/line.csv inputs/line.csv }
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить NumPy.' }
+New-Item -ItemType Directory -Path inputs -Force -ErrorAction Stop | Out-Null
+if (-not (Test-Path -LiteralPath 'inputs/line.csv')) { Copy-Item -LiteralPath 'examples/line.csv' -Destination 'inputs/line.csv' }
 ```
 
 Откройте `inputs/line.csv`. Для первого запуска можно оставить все девять реперов. Для своей линии замените строки под заголовком в [отдельной копии](#private) шаблона. Для каждой линии нужен отдельный файл. Вот [шаблон](../examples/line.csv) и первые две строки данных.
@@ -85,6 +154,7 @@ R02,45,2010,2013,2022,2,10,20,0.5,0.5,0.4,127,236
 
 ```powershell
 & $py -m amhf survey --input inputs/line.csv --horizon 3 6 --out results/line
+if ($LASTEXITCODE -ne 0) { throw 'Расчёт по съёмкам завершился ошибкой.' }
 & $py -m amhf plot --input results/line/forecast.csv --out results/figures
 ```
 
@@ -97,7 +167,7 @@ R02,45,2010,2013,2022,2,10,20,0.5,0.5,0.4,127,236
 Скопируйте [шаблон контроля](../examples/observed.csv) в папку с исходной таблицей. Для учебного примера оставьте его без изменений.
 
 ```powershell
-if (-not (Test-Path inputs/observed.csv)) { Copy-Item examples/observed.csv inputs/observed.csv }
+if (-not (Test-Path -LiteralPath 'inputs/observed.csv')) { Copy-Item -LiteralPath 'examples/observed.csv' -Destination 'inputs/observed.csv' }
 ```
 
 Для своей линии подготовьте [отдельную копию](#private) файла контроля. Для каждого репера нужны все сроки из прогноза. Например, для команды с `--horizon 3 6` у каждого репера будет две строки контроля. В `observed_mm` запишите **разность оседаний между контрольной и третьей съёмками**. Например, если на R01 было 10 мм, а через три года стало 11,4 мм, строка контроля будет такой.
@@ -109,6 +179,7 @@ R01,3,1.4
 
 ```powershell
 & $py -m amhf score --forecast results/line/forecast.csv --observed inputs/observed.csv --out results/check
+if ($LASTEXITCODE -ne 0) { throw 'Проверка прогноза завершилась ошибкой.' }
 & $py -m amhf plot --input results/check/errors.csv --out results/comparison
 ```
 
@@ -122,27 +193,29 @@ R01,3,1.4
 
 ## 3. Запустить полный расчёт с готовыми учебными весами
 
-После [подготовки окружения](#setup) можно перейти прямо к этому примеру. В нём пять реперов D01–D05. Скачайте [AMHF-synthetic.zip](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-synthetic.zip) и [SHA256SUMS.txt](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/SHA256SUMS.txt). Положите оба файла рядом с `requirements.txt`. Сверьте контрольную сумму архива со строкой `AMHF-synthetic.zip` из файла выпуска.
+После [подготовки окружения](#setup) можно перейти прямо к этому примеру с пятью реперами D01–D05. Для полного ZIP учебные веса уже на месте. Для клона Git выполните [распаковку учебных файлов](#github-clone). Установите зависимости. Вычисления идут на центральном процессоре с готовыми весами.
 
 ```powershell
-(Get-FileHash AMHF-synthetic.zip -Algorithm SHA256).Hash
-Get-Content SHA256SUMS.txt
+& {
+    & $py -m pip --isolated install --index-url https://pypi.org/simple -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить зависимости полного расчёта.' }
+    & $py -m pip check
+    if ($LASTEXITCODE -ne 0) { throw 'Проверка зависимостей завершилась ошибкой.' }
+}
 ```
 
-Если значения совпали, распакуйте архив и установите зависимости. Вычисления идут на центральном процессоре. Обучать сеть заново не потребуется.
+[Модель участка](../examples/site.json) задаёт два пласта, свойства пород и два сценария выемки, с закладкой и без неё. [Таблица съёмок](../examples/site-line.csv) задаёт положение реперов и историю оседаний. Используйте веса из `reference/model`. В `reference/demo` лежат результаты другой задачи. Команда берёт ожидаемую SHA-256 из `summary.json` проверенного архива. `forecast` проверяет файл весов по этой сумме перед загрузкой.
 
 ```powershell
-Expand-Archive AMHF-synthetic.zip -DestinationPath reference
-& $py -m pip --isolated install --index-url https://pypi.org/simple -r requirements.txt
-& $py -m pip check
-```
-
-[Модель участка](../examples/site.json) задаёт два пласта, свойства пород и два сценария выемки, с закладкой и без неё. [Таблица съёмок](../examples/site-line.csv) задаёт положение реперов и историю оседаний. Используйте веса из `reference/model`. В `reference/demo` лежат результаты другой задачи.
-
-```powershell
-$hash = (Get-Content reference/model/summary.json -Raw | ConvertFrom-Json).checkpoint_sha256
-& $py -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 --checkpoint reference/model/checkpoint.pt --checkpoint-sha256 $hash --out results/site
-& $py -m amhf plot --input results/site/forecast.csv --out results/site-plots
+& {
+    $summary = Get-Content -LiteralPath 'reference/model/summary.json' -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $hash = $summary.checkpoint_sha256
+    if ($hash -notmatch '^[0-9a-fA-F]{64}$') { throw 'В summary.json отсутствует корректная SHA-256 весов.' }
+    & $py -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 `
+        --checkpoint reference/model/checkpoint.pt --checkpoint-sha256 $hash --out results/site
+    if ($LASTEXITCODE -ne 0) { throw 'Полный расчёт завершился ошибкой.' }
+    & $py -m amhf plot --input results/site/forecast.csv --out results/site-plots
+}
 ```
 
 Найдите две строки D03 в `results/site/forecast.csv`. Откройте `results/site-plots/profile_3y.svg` и `results/site-plots/corrections_3y.svg`.
@@ -191,6 +264,7 @@ $hash = (Get-Content reference/model/summary.json -Raw | ConvertFrom-Json).check
 
 ```powershell
 & $py -m amhf score --forecast results/site/forecast.csv --observed examples/site-observed.csv --out results/site-check
+if ($LASTEXITCODE -ne 0) { throw 'Проверка полного расчёта завершилась ошибкой.' }
 & $py -m amhf plot --input results/site-check/errors.csv --out results/site-maps
 ```
 
@@ -205,10 +279,15 @@ $hash = (Get-Content reference/model/summary.json -Raw | ConvertFrom-Json).check
 Три съёмки задают историю, четвёртая даёт цель обучения. В [учебном наборе](../examples/fit.json) это отдельная последовательность от 2003 до 2012 года. Она заканчивается до 2015 года, от которого построен прогноз выше. Для новой модели после [установки полных зависимостей](#full) используйте следующие команды.
 
 ```powershell
-& $py -m amhf fit --site examples/site.json --development examples/fit.json --out results/model
-$hash = (Get-FileHash results/model/checkpoint.pt -Algorithm SHA256).Hash
-& $py -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 --checkpoint results/model/checkpoint.pt --checkpoint-sha256 $hash --out results/trained
-& $py -m amhf score --forecast results/trained/forecast.csv --observed examples/site-observed.csv --out results/trained-check
+& {
+    & $py -m amhf fit --site examples/site.json --development examples/fit.json --out results/model
+    if ($LASTEXITCODE -ne 0) { throw 'Обучение завершилось ошибкой.' }
+    $hash = (Get-FileHash -LiteralPath 'results/model/checkpoint.pt' -Algorithm SHA256 -ErrorAction Stop).Hash
+    & $py -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 `
+        --checkpoint results/model/checkpoint.pt --checkpoint-sha256 $hash --out results/trained
+    if ($LASTEXITCODE -ne 0) { throw 'Расчёт с новыми весами завершился ошибкой.' }
+    & $py -m amhf score --forecast results/trained/forecast.csv --observed examples/site-observed.csv --out results/trained-check
+}
 ```
 
 **У поля `observed_mm` два разных смысла.** Проверьте, для какой команды готовите таблицу.

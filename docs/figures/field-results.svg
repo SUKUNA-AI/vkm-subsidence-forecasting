@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="620" viewBox="0 0 1000 620" role="img" aria-labelledby="title desc" lang="ru" xml:lang="ru">
+<title id="title">Ошибка прогноза оседания</title>
+<desc id="desc">Среднеквадратичная ошибка приращения в миллиметрах, без AMHF и с AMHF соответственно. СКРУ‑1, блок 201, ПЛ‑12, 31 репер: 3 года — 6,73 и 10,78; 6 лет — 21,25 и 34,75. БКПРУ‑4, 10 реперов: 2,69 года — 23,38 и 21,23; 6,03 года — 60,34 и 56,61.</desc>
+<rect width="1000" height="620" fill="#FCF8F1"/>
+<line x1="36.00" y1="28" x2="964.00" y2="28" stroke="#281B37" stroke-width="2"/>
+<text x="36.00" y="81" font-family="Georgia, serif" font-size="44" font-weight="400" text-anchor="start" fill="#281B37">Ошибка прогноза оседания</text>
+<text x="36.00" y="118" font-family="Arial, sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#5F5066">Среднеквадратичная ошибка приращения по реперам, мм</text>
+<circle cx="720.00" cy="155" r="7.6" fill="#69368C"/>
+<text x="736.00" y="162" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#281B37">Без AMHF</text>
+<path d="M 869.00 145 l 10 10 -10 10 -10 -10 z" fill="#C34428"/>
+<text x="886.00" y="162" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#281B37">С AMHF</text>
+<line x1="310.00" y1="184" x2="310.00" y2="533" stroke="#A99AAD" stroke-width="1"/>
+<text x="310.00" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">0</text>
+<line x1="407.30" y1="184" x2="407.30" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="407.30" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">10</text>
+<line x1="504.60" y1="184" x2="504.60" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="504.60" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">20</text>
+<line x1="601.90" y1="184" x2="601.90" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="601.90" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">30</text>
+<line x1="699.20" y1="184" x2="699.20" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="699.20" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">40</text>
+<line x1="796.50" y1="184" x2="796.50" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="796.50" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">50</text>
+<line x1="893.80" y1="184" x2="893.80" y2="533" stroke="#E5DBDE" stroke-width="1"/>
+<text x="893.80" y="562" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#5F5066">60</text>
+<line x1="36.00" y1="363" x2="964.00" y2="363" stroke="#E5DBDE" stroke-width="1"/>
+<line x1="310.00" y1="533" x2="942.45" y2="533" stroke="#A99AAD" stroke-width="1"/>
+<text x="36.00" y="207" font-family="Arial, sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#281B37">СКРУ‑1</text>
+<text x="36.00" y="234" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#281B37">Блок 201, ПЛ‑12</text>
+<text x="36.00" y="261" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#5F5066">31 репер</text>
+<text x="36.00" y="402" font-family="Arial, sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#281B37">БКПРУ‑4</text>
+<text x="36.00" y="429" font-family="Arial, sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#5F5066">10 реперов</text>
+<text x="285.00" y="246" font-family="Arial, sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#281B37">3 года</text>
+<line x1="375.48" y1="239" x2="414.89" y2="239" stroke="#A99AAD" stroke-width="3.5"/>
+<circle cx="375.48" cy="239" r="7.6" fill="#69368C"/>
+<path d="M 414.89 229 l 10 10 -10 10 -10 -10 z" fill="#C34428"/>
+<text x="375.48" y="223" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#69368C">6,73</text>
+<text x="414.89" y="271" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#C34428">10,78</text>
+<text x="285.00" y="321" font-family="Arial, sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#281B37">6 лет</text>
+<line x1="516.76" y1="314" x2="648.12" y2="314" stroke="#A99AAD" stroke-width="3.5"/>
+<circle cx="516.76" cy="314" r="7.6" fill="#69368C"/>
+<path d="M 648.12 304 l 10 10 -10 10 -10 -10 z" fill="#C34428"/>
+<text x="516.76" y="298" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#69368C">21,25</text>
+<text x="648.12" y="346" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#C34428">34,75</text>
+<text x="285.00" y="418" font-family="Arial, sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#281B37">2,69 года</text>
+<line x1="537.49" y1="411" x2="516.57" y2="411" stroke="#A99AAD" stroke-width="3.5"/>
+<circle cx="537.49" cy="411" r="7.6" fill="#69368C"/>
+<path d="M 516.57 401 l 10 10 -10 10 -10 -10 z" fill="#C34428"/>
+<text x="537.49" y="395" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#69368C">23,38</text>
+<text x="516.57" y="443" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#C34428">21,23</text>
+<text x="285.00" y="493" font-family="Arial, sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#281B37">6,03 года</text>
+<line x1="897.11" y1="486" x2="860.82" y2="486" stroke="#A99AAD" stroke-width="3.5"/>
+<circle cx="897.11" cy="486" r="7.6" fill="#69368C"/>
+<path d="M 860.82 476 l 10 10 -10 10 -10 -10 z" fill="#C34428"/>
+<text x="897.11" y="470" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#69368C">60,34</text>
+<text x="860.82" y="518" font-family="Arial, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#C34428">56,61</text>
+<line x1="36.00" y1="580" x2="964.00" y2="580" stroke="#E5DBDE" stroke-width="1"/>
+<text x="36.00" y="607" font-family="Arial, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#5F5066">И. Д. Коряев, ВКР, МИСИС, 2026, таблицы 6.2 и 6.5</text>
+</svg>

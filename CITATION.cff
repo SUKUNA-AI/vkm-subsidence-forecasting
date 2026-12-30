@@ -5,9 +5,9 @@ type: software
 authors:
   - family-names: "Коряев"
     given-names: "Илья Дмитриевич"
-version: "vkr-2026.2"
+version: "vkr-2026.3"
 repository-code: "https://github.com/SUKUNA-AI/vkm-subsidence-forecasting"
-url: "https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/tag/vkr-2026.2"
+url: "https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/tag/vkr-2026.3"
 keywords:
   - "оседание земной поверхности"
   - "маркшейдерские наблюдения"
