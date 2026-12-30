@@ -22,15 +22,22 @@
 
 ## 2. Сверка готового учебного расчёта
 
+Для проверки только по трём съёмкам достаточно [примера из README](../README.md#survey) и NumPy. Архив с весами нужен для следующих шагов. Если вы уже распаковали его по инструкции из README, используйте существующую папку `reference`.
+
 Вместе с исходниками распространяется [AMHF-synthetic.zip](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/AMHF-synthetic.zip). Сохраните его и [SHA256SUMS.txt](https://github.com/SUKUNA-AI/vkm-subsidence-forecasting/releases/download/vkr-2026.2/SHA256SUMS.txt) в папке исходников. Перед загрузкой весов проверьте контрольные суммы по файлу из выпуска. Команды для PowerShell из корня проекта после [установки](../INSTALL_RU.md) используют `$py`.
 
 ```powershell
 Get-FileHash AMHF-synthetic.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
+```
+
+Сравните полученный хеш со строкой для `AMHF-synthetic.zip`. Продолжайте только при совпадении.
+
+```powershell
 Expand-Archive AMHF-synthetic.zip -DestinationPath reference
 ```
 
-В `reference/demo` доступны ранние профили, конфигурация, результаты, журнал и веса демонстрации. `predictions_frozen.csv` записан до подключения контрольных приращений. В `metrics.csv` найдите строки `ALL` для `baseline` и `network`. После нового запуска `demo` сравните СКО в миллиметрах.
+В `reference/demo` доступны ранние профили, конфигурация, результаты, журнал и веса демонстрации. `predictions_frozen.csv` записан до подключения контрольных приращений. В `metrics.csv` найдите строки `ALL` для `baseline` и `network`. Сравните СКО в миллиметрах с таблицей. Повторный запуск `demo` включает обучение.
 
 | Срок | Базовый прогноз | С поправками AMHF |
 |---|---:|---:|
@@ -47,15 +54,15 @@ Expand-Archive AMHF-synthetic.zip -DestinationPath reference
 $py = ".\.venv\Scripts\python.exe"
 $hash = (Get-Content reference/model/summary.json -Raw | ConvertFrom-Json).checkpoint_sha256
 & $py -m amhf forecast --site examples/site.json --survey examples/site-line.csv --horizon 3 6 --checkpoint reference/model/checkpoint.pt --checkpoint-sha256 $hash --out results/replay
-& $py -m amhf score --forecast results/replay/forecast.csv --observed examples/site-observed.csv --out results/site-check
-& $py -m amhf plot --input results/site-check/errors.csv --out results/site-maps
+& $py -m amhf score --forecast results/replay/forecast.csv --observed examples/site-observed.csv --out results/replay-check
+& $py -m amhf plot --input results/replay-check/errors.csv --out results/replay-maps
 ```
 
-Сопоставьте `results/replay/forecast.csv` с `reference/site/forecast.csv` по реперу и сроку. Для D01 за три года расчёт массива даёт 0,095186 мм. В базовые 9,129545 мм механика уже включена. Общая поправка +0,181722 мм и местная −0,013946 мм дают 9,297322 мм после округления итоговой суммы. В `examples/site-observed.csv` заданы вымышленные контрольные приращения для проверки четырёх способов. Откройте `results/site-maps/errors_map_6y.svg`.
+Сопоставьте `results/replay/forecast.csv` с `reference/site/forecast.csv` по реперу и сроку. Для D01 за три года расчёт массива даёт 0,095186 мм. В базовые 9,129545 мм механика уже включена. Общая поправка +0,181722 мм и местная −0,013946 мм дают 9,297322 мм после округления итоговой суммы. В `examples/site-observed.csv` заданы вымышленные контрольные приращения для проверки четырёх способов. Откройте `results/replay-maps/errors_map_6y.svg`.
 
 ## 4. Повторное обучение и тесты
 
-Выполните `fit` и `forecast` из [раздела об обучении](../README.md#fit). При новом обучении используйте хеш нового файла. Проверьте `training.csv` и численные результаты. Контроль для этой сборки — Windows x64, CPython 3.13, центральный процессор, один вычислительный поток PyTorch. При сверке показанных округлённых значений ориентир составляет 0,00001 мм. Это допуск программной проверки, который не характеризует точность нивелирования.
+Выполните `fit` и `forecast` из [раздела об обучении](usage.md#fit). При новом обучении используйте хеш нового файла. Проверьте `training.csv` и численные результаты. Контроль для этой сборки — Windows x64, CPython 3.13, центральный процессор, один вычислительный поток PyTorch. При сверке показанных округлённых значений ориентир составляет 0,00001 мм. Это допуск программной проверки, который не характеризует точность нивелирования.
 
 ```powershell
 & $py -m pytest -q
