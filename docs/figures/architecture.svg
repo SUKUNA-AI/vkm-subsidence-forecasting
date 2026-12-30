@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="610" viewBox="0 0 780 610" role="img" aria-labelledby="title desc">
+<title id="title">Как AMHF прогнозирует приращение оседания</title>
+<desc id="desc">Прямой механический расчёт и три съёмки дают остатки. Базовый прогноз объединяет прогноз изменения остатка и механическое приращение. Графовая сеть формирует признаки для двух поправок. Второй прогноз равен сумме базового прогноза и обеих поправок.</desc>
+<rect width="780" height="610" fill="white"/>
+<text x="24" y="34" text-anchor="start" font-family="Segoe UI, Arial, sans-serif" font-size="23" font-weight="bold" fill="#102f47">Как AMHF прогнозирует приращение оседания</text>
+<rect x="24" y="58" width="264" height="75" rx="7" fill="#eff5fa" stroke="none"/>
+<text x="156" y="82" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="bold" fill="#102f47">Прямой расчёт оседаний</text>
+<text x="156" y="103" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">Механическая модель</text>
+<text x="156" y="121" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">и сценарии горных работ</text>
+<rect x="344" y="58" width="412" height="75" rx="7" fill="#eff5fa" stroke="none"/>
+<text x="550" y="88" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="bold" fill="#102f47">Три исходные съёмки</text>
+<text x="550" y="112" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">Оседания реперов вдоль профильной линии</text>
+<rect x="344" y="158" width="412" height="62" rx="7" fill="#eff5fa" stroke="none"/>
+<text x="550" y="182" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" fill="#102f47">Остаток на каждую дату съёмки</text>
+<text x="550" y="204" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">Измеренное оседание минус расчётное</text>
+<path d="M550 133 L550 152" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M550 158 l-4 -8 l8 0 Z" fill="#426278"/>
+<path d="M288 96 H316 V189 L338 189" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M344 189 l-8 4 l0 -8 Z" fill="#426278"/>
+<path d="M92 133 L92 259" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M92 265 l-4 -8 l8 0 Z" fill="#426278"/>
+<path d="M344 203 H220 L220 259" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M220 265 l-4 -8 l8 0 Z" fill="#426278"/>
+<path d="M550 220 L550 239" fill="none" stroke="#007968" stroke-width="1.8" stroke-linejoin="round"/><path d="M550 245 l-4 -8 l8 0 Z" fill="#007968"/>
+<rect x="24" y="265" width="264" height="125" rx="7" fill="#eff5fa" stroke="#b4c8d6"/>
+<text x="156" y="292" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="bold" fill="#102f47">Базовый прогноз</text>
+<text x="156" y="316" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="normal" fill="#102f47">Механическое приращение</text>
+<text x="156" y="338" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="bold" fill="#426278">+</text>
+<text x="156" y="359" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="normal" fill="#102f47">прогноз изменения остатка</text>
+<text x="156" y="378" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">по двум интервалам съёмок</text>
+<rect x="344" y="245" width="412" height="84" rx="7" fill="#edf8f5" stroke="none"/>
+<text x="550" y="268" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="bold" fill="#007968">Графовая сеть AMHF</text>
+<text x="550" y="289" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">По скоростям изменения остатка за два интервала</text>
+<text x="550" y="306" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">сеть формирует признаки для каждого репера.</text>
+<text x="550" y="323" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#426278">Часть сети предобучена на задачах механики.</text>
+<rect x="344" y="351" width="412" height="49" rx="7" fill="#edf8f5" stroke="none"/>
+<text x="550" y="371" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" fill="#007968">Выходной слой</text>
+<text x="550" y="390" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">Признаки сети, съёмок и базового прогноза</text>
+<path d="M550 329 L550 345" fill="none" stroke="#007968" stroke-width="1.8" stroke-linejoin="round"/><path d="M550 351 l-4 -8 l8 0 Z" fill="#007968"/>
+<path d="M288 374 L338 374" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M344 374 l-8 4 l0 -8 Z" fill="#426278"/>
+<path d="M550 400 V413 H443 L443 420" fill="none" stroke="#007968" stroke-width="1.8" stroke-linejoin="round"/><path d="M443 426 l-4 -8 l8 0 Z" fill="#007968"/>
+<rect x="344" y="426" width="198" height="75" rx="7" fill="#fff5ee" stroke="none"/>
+<path d="M443 501 L443 528" fill="none" stroke="#b94715" stroke-width="1.8" stroke-linejoin="round"/><path d="M443 534 l-4 -8 l8 0 Z" fill="#b94715"/>
+<path d="M550 400 V413 H657 L657 420" fill="none" stroke="#007968" stroke-width="1.8" stroke-linejoin="round"/><path d="M657 426 l-4 -8 l8 0 Z" fill="#007968"/>
+<rect x="558" y="426" width="198" height="75" rx="7" fill="#fff5ee" stroke="none"/>
+<path d="M657 501 L657 528" fill="none" stroke="#b94715" stroke-width="1.8" stroke-linejoin="round"/><path d="M657 534 l-4 -8 l8 0 Z" fill="#b94715"/>
+<text x="443" y="449" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" fill="#b94715">Общая поправка</text>
+<text x="443" y="471" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">Одинакова для всех</text>
+<text x="443" y="489" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">реперов линии</text>
+<text x="657" y="449" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" fill="#b94715">Местная поправка</text>
+<text x="657" y="471" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">Сумма по реперам</text>
+<text x="657" y="489" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="normal" fill="#102f47">равна нулю</text>
+<path d="M156 390 L156 528" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M156 534 l-4 -8 l8 0 Z" fill="#426278"/>
+<rect x="24" y="534" width="264" height="60" rx="7" fill="#102f47" stroke="none"/>
+<text x="156" y="559" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="bold" fill="#ffffff">Без поправок</text>
+<text x="156" y="580" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="normal" fill="#ffffff">Базовый прогноз, мм</text>
+<path d="M288 564 L338 564" fill="none" stroke="#426278" stroke-width="1.8" stroke-linejoin="round"/><path d="M344 564 l-8 4 l0 -8 Z" fill="#426278"/>
+<rect x="344" y="534" width="412" height="60" rx="7" fill="#007968" stroke="none"/>
+<text x="550" y="559" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="bold" fill="#ffffff">С поправками AMHF</text>
+<text x="550" y="580" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="normal" fill="#ffffff">Базовый прогноз + обе поправки, мм</text>
+</svg>

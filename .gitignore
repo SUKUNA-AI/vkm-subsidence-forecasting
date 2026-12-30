@@ -10,3 +10,4 @@ reference/
 AMHF-*.zip
 SHA256SUMS.txt
 run-*/
+/inputs/
